@@ -27,8 +27,20 @@ def _code(err: ClientError) -> str:
     return str(err.response.get("Error", {}).get("Code", ""))
 
 
+def _status(err: ClientError) -> int | None:
+    return err.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+
 def _precondition_failed(err: ClientError) -> bool:
-    return _code(err) == "PreconditionFailed" or err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 412
+    return _code(err) == "PreconditionFailed" or _status(err) == 412
+
+
+def _conflict(err: ClientError) -> bool:
+    return _code(err) == "ConditionalRequestConflict" or _status(err) == 409
+
+
+def _missing(err: ClientError) -> bool:
+    return _code(err) in ("NoSuchKey", "404") or _status(err) == 404
 
 
 class S3Store:
@@ -46,7 +58,7 @@ class S3Store:
         try:
             resp = self.client.get_object(Bucket=self.bucket, Key=self._key(name))
         except ClientError as err:
-            if _code(err) in ("NoSuchKey", "404"):
+            if _missing(err):
                 return None
             raise
         return json.loads(resp["Body"].read())
@@ -80,18 +92,23 @@ class S3Store:
         return Path(dest)
 
     def claim_lock(self, holder: str, pc_name: str) -> str:
-        try:
-            return self._put_lock(holder, pc_name, _now(), IfNoneMatch="*")
-        except ClientError as err:
-            if _precondition_failed(err):
-                raise LockHeld(self.lock() or {}) from err
-            raise
+        for attempt in range(2):
+            try:
+                return self._put_lock(holder, pc_name, _now(), IfNoneMatch="*")
+            except ClientError as err:
+                if not (_precondition_failed(err) or _conflict(err)):
+                    raise
+                lock = self.lock()
+                if lock is not None or attempt == 1:
+                    raise LockHeld(lock or {}) from err
+                # The lock vanished between the failed put and the re-read: try once more.
 
     def check_lock(self, etag: str, holder: str, pc_name: str, since: str) -> str:
         try:
             return self._put_lock(holder, pc_name, since, IfMatch=etag)
         except ClientError as err:
-            if _precondition_failed(err):
+            # S3 answers IfMatch on a missing key (or a delete marker) with 404, a stale ETag with 412.
+            if _precondition_failed(err) or _missing(err):
                 raise LockLost(self.lock()) from err
             raise
 

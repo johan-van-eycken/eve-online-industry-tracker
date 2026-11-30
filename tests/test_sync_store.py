@@ -137,3 +137,98 @@ def test_release_then_claim_works():
     assert store.lock() is None
     store.claim_lock("id-b", "pc-b")
     assert store.lock()["holder"] == "id-b"
+
+
+def test_check_lock_after_release_raises_lock_lost():
+    store = S3Store(FakeS3(), "bucket", "pfx")
+    etag = store.claim_lock("id-a", "pc-a")
+    store.release()
+    with pytest.raises(LockLost) as exc:
+        store.check_lock(etag, "id-a", "pc-a", "since")
+    assert exc.value.lock is None
+
+
+def test_restore_keeps_uncheckpointed_rows_in_before_sync(tmp_path):
+    src = tmp_path / "src.db"
+    _db(src, [7]).close()
+    out = tmp_path / "out"
+    out.mkdir()
+    snap = make_snapshot(src, out)
+
+    target = tmp_path / "eve_app.db"
+    writer = sqlite3.connect(target)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE t (v INTEGER)")
+    writer.execute("INSERT INTO t VALUES (42)")
+    writer.commit()
+    assert (tmp_path / "eve_app.db-wal").stat().st_size > 0
+
+    restore_snapshot(snap.path, target)
+
+    before = sqlite3.connect(tmp_path / "eve_app.db.before-sync")
+    assert before.execute("SELECT v FROM t").fetchall() == [(42,)]
+    before.close()
+    writer.close()
+
+
+def test_restore_without_keep_before_deletes_side_files(tmp_path):
+    src = tmp_path / "src.db"
+    _db(src, [7]).close()
+    out = tmp_path / "out"
+    out.mkdir()
+    snap = make_snapshot(src, out)
+    target = tmp_path / "eve_app.db"
+    target.write_bytes(b"old")
+    (tmp_path / "eve_app.db-wal").write_bytes(b"stale")
+    restore_snapshot(snap.path, target, keep_before=False)
+    assert not (tmp_path / "eve_app.db-wal").exists()
+    assert not (tmp_path / "eve_app.db.before-sync").exists()
+
+
+def test_failed_gunzip_removes_incoming(tmp_path):
+    bad = tmp_path / "bad.gz"
+    bad.write_bytes(b"not gzip")
+    target = tmp_path / "eve_app.db"
+    target.write_bytes(b"old")
+    with pytest.raises(OSError):
+        restore_snapshot(bad, target)
+    assert not (tmp_path / "eve_app.db.incoming").exists()
+    assert target.read_bytes() == b"old"
+
+
+def test_snapshot_of_missing_db_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        make_snapshot(tmp_path / "missing.db", tmp_path)
+    assert not (tmp_path / "missing.db").exists()
+
+
+def test_claim_maps_conflict_to_lock_held_and_retries_vanished_lock():
+    from fake_s3 import _error
+
+    s3 = FakeS3()
+    store = S3Store(s3, "bucket", "pfx")
+    store.claim_lock("id-a", "pc-a")
+    real_put = s3.put_object
+
+    def conflict(**kw):
+        raise _error("ConditionalRequestConflict", 409, "PutObject")
+
+    s3.put_object = conflict
+    with pytest.raises(LockHeld) as exc:
+        store.claim_lock("id-b", "pc-b")
+    assert exc.value.lock["holder"] == "id-a"
+
+    # 412, then the lock is gone on re-read: the second claim attempt succeeds.
+    attempts = []
+
+    def vanishing(**kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            s3.delete_object(Bucket="bucket", Key="pfx/lock.json")
+            raise _error("PreconditionFailed", 412, "PutObject")
+        return real_put(**kw)
+
+    s3.put_object = vanishing
+    store.claim_lock("id-b", "pc-b")
+    assert store.lock()["holder"] == "id-b" and len(attempts) == 2

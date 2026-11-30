@@ -20,7 +20,9 @@ class FakeS3:
         current = self.objects.get((Bucket, Key))
         if IfNoneMatch == "*" and current is not None:
             raise _error("PreconditionFailed", 412, "PutObject")
-        if IfMatch is not None and (current is None or current[1] != IfMatch):
+        if IfMatch is not None and current is None:
+            raise _error("NoSuchKey", 404, "PutObject")
+        if IfMatch is not None and current[1] != IfMatch:
             raise _error("PreconditionFailed", 412, "PutObject")
         body = Body.encode() if isinstance(Body, str) else bytes(Body)
         etag = '"' + hashlib.md5(body + str(len(self.puts)).encode()).hexdigest() + '"'

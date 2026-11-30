@@ -18,6 +18,8 @@ def make_snapshot(db_path: Path, out_dir: Path) -> Snapshot:
     db_path, out_dir = Path(db_path), Path(out_dir)
     tmp = out_dir / f"{db_path.name}.backup"
     gz_path = out_dir / f"{db_path.name}.gz"
+    if not db_path.is_file():
+        raise FileNotFoundError(db_path)  # sqlite3.connect would create an empty DB
     # backup() gives a consistent copy even while the app has the DB and its WAL open.
     src, dst = sqlite3.connect(db_path), sqlite3.connect(tmp)
     try:
@@ -39,10 +41,23 @@ def make_snapshot(db_path: Path, out_dir: Path) -> Snapshot:
 def restore_snapshot(gz_path: Path, target: Path, *, keep_before: bool = True) -> None:
     target = Path(target)
     incoming = target.with_suffix(".db.incoming")
-    with gzip.open(gz_path, "rb") as gz, open(incoming, "wb") as out:
-        shutil.copyfileobj(gz, out, 1 << 20)
-    for suffix in ("-wal", "-shm"):
-        Path(f"{target}{suffix}").unlink(missing_ok=True)
+    try:
+        with gzip.open(gz_path, "rb") as gz, open(incoming, "wb") as out:
+            shutil.copyfileobj(gz, out, 1 << 20)
+    except BaseException:
+        incoming.unlink(missing_ok=True)
+        raise
+    sides = ("-wal", "-shm")
     if keep_before and target.exists():
-        os.replace(target, f"{target}.before-sync")
+        before = f"{target}.before-sync"
+        for suffix in sides:
+            Path(f"{before}{suffix}").unlink(missing_ok=True)
+        # Move the WAL along so the undo copy keeps committed, un-checkpointed rows.
+        os.replace(target, before)
+        for suffix in sides:
+            if Path(f"{target}{suffix}").exists():
+                os.replace(f"{target}{suffix}", f"{before}{suffix}")
+    else:
+        for suffix in sides:
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
     os.replace(incoming, target)
