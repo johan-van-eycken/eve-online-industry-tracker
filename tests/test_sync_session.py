@@ -224,3 +224,62 @@ def test_build_session_is_the_only_boto3_import():
         "assert 'boto3' not in sys.modules, 'boto3 imported'\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_any_error_after_claim_releases_the_lock(tmp_path, s3, monkeypatch):
+    a = _pc(tmp_path, s3, "a", "A1")
+    monkeypatch.setattr(a.store, "manifest", lambda: (_ for _ in ()).throw(RuntimeError("network")))
+    with pytest.raises(RuntimeError, match="network"):
+        a.start()
+    assert _lock(s3) is None
+
+
+def test_sync_stop_under_take_over_keeps_the_lock(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    b = _pc(tmp_path, s3, "b", "B")  # no state: local differs
+    with pytest.raises(SyncStop, match="local generation none"):
+        b.start(take_over=True)
+    assert _lock(s3)["pc_name"] == "b"
+
+
+def test_no_state_stop_leaves_local_files_and_lock_untouched(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    a.push()
+    b = _pc(tmp_path, s3, "b", "B")
+    with pytest.raises(SyncStop):
+        b.start()
+    assert _read(b.settings.db_dir) == "B"
+    assert SyncState.load(b.settings.db_dir) is None
+    assert not list(b.settings.db_dir.glob("*.before-sync*"))
+    assert _lock(s3) is None  # this PC's own claim released; nobody else held it
+
+
+def test_use_local_uploads_even_when_remote_is_newer_and_clean(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    _write(a.settings.db_dir, "A2")
+    a.push()  # generation 2
+    b = _pc(tmp_path, s3, "b", "B")
+    SyncState(1, True).save(b.settings.db_dir)
+    b.start(use_local=True)
+    assert _read(b.settings.db_dir) == "B"
+    assert _manifest(s3)["generation"] == 3
+    assert _manifest(s3)["uploaded_by"] == "b"
+
+
+def test_push_removes_the_undo_copies(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    _write(a.settings.db_dir, "A2")
+    a.push()
+    b = _pc(tmp_path, s3, "b", "B-old")
+    SyncState(1, True).save(b.settings.db_dir)
+    b.start()
+    for name in DBS:
+        for suffix in ("-wal", "-shm"):
+            (b.settings.db_dir / f"{name}.before-sync{suffix}").write_text("x")
+    assert (b.settings.db_dir / "eve_app.db.before-sync").exists()
+    b.push()
+    assert not list(b.settings.db_dir.glob("*.before-sync*"))

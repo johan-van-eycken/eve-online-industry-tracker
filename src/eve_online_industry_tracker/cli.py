@@ -6,6 +6,7 @@ import multiprocessing
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import requests
 
@@ -29,6 +30,7 @@ from flask_app.settings import (
     health_request_timeout_seconds,
     refresh_metadata_on_startup,
 )
+from utils.app_init import load_config
 from utils.logging_setup import configure_logging
 
 
@@ -117,7 +119,89 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override health polling timeout while waiting for Flask readiness.",
     )
 
+    parser.add_argument(
+        "--take-over",
+        action="store_true",
+        help="Take the sync lock from another PC and continue from the last upload.",
+    )
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument(
+        "--sync-use-local",
+        action="store_true",
+        help="When local data differs from the last upload, upload this PC's data.",
+    )
+    choice.add_argument(
+        "--sync-use-remote",
+        action="store_true",
+        help="When local data differs from the last upload, replace it with the upload.",
+    )
+    parser.add_argument(
+        "--sync-offline",
+        action="store_true",
+        help="Start without sync and without the lock; the next sync start then asks.",
+    )
+
     return parser
+
+
+def _start_sync(args: argparse.Namespace):
+    """Pull before Flask starts. Returns the session to push on stop, or None without sync."""
+    # Lazy: the session module imports botocore, and a launch without sync must not.
+    from eve_online_industry_tracker.infrastructure.sync.settings import SyncSettings, SyncState
+
+    try:
+        cfg = load_config().all()
+        settings = SyncSettings.from_config(cfg)
+    except Exception as e:
+        logging.error(f"Sync settings could not be loaded: {e}")
+        sys.exit(1)
+
+    if settings is None:
+        # A run without sync writes to the databases, so the next sync start must ask.
+        db_dir = Path(cfg["app"]["database_path"])
+        try:
+            state = SyncState.load(db_dir)
+        except (ValueError, KeyError, TypeError, OSError):
+            state = None  # corrupt marker: the next sync start asks anyway
+        if state and state.clean:
+            SyncState(state.generation, False).save(db_dir)
+        return None
+
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from eve_online_industry_tracker.infrastructure.sync.session import SyncSession, SyncStop, build_session
+
+    if args.sync_offline:
+        SyncSession(settings, None, pc_name="").offline()
+        logging.warning("Starting without sync (--sync-offline). The next sync start will ask which data to keep.")
+        return None
+
+    try:
+        session = build_session(settings)
+        session.start(take_over=args.take_over, use_local=args.sync_use_local, use_remote=args.sync_use_remote)
+    except SyncStop as stop:
+        logging.error(str(stop))
+        sys.exit(1)
+    except (BotoCoreError, ClientError) as e:
+        logging.error(
+            f"Sync could not reach AWS: {e}. Check the network and the AWS profile, "
+            "or start with --sync-offline to run without sync."
+        )
+        sys.exit(1)
+    return session
+
+
+def _final_push(session) -> None:
+    # Only after Flask and Streamlit stopped, so nothing writes during the snapshot.
+    from eve_online_industry_tracker.infrastructure.sync.session import SyncStop
+
+    logging.info("Uploading the databases...")
+    try:
+        session.push()
+    except SyncStop as stop:
+        logging.error(str(stop))
+    except Exception:
+        logging.error("Upload failed; the lock stays. Next start on this PC will retry.", exc_info=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -125,6 +209,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     configure_logging(default_level=str(args.log_level).upper())
+
+    sync_session = _start_sync(args)
 
     flask_proc: multiprocessing.Process | None = None
     streamlit_proc: subprocess.Popen | None = None
@@ -225,6 +311,9 @@ def main(argv: list[str] | None = None) -> None:
             except subprocess.TimeoutExpired:
                 logging.warning("Streamlit did not terminate, killing...")
                 streamlit_proc.kill()
+
+        if sync_session is not None:
+            _final_push(sync_session)
 
         logging.info("Shutdown complete.")
 

@@ -3,6 +3,21 @@ import sys
 import pytest
 
 from eve_online_industry_tracker import cli as main
+from eve_online_industry_tracker.infrastructure.sync.settings import SyncState
+
+
+class _Cfg:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def all(self):
+        return self.cfg
+
+
+@pytest.fixture(autouse=True)
+def _no_real_config(monkeypatch, tmp_path):
+    # Never read the real config/secret.json: every launch here sees a config without sync.
+    monkeypatch.setattr(main, "load_config", lambda: _Cfg({"app": {"database_path": str(tmp_path)}}))
 
 
 class _FakeFlask:
@@ -206,3 +221,152 @@ def test_exit_75_restarts_without_backoff(monkeypatch):
 
 def test_other_exit_still_backs_off(monkeypatch):
     assert _run_one_flask_exit(monkeypatch, 1)[:2] == [5, 2]
+
+
+_SYNC_CFG = {"enabled": True, "bucket": "b", "region": "eu-west-1", "aws_profile": "p"}
+
+
+def _sync_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "load_config", lambda: _Cfg({"app": {"database_path": str(tmp_path)}, "sync": _SYNC_CFG}))
+
+
+class _FakeSession:
+    def __init__(self, events, push_error=None):
+        self.events = events
+        self.push_error = push_error
+
+    def start(self, **kw):
+        self.events.append(("start", kw))
+
+    def push(self):
+        self.events.append("push")
+        if self.push_error:
+            raise self.push_error
+
+
+def _patch_session(monkeypatch, session):
+    from eve_online_industry_tracker.infrastructure.sync import session as sync_session
+    monkeypatch.setattr(sync_session, "build_session", lambda settings: session)
+
+
+def _ctrl_c_after_flask(monkeypatch, fake, events):
+    _patch_flask(monkeypatch, fake)
+    monkeypatch.setattr(main, "run_streamlit", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(main.requests, "post", lambda *a, **kw: events.append("shutdown"))
+    terminate = fake.terminate
+    fake.terminate = lambda *a: events.append("flask stopped") or terminate()
+
+
+def test_no_sync_config_launches_as_before(monkeypatch, tmp_path):
+    fake, events = _FakeFlask(), []
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main([])
+    assert events == ["shutdown", "flask stopped"]
+    assert not (tmp_path / "sync_state.json").exists()
+
+
+def test_no_sync_config_marks_an_existing_sync_state_dirty(monkeypatch, tmp_path):
+    SyncState(4, True).save(tmp_path)
+    assert main._start_sync(main._build_parser().parse_args([])) is None
+    assert SyncState.load(tmp_path) == SyncState(4, False)
+
+
+def test_launch_without_sync_config_imports_no_boto(tmp_path):
+    import subprocess
+    code = (
+        "import sys\n"
+        "from eve_online_industry_tracker import cli\n"
+        "cli.load_config = lambda: type('C', (), {'all': lambda s: {'app': {'database_path': sys.argv[1]}}})()\n"
+        "assert cli._start_sync(cli._build_parser().parse_args([])) is None\n"
+        "assert 'boto3' not in sys.modules, 'boto3 imported'\n"
+        "assert 'botocore' not in sys.modules, 'botocore imported'\n"
+    )
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=True)
+
+
+def test_sync_stop_exits_before_flask_starts(monkeypatch, tmp_path, caplog):
+    from eve_online_industry_tracker.infrastructure.sync.session import SyncStop
+    _sync_config(monkeypatch, tmp_path)
+
+    class _Stops(_FakeSession):
+        def start(self, **kw):
+            raise SyncStop("Sync lock held by other since then.")
+
+    _patch_session(monkeypatch, _Stops([]))
+    monkeypatch.setattr(main, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(main.multiprocessing, "Process", lambda target: pytest.fail("Flask started"))
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--take-over"])
+    assert exc.value.code == 1
+    assert "Sync lock held by other since then." in caplog.text
+
+
+def test_aws_error_on_start_suggests_offline(monkeypatch, tmp_path, caplog):
+    from botocore.exceptions import EndpointConnectionError
+    _sync_config(monkeypatch, tmp_path)
+
+    class _NoNetwork(_FakeSession):
+        def start(self, **kw):
+            raise EndpointConnectionError(endpoint_url="https://s3")
+
+    _patch_session(monkeypatch, _NoNetwork([]))
+    with pytest.raises(SystemExit) as exc:
+        main._start_sync(main._build_parser().parse_args([]))
+    assert exc.value.code == 1
+    assert "--sync-offline" in caplog.text
+
+
+def test_ctrl_c_runs_final_push_after_shutdown(monkeypatch, tmp_path):
+    _sync_config(monkeypatch, tmp_path)
+    fake, events = _FakeFlask(), []
+    _patch_session(monkeypatch, _FakeSession(events))
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main(["--sync-use-local"])
+    assert events == [("start", {"take_over": False, "use_local": True, "use_remote": False}),
+                      "shutdown", "flask stopped", "push"]
+
+
+def test_ctrl_c_push_lock_lost_logs_and_uploads_nothing(monkeypatch, tmp_path, caplog):
+    from eve_online_industry_tracker.infrastructure.sync.session import SyncStop
+    _sync_config(monkeypatch, tmp_path)
+    fake, events = _FakeFlask(), []
+    _patch_session(monkeypatch, _FakeSession(events, SyncStop("Sync lock was taken over by b at t.")))
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main([])  # still a normal exit
+    assert events[-1] == "push"
+    assert "Sync lock was taken over by b at t." in caplog.text
+    assert "Upload failed" not in caplog.text
+
+
+def test_ctrl_c_push_failure_keeps_the_lock_message(monkeypatch, tmp_path, caplog):
+    _sync_config(monkeypatch, tmp_path)
+    fake, events = _FakeFlask(), []
+    _patch_session(monkeypatch, _FakeSession(events, OSError("disk")))
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main([])
+    assert "Upload failed; the lock stays. Next start on this PC will retry." in caplog.text
+
+
+def test_unexpected_error_does_not_push(monkeypatch, tmp_path):
+    _sync_config(monkeypatch, tmp_path)
+    fake, events = _FakeFlask(), []
+    _patch_session(monkeypatch, _FakeSession(events))
+    _patch_flask(monkeypatch, fake)
+    monkeypatch.setattr(main, "run_streamlit", lambda: (_ for _ in ()).throw(FileNotFoundError("streamlit")))
+    with pytest.raises(SystemExit):
+        main.main([])
+    assert "push" not in events
+
+
+def test_sync_offline_skips_aws(monkeypatch, tmp_path):
+    _sync_config(monkeypatch, tmp_path)
+    from eve_online_industry_tracker.infrastructure.sync import session as sync_session
+    monkeypatch.setattr(sync_session, "build_session", lambda settings: pytest.fail("AWS used"))
+    SyncState(2, True).save(tmp_path)
+    assert main._start_sync(main._build_parser().parse_args(["--sync-offline"])) is None
+    assert SyncState.load(tmp_path) == SyncState(2, False)
+
+
+def test_use_local_and_use_remote_exclude_each_other():
+    with pytest.raises(SystemExit):
+        main._build_parser().parse_args(["--sync-use-local", "--sync-use-remote"])

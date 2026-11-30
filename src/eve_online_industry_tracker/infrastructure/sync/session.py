@@ -82,19 +82,19 @@ class SyncSession:
             else:
                 remote = manifest["generation"]
                 local = state.generation if state else None
-                if use_remote or (state and state.clean and remote > local):
+                if use_local:
+                    self._push_local(remote + 1)
+                elif use_remote or (state and state.clean and remote > local):
                     self._pull(manifest)
                 elif state and remote == local:
                     pass  # dirty after a crash or offline run: keep local, the next push uploads it
-                elif use_local:
-                    self._push_local(remote + 1)
                 else:
                     raise SyncStop(
                         f"Local data differs from the last upload (local generation "
                         f"{'none' if local is None else local}, remote {remote}). Start with --sync-use-local "
                         "to upload this PC's data, or --sync-use-remote to replace it with the upload."
                     )
-        except SyncStop:
+        except Exception:
             if not take_over:
                 self.store.release()
             raise
@@ -120,6 +120,9 @@ class SyncSession:
                 self.store.upload(snaps, generation=generation, pc_name=self.pc_name)
         SyncState(generation, True).save(self.db_dir)
         self.store.release()
+        for name in DB_NAMES:  # the undo step lasts until the next successful push
+            for suffix in ("", "-wal", "-shm"):
+                (self.db_dir / f"{name}.before-sync{suffix}").unlink(missing_ok=True)
 
     def offline(self) -> None:
         state = self._state()
