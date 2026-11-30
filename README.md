@@ -173,12 +173,30 @@ Sync happens only twice per run: on start (the app downloads the latest upload i
 
 ### Set it up
 
-You need Terraform and the AWS CLI. Run from the repository root.
+You need Terraform (1.11 or newer) and the AWS CLI. Run from the repository root. The Terraform has two parts, each applied once: `infra/aws-sync/bootstrap/` creates the bucket for the Terraform state, and `infra/aws-sync/` creates the sync bucket, the `eve-sync` user and the role it works under (modules `s3_bucket` and `iam`).
 
-1. `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and fill it in. `aws_profile` is required and has no default: it must be your **personal** AWS profile, so Terraform never falls back to another profile (such as a work account in `AWS_PROFILE`). If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
-2. `terraform -chdir=infra/aws-sync init`, then `plan`, then `apply`. This creates a private, versioned bucket and an IAM user (default `eve-sync`) that can only read, write and delete objects under `<prefix>/` in it.
-3. Create the access key by hand in the console, signed in to the same personal account Terraform deployed to (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
-4. `aws configure --profile eve-sync` and paste the key.
+Use your **personal** AWS profile throughout, never a work or default one. `aws_profile` is required in both `terraform.tfvars` files, so Terraform never falls back to `AWS_PROFILE`.
+
+If your profile was made with `aws login`, Terraform's S3 backend can't read it. Then run the `terraform` commands in a shell where you first ran `eval "$(aws configure export-credentials --profile personal --format env)"` (with your profile name), and leave `profile` out of `backend.hcl`.
+
+1. **State bucket.** `cp infra/aws-sync/bootstrap/terraform.tfvars.example infra/aws-sync/bootstrap/terraform.tfvars`, fill it in, then `terraform -chdir=infra/aws-sync/bootstrap init`, `plan` and `apply`. Its own state stays in `bootstrap/terraform.tfstate` (gitignored): keep that file.
+2. **Sync bucket, user and role.** `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and `cp infra/aws-sync/backend.hcl.example infra/aws-sync/backend.hcl`, fill both in (`bucket` in `backend.hcl` is the `state_bucket_name` output of step 1), then `terraform -chdir=infra/aws-sync init -backend-config=backend.hcl`, `plan` and `apply`. This creates:
+   - a private, versioned bucket;
+   - the role `<application_name>-sync-<environment>`, which can only read, write and delete objects under `<prefix>/` in it;
+   - the user `eve-sync`, which can only assume that role.
+
+   If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
+3. **Access key.** Create it by hand in the console, signed in to the same personal account (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
+4. **AWS profiles.** `aws configure --profile eve-sync-user` and paste the key. Then add the role profile to `~/.aws/config`, with the `sync_role_arn` output of step 2:
+
+   ```ini
+   [profile eve-sync]
+   role_arn = arn:aws:iam::<account>:role/eve-online-industry-tracker-sync-prod
+   source_profile = eve-sync-user
+   region = eu-west-1
+   ```
+
+   The app uses `eve-sync` and assumes the role by itself.
 5. Add a `sync` block to `config/private/secret.json` on every PC:
 
 ```json
@@ -191,7 +209,7 @@ You need Terraform and the AWS CLI. Run from the repository root.
 }
 ```
 
-`prefix` defaults to `eve-industry-tracker`. `enabled: false` (or no block) switches sync off. The state, `terraform.tfvars` and `.terraform.lock.hcl` stay local (all gitignored). The app can also use another profile you already have (for example a personal admin profile) through `aws_profile`, but the bucket-scoped `eve-sync` user is the safer choice on a second PC.
+`prefix` defaults to `eve-industry-tracker`. `enabled: false` (or no block) switches sync off. `terraform.tfvars`, `backend.hcl`, `.terraform.lock.hcl` and the bootstrap state stay local (all gitignored); the sync Terraform's state is in the state bucket, so you can run it from either PC. The app can also use another profile you already have through `aws_profile`, but the `eve-sync` role is the safer choice on a second PC.
 
 ### Using it
 

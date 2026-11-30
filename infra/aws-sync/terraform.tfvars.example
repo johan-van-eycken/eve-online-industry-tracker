@@ -1,3 +1,5 @@
-aws_profile = "personal"
-region      = "eu-west-1"
-bucket_name = "your-unique-bucket-name"
+# Copy to terraform.tfvars (gitignored) and fill in.
+aws_profile = "personal" # your personal AWS profile, never a work/default one
+aws_region  = "eu-west-1"
+bucket_name = "your-globally-unique-bucket-name"
+environment = "prod"

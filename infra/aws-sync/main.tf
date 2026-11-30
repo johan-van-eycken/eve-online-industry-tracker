@@ -1,79 +1,34 @@
-resource "aws_s3_bucket" "sync" {
-  bucket = var.bucket_name
-}
+provider "aws" {
+  region  = var.aws_region
+  profile = var.aws_profile
 
-resource "aws_s3_bucket_public_access_block" "sync" {
-  bucket                  = aws_s3_bucket.sync.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "sync" {
-  bucket = aws_s3_bucket.sync.id
-
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
+  default_tags {
+    tags = {
+      Application = var.application_name
+      Stage       = var.environment
+      Terraform   = "true"
+      Repository  = "https://github.com/johan-van-eycken/eve-online-industry-tracker/"
     }
   }
 }
 
-resource "aws_s3_bucket_versioning" "sync" {
-  bucket = aws_s3_bucket.sync.id
-
-  versioning_configuration {
-    status = "Enabled"
-  }
+terraform {
+  # Partial config: the bucket and profile are per user, so they live in a
+  # gitignored backend.hcl (see backend.hcl.example), passed with
+  # `terraform init -backend-config=backend.hcl`. The state bucket comes from bootstrap/.
+  backend "s3" {}
 }
 
-resource "aws_s3_bucket_lifecycle_configuration" "sync" {
-  bucket = aws_s3_bucket.sync.id
-
-  rule {
-    id     = "expire-old-versions"
-    status = "Enabled"
-
-    filter {}
-
-    noncurrent_version_expiration {
-      noncurrent_days = 3
-    }
-
-    abort_incomplete_multipart_upload {
-      days_after_initiation = 1
-    }
-  }
-
-  depends_on = [aws_s3_bucket_versioning.sync]
+module "s3_bucket" {
+  source      = "./modules/s3_bucket"
+  bucket_name = var.bucket_name
 }
 
-resource "aws_iam_user" "sync" {
-  name = var.iam_user_name
-}
-
-# No aws_iam_access_key on purpose: the key is created by hand in the console
-# so it never lands in Terraform state.
-resource "aws_iam_user_policy" "sync" {
-  name = "eve-sync-bucket-access"
-  user = aws_iam_user.sync.name
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-        Resource = "${aws_s3_bucket.sync.arn}/${var.prefix}/*"
-      },
-      {
-        # ListBucket is needed so a missing key returns 404 instead of 403. The bucket is
-        # dedicated to the sync, so listing it reveals only sync objects.
-        Effect   = "Allow"
-        Action   = "s3:ListBucket"
-        Resource = aws_s3_bucket.sync.arn
-      },
-    ]
-  })
+module "iam" {
+  source           = "./modules/iam"
+  application_name = var.application_name
+  environment      = var.environment
+  iam_user_name    = var.iam_user_name
+  bucket_arn       = module.s3_bucket.bucket_arn
+  prefix           = var.prefix
 }

@@ -1,0 +1,7 @@
+# Copy to backend.hcl (gitignored) and run: terraform init -backend-config=backend.hcl
+bucket       = "your-terraform-state-bucket" # output state_bucket_name of bootstrap/
+key          = "aws-sync/terraform.tfstate"
+region       = "eu-west-1"
+profile      = "personal" # your personal AWS profile, never a work/default one
+use_lockfile = true
+encrypt      = true

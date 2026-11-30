@@ -1,15 +1,11 @@
 terraform {
-  required_version = ">= 1.5"
+  required_version = "~> 1.11"
 
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
+      source = "hashicorp/aws"
+      # 6.x reads profiles created with `aws login` (login_session); 5.x does not.
       version = "~> 6.0"
     }
   }
-}
-
-provider "aws" {
-  region  = var.region
-  profile = var.aws_profile
 }

@@ -242,3 +242,4 @@ infra/**/terraform.tfvars
 infra/**/.terraform.lock.hcl
 infra/**/*.auto.tfvars
 infra/**/tfplan
+infra/**/backend.hcl
