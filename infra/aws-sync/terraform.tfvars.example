@@ -1,0 +1,3 @@
+aws_profile = "personal"
+region      = "eu-west-1"
+bucket_name = "your-unique-bucket-name"

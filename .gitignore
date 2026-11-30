@@ -234,3 +234,9 @@ __marimo__/
 
 # Real (sanitised) overview capture for local integration tests; not published (reveals corp product mix)
 tests/fixtures/overview_rows_real.json
+
+# Terraform
+infra/**/.terraform/
+infra/**/terraform.tfstate*
+infra/**/terraform.tfvars
+infra/**/.terraform.lock.hcl
