@@ -68,15 +68,11 @@ resource "aws_iam_user_policy" "sync" {
         Resource = "${aws_s3_bucket.sync.arn}/${var.prefix}/*"
       },
       {
-        # ListBucket makes a missing key return 404 instead of 403.
+        # ListBucket is needed so a missing key returns 404 instead of 403. The bucket is
+        # dedicated to the sync, so listing it reveals only sync objects.
         Effect   = "Allow"
         Action   = "s3:ListBucket"
         Resource = aws_s3_bucket.sync.arn
-        Condition = {
-          StringLike = {
-            "s3:prefix" = [var.prefix, "${var.prefix}/*"]
-          }
-        }
       },
     ]
   })
