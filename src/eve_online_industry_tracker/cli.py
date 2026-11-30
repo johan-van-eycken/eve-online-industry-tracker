@@ -138,7 +138,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sync-offline",
         action="store_true",
-        help="Start without sync and without the lock; the next sync start then asks.",
+        help="Start without sync and without the lock; the next sync start uploads this PC's data, "
+             "or asks if another PC uploaded since.",
     )
 
     return parser
@@ -151,8 +152,11 @@ def _start_sync(args: argparse.Namespace):
 
     try:
         cfg = load_config().all()
+    except Exception:
+        return None  # Flask init reports the config error, as before sync existed
+    try:
         settings = SyncSettings.from_config(cfg)
-    except Exception as e:
+    except Exception as e:  # a sync block that is present but invalid
         logging.error(f"Sync settings could not be loaded: {e}")
         sys.exit(1)
 
@@ -173,7 +177,10 @@ def _start_sync(args: argparse.Namespace):
 
     if args.sync_offline:
         SyncSession(settings, None, pc_name="").offline()
-        logging.warning("Starting without sync (--sync-offline). The next sync start will ask which data to keep.")
+        logging.warning(
+            "Starting without sync (--sync-offline). The next sync start uploads this PC's data, "
+            "or asks if another PC uploaded since."
+        )
         return None
 
     try:
@@ -195,11 +202,12 @@ def _final_push(session) -> None:
     # Only after Flask and Streamlit stopped, so nothing writes during the snapshot.
     from eve_online_industry_tracker.infrastructure.sync.session import SyncStop
 
-    logging.info("Uploading the databases...")
     try:
         session.push()
     except SyncStop as stop:
         logging.error(str(stop))
+    except KeyboardInterrupt:
+        logging.error("Upload interrupted; the lock stays. Next start on this PC will retry.")
     except Exception:
         logging.error("Upload failed; the lock stays. Next start on this PC will retry.", exc_info=True)
 

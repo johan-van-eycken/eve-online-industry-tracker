@@ -283,3 +283,12 @@ def test_push_removes_the_undo_copies(tmp_path, s3):
     assert (b.settings.db_dir / "eve_app.db.before-sync").exists()
     b.push()
     assert not list(b.settings.db_dir.glob("*.before-sync*"))
+
+
+def test_push_logs_progress_per_file(tmp_path, s3, caplog):
+    import logging
+    caplog.set_level(logging.INFO)
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    assert "Uploading eve_app.db (0 MB)..." in caplog.text
+    assert "Uploading eve_oauth.db (0 MB)..." in caplog.text

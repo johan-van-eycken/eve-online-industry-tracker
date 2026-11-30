@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -76,6 +77,7 @@ class S3Store:
 
     def upload(self, files: dict[str, Snapshot], *, generation: int, pc_name: str) -> dict:
         for name, snap in files.items():
+            logging.info(f"Uploading {name} ({snap.bytes // 2**20} MB)...")
             self.client.upload_file(str(snap.path), self.bucket, self._key(f"snapshots/{name}.gz"))
         # Manifest last: a half-finished push leaves the previous generation in force.
         manifest = {

@@ -370,3 +370,63 @@ def test_sync_offline_skips_aws(monkeypatch, tmp_path):
 def test_use_local_and_use_remote_exclude_each_other():
     with pytest.raises(SystemExit):
         main._build_parser().parse_args(["--sync-use-local", "--sync-use-remote"])
+
+
+def test_config_load_failure_leaves_it_to_flask_init(monkeypatch, caplog):
+    fake, events = _FakeFlask(), []
+    monkeypatch.setattr(main, "load_config", lambda: (_ for _ in ()).throw(RuntimeError("fill in secret.json")))
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main([])
+    assert "flask stopped" in events  # Flask was started
+    assert "Sync settings" not in caplog.text
+
+
+def test_invalid_sync_block_exits_before_flask(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(main, "load_config", lambda: _Cfg({"app": {"database_path": str(tmp_path)},
+                                                           "sync": {"enabled": True}}))
+    monkeypatch.setattr(main, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(main.multiprocessing, "Process", lambda target: pytest.fail("Flask started"))
+    with pytest.raises(SystemExit) as exc:
+        main.main([])
+    assert exc.value.code == 1
+    assert "sync.bucket is missing" in caplog.text
+
+
+def test_second_ctrl_c_during_push_logs_interrupted(monkeypatch, tmp_path, caplog):
+    _sync_config(monkeypatch, tmp_path)
+    fake, events = _FakeFlask(), []
+    _patch_session(monkeypatch, _FakeSession(events, KeyboardInterrupt()))
+    _ctrl_c_after_flask(monkeypatch, fake, events)
+    main.main([])
+    assert "Upload interrupted; the lock stays. Next start on this PC will retry." in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_exit_75_restart_with_sync_does_not_push(monkeypatch, tmp_path):
+    _sync_config(monkeypatch, tmp_path)
+    events = []
+    _patch_session(monkeypatch, _FakeSession(events))
+    monkeypatch.setattr(main, "_final_push", lambda s: events.append("push"))
+    fake = _FakeFlask()
+    _patch_flask(monkeypatch, fake)
+    fake._alive, fake.exitcode = False, 75
+    calls, sleeps = [], []
+
+    def ready(**kw):
+        calls.append(1)
+        fake._alive = len(calls) > 1
+        if len(calls) == 2:
+            events.append("restarted")
+        return True
+
+    def sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 2:
+            assert events[-1] == "restarted"  # the restart itself did not push
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "wait_for_flask_ready", ready)
+    monkeypatch.setattr(main.time, "sleep", sleep)
+    monkeypatch.setattr(main.requests, "post", lambda *a, **kw: None)
+    main.main(["--no-streamlit"])
+    assert events.count("push") == 1 and events.index("restarted") < events.index("push")
