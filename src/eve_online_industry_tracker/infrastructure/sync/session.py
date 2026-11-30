@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import logging
+import os
 import socket
 import tempfile
 from datetime import datetime, timezone
@@ -156,8 +157,34 @@ class SyncSession:
         SyncState(state.generation if state else 0, False).save(self.db_dir)
 
 
+def quiet_truststore_false_alarm() -> None:
+    """Hide urllib3's InsecureRequestWarning for S3 hosts, but only while truststore verifies.
+
+    truststore checks the certificate itself (macOS keychain, Windows store) and hands urllib3 a
+    context that formally says CERT_NONE, so urllib3 warns although the request is verified
+    (expired and self-signed certificates are rejected). Kept when verification is really off
+    (EIT_SSL_VERIFY=0) or truststore isn't active, and for every non-AWS host.
+    """
+    import ssl
+    import warnings
+
+    from urllib3.exceptions import InsecureRequestWarning
+
+    if not ssl.SSLContext.__module__.startswith("truststore"):
+        return
+    if str(os.getenv("EIT_SSL_VERIFY") or "").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Unverified HTTPS request is being made to host '[^']*\.amazonaws\.com'",
+        category=InsecureRequestWarning,
+    )
+
+
 def build_session(settings: SyncSettings) -> SyncSession:
     import boto3  # only when sync is enabled
+
+    quiet_truststore_false_alarm()
 
     # Their DEBUG output is every HTTP request (and the role ARN); the app's default level is DEBUG.
     for name in ("boto3", "botocore", "s3transfer", "urllib3"):
