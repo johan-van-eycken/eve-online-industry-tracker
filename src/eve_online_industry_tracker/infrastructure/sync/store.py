@@ -10,7 +10,7 @@ from .snapshot import Snapshot
 
 class LockHeld(Exception):
     def __init__(self, lock: dict):
-        super().__init__(f"Sync lock held by {lock.get('pc_name')}")
+        super().__init__(f"Sync lock held by {lock.get('pc_name') or 'another PC'}")
         self.lock = lock
 
 
@@ -76,21 +76,35 @@ class S3Store:
         return self._get_json("lock.json")
 
     def upload(self, files: dict[str, Snapshot], *, generation: int, pc_name: str) -> dict:
+        previous = self.manifest() or {}
+        # Per-generation keys: an interrupted upload never touches the files the current manifest points at.
+        keys = {name: self._key(f"snapshots/{generation}/{name}.gz") for name in files}
         for name, snap in files.items():
             logging.info(f"Uploading {name} ({snap.bytes // 2**20} MB)...")
-            self.client.upload_file(str(snap.path), self.bucket, self._key(f"snapshots/{name}.gz"))
+            self.client.upload_file(str(snap.path), self.bucket, keys[name])
         # Manifest last: a half-finished push leaves the previous generation in force.
         manifest = {
             "generation": generation,
             "uploaded_at": _now(),
             "uploaded_by": pc_name,
-            "files": {name: {"sha256": s.sha256, "bytes": s.bytes} for name, s in files.items()},
+            "files": {name: {"sha256": s.sha256, "bytes": s.bytes, "key": keys[name]} for name, s in files.items()},
         }
         self.client.put_object(Bucket=self.bucket, Key=self._key("manifest.json"), Body=json.dumps(manifest).encode())
+        for name, entry in previous.get("files", {}).items():
+            old = self._file_key(name, entry)
+            if old in keys.values():
+                continue
+            try:
+                self.client.delete_object(Bucket=self.bucket, Key=old)
+            except Exception as err:  # the new generation is in force; a leftover only costs storage
+                logging.warning(f"Could not delete the previous upload {old}: {err}")
         return manifest
 
-    def download(self, name: str, dest: Path) -> Path:
-        self.client.download_file(self.bucket, self._key(f"snapshots/{name}.gz"), str(dest))
+    def _file_key(self, name: str, entry: dict) -> str:
+        return entry.get("key") or self._key(f"snapshots/{name}.gz")  # manifests from before per-generation keys
+
+    def download(self, name: str, dest: Path, manifest: dict) -> Path:
+        self.client.download_file(self.bucket, self._file_key(name, manifest["files"][name]), str(dest))
         return Path(dest)
 
     def claim_lock(self, holder: str, pc_name: str) -> str:

@@ -78,10 +78,11 @@ def test_upload_writes_manifest_last(tmp_path):
     snaps = _snaps(tmp_path)
 
     manifest = store.upload(snaps, generation=1, pc_name="pc-a")
-    assert s3.puts == ["pfx/snapshots/eve_app.db.gz", "pfx/snapshots/eve_oauth.db.gz", "pfx/manifest.json"]
+    assert s3.puts == ["pfx/snapshots/1/eve_app.db.gz", "pfx/snapshots/1/eve_oauth.db.gz", "pfx/manifest.json"]
     assert store.manifest() == manifest
     assert manifest["generation"] == 1 and manifest["uploaded_by"] == "pc-a"
-    assert manifest["files"]["eve_app.db"] == {"sha256": snaps["eve_app.db"].sha256, "bytes": snaps["eve_app.db"].bytes}
+    assert manifest["files"]["eve_app.db"] == {"sha256": snaps["eve_app.db"].sha256, "bytes": snaps["eve_app.db"].bytes,
+                                               "key": "pfx/snapshots/1/eve_app.db.gz"}
 
     calls = []
     real_upload = s3.upload_file
@@ -104,9 +105,35 @@ def test_download_writes_dest(tmp_path):
     snaps = _snaps(tmp_path)
     store.upload(snaps, generation=1, pc_name="pc-a")
     dest = tmp_path / "dl.gz"
-    assert store.download("eve_app.db", dest) == dest
+    assert store.download("eve_app.db", dest, store.manifest()) == dest
     assert dest.read_bytes() == snaps["eve_app.db"].path.read_bytes()
     assert S3Store(FakeS3(), "bucket", "pfx").manifest() is None
+
+
+def test_download_falls_back_to_the_flat_key_without_key_in_manifest(tmp_path):
+    s3 = FakeS3()
+    s3.put_object(Bucket="bucket", Key="pfx/snapshots/eve_app.db.gz", Body=b"old-layout")
+    dest = tmp_path / "dl.gz"
+    S3Store(s3, "bucket", "pfx").download("eve_app.db", dest, {"files": {"eve_app.db": {"sha256": "x", "bytes": 1}}})
+    assert dest.read_bytes() == b"old-layout"
+
+
+def test_successful_upload_deletes_the_previous_generation(tmp_path, caplog):
+    s3 = FakeS3()
+    store = S3Store(s3, "bucket", "pfx")
+    snaps = _snaps(tmp_path)
+    s3.put_object(Bucket="bucket", Key="pfx/snapshots/eve_app.db.gz", Body=b"flat")
+    s3.put_object(Bucket="bucket", Key="pfx/manifest.json", Body=b'{"generation": 0, "files": {"eve_app.db": {}}}')
+    store.upload(snaps, generation=1, pc_name="pc-a")
+    assert ("bucket", "pfx/snapshots/eve_app.db.gz") not in s3.objects  # old flat layout cleaned up too
+    store.upload(snaps, generation=2, pc_name="pc-a")
+    keys = sorted(k for _, k in s3.objects if "snapshots/" in k)
+    assert keys == ["pfx/snapshots/2/eve_app.db.gz", "pfx/snapshots/2/eve_oauth.db.gz"]
+
+    s3.delete_object = lambda **kw: (_ for _ in ()).throw(OSError("denied"))
+    store.upload(snaps, generation=3, pc_name="pc-a")  # a failed cleanup only logs
+    assert store.manifest()["generation"] == 3
+    assert "pfx/snapshots/2/eve_app.db.gz" in caplog.text
 
 
 def test_second_claim_raises_lock_held():

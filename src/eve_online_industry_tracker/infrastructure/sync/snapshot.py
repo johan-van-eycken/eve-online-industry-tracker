@@ -38,15 +38,20 @@ def make_snapshot(db_path: Path, out_dir: Path) -> Snapshot:
         tmp.unlink(missing_ok=True)
 
 
-def restore_snapshot(gz_path: Path, target: Path, *, keep_before: bool = True) -> None:
-    target = Path(target)
-    incoming = target.with_suffix(".db.incoming")
+def stage_snapshot(gz_path: Path, target: Path) -> Path:
+    """Gunzip next to the target as `<db>.incoming`; the target itself is not touched."""
+    incoming = Path(target).with_suffix(".db.incoming")
     try:
         with gzip.open(gz_path, "rb") as gz, open(incoming, "wb") as out:
             shutil.copyfileobj(gz, out, 1 << 20)
     except BaseException:
         incoming.unlink(missing_ok=True)
         raise
+    return incoming
+
+
+def swap_in(incoming: Path, target: Path, *, keep_before: bool = True) -> None:
+    target = Path(target)
     sides = ("-wal", "-shm")
     if keep_before and target.exists():
         before = f"{target}.before-sync"
@@ -61,3 +66,7 @@ def restore_snapshot(gz_path: Path, target: Path, *, keep_before: bool = True) -
         for suffix in sides:
             Path(f"{target}{suffix}").unlink(missing_ok=True)
     os.replace(incoming, target)
+
+
+def restore_snapshot(gz_path: Path, target: Path, *, keep_before: bool = True) -> None:
+    swap_in(stage_snapshot(gz_path, target), target, keep_before=keep_before)

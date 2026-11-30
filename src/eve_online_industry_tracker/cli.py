@@ -30,6 +30,7 @@ from flask_app.settings import (
     health_request_timeout_seconds,
     refresh_metadata_on_startup,
 )
+from config.paths import app_secret_path
 from utils.app_init import load_config
 from utils.logging_setup import configure_logging
 
@@ -150,6 +151,8 @@ def _start_sync(args: argparse.Namespace):
     # Lazy: the session module imports botocore, and a launch without sync must not.
     from eve_online_industry_tracker.infrastructure.sync.settings import SyncSettings, SyncState
 
+    if not Path(app_secret_path()).exists():
+        return None  # Flask init creates the placeholder secret.json and reports it once
     try:
         cfg = load_config().all()
     except Exception:
@@ -334,6 +337,10 @@ def main(argv: list[str] | None = None) -> None:
                 flask_proc.kill()
         if streamlit_proc and streamlit_proc.poll() is None:
             streamlit_proc.terminate()
+        if sync_session is not None:
+            logging.warning(
+                "The sync lock stays on this PC; the next start here continues, another PC needs --take-over."
+            )
         # Giving up on Flask or Streamlit is a failure: exit non-zero so a
         # supervisor or shell sees it. Ctrl+C above still exits 0.
         sys.exit(1)

@@ -193,7 +193,7 @@ def test_corrupt_download_replaces_nothing(tmp_path, s3):
     a.start()
     _write(a.settings.db_dir, "A2")
     a.push()
-    s3.objects[("bucket", "pre/snapshots/eve_oauth.db.gz")] = (gzip.compress(b"tampered"), '"x"')
+    s3.objects[("bucket", _manifest(s3)["files"]["eve_oauth.db"]["key"])] = (gzip.compress(b"tampered"), '"x"')
     b = _pc(tmp_path, s3, "b", "B")
     SyncState(1, True).save(b.settings.db_dir)
     with pytest.raises(SyncStop) as err:
@@ -292,3 +292,104 @@ def test_push_logs_progress_per_file(tmp_path, s3, caplog):
     a.start()
     assert "Uploading eve_app.db (0 MB)..." in caplog.text
     assert "Uploading eve_oauth.db (0 MB)..." in caplog.text
+
+
+def test_interrupted_upload_leaves_the_previous_generation_downloadable(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    _write(a.settings.db_dir, "A2")
+    real_upload, calls = s3.upload_file, []
+
+    def flaky(Filename, Bucket, Key):
+        calls.append(Key)
+        if len(calls) == 2:
+            raise OSError("network down")
+        real_upload(Filename, Bucket, Key)
+
+    s3.upload_file = flaky
+    with pytest.raises(OSError):
+        a.push()
+    s3.upload_file = real_upload
+    assert _manifest(s3)["generation"] == 1
+    b = _pc(tmp_path, s3, "b", "B")
+    b.start(take_over=True, use_remote=True)  # sha256 matches generation 1 for both files
+    assert _read(b.settings.db_dir) == "A1"
+    assert _read(b.settings.db_dir, "eve_oauth.db") == "A1"
+
+
+def test_failure_while_staging_the_second_file_leaves_both_local_dbs(tmp_path, s3, monkeypatch):
+    from eve_online_industry_tracker.infrastructure.sync import session as session_mod
+
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    a.push()
+    b = _pc(tmp_path, s3, "b", "B")
+    real_stage, calls = session_mod.stage_snapshot, []
+
+    def flaky(gz_path, target):
+        calls.append(target)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return real_stage(gz_path, target)
+
+    monkeypatch.setattr(session_mod, "stage_snapshot", flaky)
+    with pytest.raises(OSError):
+        b.start(use_remote=True)
+    assert _read(b.settings.db_dir) == "B"
+    assert _read(b.settings.db_dir, "eve_oauth.db") == "B"
+    assert not list(b.settings.db_dir.glob("*.incoming")) and not list(b.settings.db_dir.glob("*.before-sync*"))
+
+
+def test_retried_use_remote_after_a_partial_swap_keeps_the_original_undo_copy(tmp_path, s3, monkeypatch):
+    from eve_online_industry_tracker.infrastructure.sync import session as session_mod
+
+    a = _pc(tmp_path, s3, "a", "A1")
+    a.start()
+    a.push()
+    b = _pc(tmp_path, s3, "b", "B")
+    real_swap, calls = session_mod.swap_in, []
+
+    def crash_on_second(incoming, target, **kw):
+        calls.append(target)
+        if len(calls) == 2:
+            raise OSError("crash")
+        return real_swap(incoming, target, **kw)
+
+    monkeypatch.setattr(session_mod, "swap_in", crash_on_second)
+    with pytest.raises(OSError):
+        b.start(use_remote=True)
+    monkeypatch.setattr(session_mod, "swap_in", real_swap)
+    b.start(use_remote=True)
+    for name in DBS:
+        assert _read(b.settings.db_dir, name) == "A1"
+        before = b.settings.db_dir / f"{name}.before-sync"
+        con = sqlite3.connect(before)
+        assert con.execute("SELECT v FROM t").fetchone()[0] == "B"
+        con.close()
+
+
+def test_fresh_install_without_local_dbs_stops_with_a_hint(tmp_path, s3):
+    a = _pc(tmp_path, s3, "a")  # empty bucket, no local DB files
+    hint = ("No local database yet. Start once with --sync-offline so the app creates it, "
+            "then start again with sync.")
+    with pytest.raises(SyncStop) as err:
+        a.start()
+    assert str(err.value) == hint
+    assert _lock(s3) is None
+    b = _pc(tmp_path, s3, "b", "B")
+    b.start()
+    b.push()
+    with pytest.raises(SyncStop) as err:
+        a.start(use_local=True)
+    assert str(err.value) == hint
+
+
+def test_lock_held_without_details_names_another_pc(tmp_path, s3, monkeypatch):
+    from eve_online_industry_tracker.infrastructure.sync.store import LockHeld
+
+    a = _pc(tmp_path, s3, "a", "A1")
+    monkeypatch.setattr(a.store, "claim_lock", lambda *args: (_ for _ in ()).throw(LockHeld({})))
+    with pytest.raises(SyncStop) as err:
+        a.start()
+    assert str(err.value).startswith("Sync lock held by another PC since unknown time. ")
+    assert str(LockHeld({})) == "Sync lock held by another PC"

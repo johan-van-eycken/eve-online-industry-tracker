@@ -18,6 +18,8 @@ class _Cfg:
 def _no_real_config(monkeypatch, tmp_path):
     # Never read the real config/secret.json: every launch here sees a config without sync.
     monkeypatch.setattr(main, "load_config", lambda: _Cfg({"app": {"database_path": str(tmp_path)}}))
+    (tmp_path / "secret.json").write_text("{}")
+    monkeypatch.setenv("APP_SECRET_PATH", str(tmp_path / "secret.json"))
 
 
 class _FakeFlask:
@@ -347,7 +349,7 @@ def test_ctrl_c_push_failure_keeps_the_lock_message(monkeypatch, tmp_path, caplo
     assert "Upload failed; the lock stays. Next start on this PC will retry." in caplog.text
 
 
-def test_unexpected_error_does_not_push(monkeypatch, tmp_path):
+def test_unexpected_error_does_not_push(monkeypatch, tmp_path, caplog):
     _sync_config(monkeypatch, tmp_path)
     fake, events = _FakeFlask(), []
     _patch_session(monkeypatch, _FakeSession(events))
@@ -356,6 +358,8 @@ def test_unexpected_error_does_not_push(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         main.main([])
     assert "push" not in events
+    assert ("The sync lock stays on this PC; the next start here continues, another PC needs --take-over."
+            in caplog.text)
 
 
 def test_sync_offline_skips_aws(monkeypatch, tmp_path):
@@ -379,6 +383,12 @@ def test_config_load_failure_leaves_it_to_flask_init(monkeypatch, caplog):
     main.main([])
     assert "flask stopped" in events  # Flask was started
     assert "Sync settings" not in caplog.text
+
+
+def test_missing_secret_file_leaves_it_to_flask_init(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_SECRET_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(main, "load_config", lambda: pytest.fail("load_config called"))
+    assert main._start_sync(main._build_parser().parse_args([])) is None
 
 
 def test_invalid_sync_block_exits_before_flask(monkeypatch, tmp_path, caplog):

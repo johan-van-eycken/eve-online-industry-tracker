@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .settings import SyncSettings, SyncState, pc_id
-from .snapshot import Snapshot, make_snapshot, restore_snapshot
+from .snapshot import Snapshot, make_snapshot, stage_snapshot, swap_in
 from .store import LockHeld, LockLost, S3Store
 
 DB_NAMES = ("eve_app.db", "eve_oauth.db")
@@ -44,19 +44,36 @@ class SyncSession:
         return {name: make_snapshot(self.db_dir / name, Path(out_dir)) for name in DB_NAMES}
 
     def _push_local(self, generation: int) -> None:
+        if not all((self.db_dir / name).is_file() for name in DB_NAMES):
+            raise SyncStop(
+                "No local database yet. Start once with --sync-offline so the app creates it, "
+                "then start again with sync."
+            )
         with tempfile.TemporaryDirectory(dir=self.db_dir) as tmp:
             self.store.upload(self._snapshots(tmp), generation=generation, pc_name=self.pc_name)
         SyncState(generation, False).save(self.db_dir)
 
     def _pull(self, manifest: dict) -> None:
+        state = self._state()
         with tempfile.TemporaryDirectory(dir=self.db_dir) as tmp:
-            downloads = {name: self.store.download(name, Path(tmp) / f"{name}.gz") for name in DB_NAMES}
+            downloads = {name: self.store.download(name, Path(tmp) / f"{name}.gz", manifest) for name in DB_NAMES}
             # Verify both before replacing either, so a bad download leaves local untouched.
             for name, gz_path in downloads.items():
                 if _gunzip_sha256(gz_path) != manifest["files"][name]["sha256"]:
                     raise SyncStop(f"Downloaded {name} does not match the upload (sha256); nothing was replaced.")
-            for name, gz_path in downloads.items():
-                restore_snapshot(gz_path, self.db_dir / name)
+            staged = {}
+            try:  # stage both before swapping either, so a failure here leaves both local DBs as they were
+                for name, gz_path in downloads.items():
+                    staged[name] = stage_snapshot(gz_path, self.db_dir / name)
+            except BaseException:
+                for incoming in staged.values():
+                    incoming.unlink(missing_ok=True)
+                raise
+        for name, incoming in staged.items():
+            target = self.db_dir / name
+            # Not clean with an undo copy already there: an earlier pull was cut short, keep the original.
+            keep = not (Path(f"{target}.before-sync").exists() and not (state and state.clean))
+            swap_in(incoming, target, keep_before=keep)
         SyncState(manifest["generation"], True).save(self.db_dir)
 
     def start(self, *, take_over: bool = False, use_local: bool = False, use_remote: bool = False) -> None:
@@ -66,8 +83,9 @@ class SyncSession:
             lock = held.lock
             if lock.get("holder") != self.pc_id and not take_over:
                 m = self.store.manifest() or {}
+                holder, since = lock.get("pc_name") or "another PC", lock.get("since") or "unknown time"
                 raise SyncStop(
-                    f"Sync lock held by {lock.get('pc_name')} since {lock.get('since')}. Stop the app there, "
+                    f"Sync lock held by {holder} since {since}. Stop the app there, "
                     f"or start with --take-over to continue from the last upload "
                     f"(generation {m.get('generation', 0)}, {m.get('uploaded_at', 'never')})."
                 )

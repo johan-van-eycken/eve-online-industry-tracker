@@ -176,7 +176,7 @@ Sync happens only twice per run: on start (the app downloads the latest upload i
 You need Terraform and the AWS CLI. Run from the repository root.
 
 1. `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and fill it in. `aws_profile` is required and has no default: it must be your **personal** AWS profile, so Terraform never falls back to another profile (such as a work account in `AWS_PROFILE`). If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
-2. `terraform -chdir=infra/aws-sync init`, then `plan`, then `apply`. This creates a private, versioned bucket and an IAM user (default `eve-sync`) that can only read and write objects under `<prefix>/` in it.
+2. `terraform -chdir=infra/aws-sync init`, then `plan`, then `apply`. This creates a private, versioned bucket and an IAM user (default `eve-sync`) that can only read, write and delete objects under `<prefix>/` in it.
 3. Create the access key by hand in the console, signed in to the same personal account Terraform deployed to (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
 4. `aws configure --profile eve-sync` and paste the key.
 5. Add a `sync` block to `config/private/secret.json` on every PC:
@@ -195,10 +195,12 @@ You need Terraform and the AWS CLI. Run from the repository root.
 
 ### Using it
 
-- **Start first on the PC with the most complete data.** The first start uploads it.
+- **Start first on the PC with the most complete data.** The first start uploads it. As long as nothing was uploaded yet, a start uploads at once and the flags below do nothing special. On a fresh install with no database yet, start once with `--sync-offline` so the app creates it, then start again with sync.
 - **On every other PC, the first start with sync needs `--sync-use-remote`.** It has no earlier sync, so a plain start stops with "Local data differs from the last upload". The flag replaces that PC's local data with the upload and keeps the old files as `.before-sync`. Never use `--sync-use-local` there unless that PC's data should win: it uploads that PC's data over the shared copy.
 - **Always stop with `Ctrl+C`.** Closing the terminal window skips the upload and keeps that session's data on that PC only.
-- After a download, the replaced files are kept as `eve_app.db.before-sync` and `eve_oauth.db.before-sync` (one undo step). They are removed after the next successful upload.
+- After a download, the replaced files are kept as `eve_app.db.before-sync` and `eve_oauth.db.before-sync` (one undo step), for the local files that existed. They are removed after the next successful upload.
+- An interrupted or failed upload leaves the previous upload intact: other PCs keep downloading that one.
+- Don't copy the database folder's `sync_pc_id` file between PCs: it tells the PCs apart for the lock.
 - **Scripts:** run the scripts in `scripts/` that write to the databases only on the PC that holds the lock (the one running, or about to start, the app).
 
 Flags for `python -m eve_online_industry_tracker`:
