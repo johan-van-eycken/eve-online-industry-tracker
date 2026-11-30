@@ -303,6 +303,22 @@ def test_sync_stop_exits_before_flask_starts(monkeypatch, tmp_path, caplog):
     assert "Sync lock held by other since then." in caplog.text
 
 
+def test_ctrl_c_during_sync_start_exits_cleanly(monkeypatch, tmp_path, caplog):
+    _sync_config(monkeypatch, tmp_path)
+
+    class _Interrupted(_FakeSession):
+        def start(self, **kw):
+            raise KeyboardInterrupt
+
+    _patch_session(monkeypatch, _Interrupted([]))
+    monkeypatch.setattr(main, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(main.multiprocessing, "Process", lambda target: pytest.fail("Flask started"))
+    with pytest.raises(SystemExit) as exc:
+        main.main([])
+    assert exc.value.code == 1
+    assert "Sync start interrupted; the lock was released." in caplog.text
+
+
 def test_aws_error_on_start_suggests_offline(monkeypatch, tmp_path, caplog):
     from botocore.exceptions import EndpointConnectionError
     _sync_config(monkeypatch, tmp_path)
