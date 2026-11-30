@@ -175,9 +175,9 @@ Sync happens only twice per run: on start (the app downloads the latest upload i
 
 You need Terraform and the AWS CLI. Run from the repository root.
 
-1. `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and fill it in. `aws_profile` is required and has no default: it must be your **personal** AWS profile, so Terraform never falls back to another profile (such as a work account in `AWS_PROFILE`).
-2. `terraform -chdir=infra/aws-sync init`, then `plan`, then `apply`. This creates a private, versioned bucket and an IAM user (default `eve-sync`) that can only reach the `<prefix>/` folder in it.
-3. Create the access key by hand in the console (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
+1. `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and fill it in. `aws_profile` is required and has no default: it must be your **personal** AWS profile, so Terraform never falls back to another profile (such as a work account in `AWS_PROFILE`). If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
+2. `terraform -chdir=infra/aws-sync init`, then `plan`, then `apply`. This creates a private, versioned bucket and an IAM user (default `eve-sync`) that can only read and write objects under `<prefix>/` in it.
+3. Create the access key by hand in the console, signed in to the same personal account Terraform deployed to (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
 4. `aws configure --profile eve-sync` and paste the key.
 5. Add a `sync` block to `config/private/secret.json` on every PC:
 
@@ -195,7 +195,8 @@ You need Terraform and the AWS CLI. Run from the repository root.
 
 ### Using it
 
-- **Start first on the PC with the most complete data.** The first start uploads it. Other PCs download it on their first start.
+- **Start first on the PC with the most complete data.** The first start uploads it.
+- **On every other PC, the first start with sync needs `--sync-use-remote`.** It has no earlier sync, so a plain start stops with "Local data differs from the last upload". The flag replaces that PC's local data with the upload and keeps the old files as `.before-sync`. Never use `--sync-use-local` there unless that PC's data should win: it uploads that PC's data over the shared copy.
 - **Always stop with `Ctrl+C`.** Closing the terminal window skips the upload and keeps that session's data on that PC only.
 - After a download, the replaced files are kept as `eve_app.db.before-sync` and `eve_oauth.db.before-sync` (one undo step). They are removed after the next successful upload.
 - **Scripts:** run the scripts in `scripts/` that write to the databases only on the PC that holds the lock (the one running, or about to start, the app).
@@ -205,15 +206,15 @@ Flags for `python -m eve_online_industry_tracker`:
 | Flag | What it does |
 |------|--------------|
 | `--take-over` | Takes the lock from another PC and continues from the last upload. Don't use it while the other PC still runs: its EVE logins keep refreshing until it stops, and its upload is refused. |
-| `--sync-use-local` | When local data differs from the last upload, uploads this PC's data. |
-| `--sync-use-remote` | When local data differs from the last upload, replaces it with the upload. |
+| `--sync-use-local` | Uploads this PC's data as the new shared copy, whenever given (not only when local data differs). |
+| `--sync-use-remote` | Replaces this PC's data with the upload, whenever given (not only when local data differs). |
 | `--sync-offline` | Starts without sync and without the lock. The next sync start uploads this PC's data, or asks if another PC uploaded since. |
 
 `--sync-use-local` and `--sync-use-remote` can't be combined.
 
 ### Costs
 
-About $0.03 a month for storage. Uploads to S3 are free, and downloads fall within AWS's free 100 GB a month of data transfer out. Old versions expire after 3 days.
+About $0.03 a month for storage. Data transfer into S3 is free and requests cost a fraction of a cent. Downloads fall within AWS's free 100 GB a month of data transfer out. Old versions expire after 3 days.
 
 ---
 
@@ -385,10 +386,10 @@ You are likely behind a corporate proxy (e.g. Zscaler). The app already uses you
 Normal — initialization runs in the background. Wait until the log shows `Flask is ready!` or open http://localhost:8501 and it will load once ready.
 
 **`Sync lock held by <pc> since <time>. Stop the app there, or start with --take-over ...`**
-Another PC is running the app, or stopped without uploading (window closed, crash). Stop it with `Ctrl+C` there. If it is gone for good, start with `--take-over` to continue from the last upload; the data of its last session is lost.
+Another PC is running the app, or stopped without uploading (window closed, crash). Stop it with `Ctrl+C` there. If it is gone for good, start with `--take-over` to continue from the last upload; the data of its last session is not in the upload (it stays on that PC).
 
 **`Local data differs from the last upload (local generation n, remote m). ...`**
-This PC ran without sync, or ran while another PC uploaded. Start with `--sync-use-local` to upload this PC's data, or `--sync-use-remote` to replace it with the upload (the old files stay as `.before-sync`).
+This PC ran without sync, ran while another PC uploaded, or this is the first start on a new PC (no earlier sync). On a new PC, or when the upload should win, start with `--sync-use-remote` (it replaces this PC's data; the old files stay as `.before-sync`). Use `--sync-use-local` only when this PC's data should win: it uploads this PC's data over the shared copy.
 
 **`Sync lock was taken over by <pc> at <time>. Nothing was uploaded ...`**
 Another PC used `--take-over` while this one ran. This session's data stays on this PC. Next start, choose with `--sync-use-local` or `--sync-use-remote`.
