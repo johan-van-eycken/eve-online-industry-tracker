@@ -192,6 +192,12 @@ def _start_sync(args: argparse.Namespace):
     except SyncStop as stop:
         logging.error(str(stop))
         sys.exit(1)
+    except KeyboardInterrupt:
+        logging.error(
+            "Sync start interrupted; the lock was released. If the next start says "
+            "\"Local data differs\", start once with --sync-use-local."
+        )
+        sys.exit(1)
     except (BotoCoreError, ClientError) as e:
         logging.error(
             f"Sync could not reach AWS: {e}. Check the network and the AWS profile, "

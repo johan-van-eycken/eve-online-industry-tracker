@@ -243,3 +243,9 @@ infra/**/.terraform.lock.hcl
 infra/**/*.auto.tfvars
 infra/**/tfplan
 infra/**/backend.hcl
+
+# Per-PC sync state (database sync via S3)
+database/sync_pc_id
+database/sync_state.json
+database/*.before-sync*
+database/*.incoming

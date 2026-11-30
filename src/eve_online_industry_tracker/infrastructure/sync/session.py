@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import logging
 import socket
 import tempfile
 from datetime import datetime, timezone
@@ -41,7 +42,12 @@ class SyncSession:
             return None  # corrupt marker: treat as unknown, so start asks
 
     def _snapshots(self, out_dir: str) -> dict[str, Snapshot]:
-        return {name: make_snapshot(self.db_dir / name, Path(out_dir)) for name in DB_NAMES}
+        snaps = {}
+        for name in DB_NAMES:
+            size = (self.db_dir / name).stat().st_size if (self.db_dir / name).is_file() else 0
+            logging.info(f"Sync: snapshot of {name} ({size // 2**20} MB)...")
+            snaps[name] = make_snapshot(self.db_dir / name, Path(out_dir))
+        return snaps
 
     def _push_local(self, generation: int) -> None:
         if not all((self.db_dir / name).is_file() for name in DB_NAMES):
@@ -77,6 +83,7 @@ class SyncSession:
         SyncState(manifest["generation"], True).save(self.db_dir)
 
     def start(self, *, take_over: bool = False, use_local: bool = False, use_remote: bool = False) -> None:
+        logging.info("Sync: claiming the lock...")
         try:
             self.etag = self.store.claim_lock(self.pc_id, self.pc_name)
         except LockHeld as held:
@@ -112,11 +119,12 @@ class SyncSession:
                         f"{'none' if local is None else local}, remote {remote}). Start with --sync-use-local "
                         "to upload this PC's data, or --sync-use-remote to replace it with the upload."
                     )
-        except Exception:
+        except BaseException:  # incl. Ctrl+C: never leave the lock behind after a failed start
             if not take_over:
                 self.store.release()
             raise
         self.offline()  # mark dirty: this PC is about to write
+        logging.info(f"Sync: ready (generation {self._state().generation}).")
 
     def push(self) -> None:
         try:
@@ -138,6 +146,7 @@ class SyncSession:
                 self.store.upload(snaps, generation=generation, pc_name=self.pc_name)
         SyncState(generation, True).save(self.db_dir)
         self.store.release()
+        logging.info(f"Sync: generation {generation} is the shared copy; lock released.")
         for name in DB_NAMES:  # the undo step lasts until the next successful push
             for suffix in ("", "-wal", "-shm"):
                 (self.db_dir / f"{name}.before-sync{suffix}").unlink(missing_ok=True)
@@ -149,6 +158,10 @@ class SyncSession:
 
 def build_session(settings: SyncSettings) -> SyncSession:
     import boto3  # only when sync is enabled
+
+    # Their DEBUG output is every HTTP request (and the role ARN); the app's default level is DEBUG.
+    for name in ("boto3", "botocore", "s3transfer", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     client = boto3.Session(profile_name=settings.aws_profile, region_name=settings.region).client("s3")
     return SyncSession(settings, S3Store(client, settings.bucket, settings.prefix), pc_name=socket.gethostname())

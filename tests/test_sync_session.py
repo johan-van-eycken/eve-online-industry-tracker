@@ -393,3 +393,29 @@ def test_lock_held_without_details_names_another_pc(tmp_path, s3, monkeypatch):
         a.start()
     assert str(err.value).startswith("Sync lock held by another PC since unknown time. ")
     assert str(LockHeld({})) == "Sync lock held by another PC"
+
+
+def test_ctrl_c_during_start_releases_the_lock(tmp_path, s3, monkeypatch):
+    a = _pc(tmp_path, s3, "a", "A1")
+
+    def _interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(a.store, "upload", _interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        a.start()
+    assert _lock(s3) is None  # a later start, here or on another PC, isn't blocked
+
+
+def test_build_session_quiets_the_aws_loggers(monkeypatch, tmp_path):
+    import logging
+    import sys
+    import types
+    from eve_online_industry_tracker.infrastructure.sync import session as session_mod
+
+    fake_boto3 = types.SimpleNamespace(Session=lambda **kw: types.SimpleNamespace(client=lambda name: FakeS3()))
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    for name in ("boto3", "botocore", "s3transfer", "urllib3"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    session_mod.build_session(SyncSettings("bucket", "pre", "eu-west-1", "p", tmp_path))
+    assert all(logging.getLogger(n).level == logging.WARNING for n in ("boto3", "botocore", "s3transfer", "urllib3"))
