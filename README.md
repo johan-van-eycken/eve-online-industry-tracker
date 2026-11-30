@@ -165,6 +165,79 @@ The login listener takes its port from `app.redirect_uri` in `config/config.json
 
 ---
 
+## Sharing your data between PCs (optional, AWS)
+
+By default everything stays in the local SQLite files. If you run the app on more than one PC, it can keep `database/eve_app.db` and `database/eve_oauth.db` (your data and your EVE logins) in a private S3 bucket in your own AWS account. The SDE and the settings files don't sync: run `scripts/import_sde.py` on each PC. Without a `sync` block the app works as before and never loads `boto3`.
+
+Sync happens only twice per run: on start (the app downloads the latest upload if another PC uploaded since) and on stop (`Ctrl+C`: it uploads and releases the lock). A lock in the bucket lets only one PC run at a time.
+
+### Set it up
+
+You need Terraform (1.11 or newer) and the AWS CLI. Run from the repository root. The Terraform has two parts, each applied once: `infra/aws-sync/bootstrap/` creates the bucket for the Terraform state, and `infra/aws-sync/` creates the sync bucket, the `eve-sync` user and the role it works under (modules `s3_bucket` and `iam`).
+
+Use your **personal** AWS profile throughout, never a work or default one. `aws_profile` is required in both `terraform.tfvars` files, so Terraform never falls back to `AWS_PROFILE`.
+
+If your profile was made with `aws login`, Terraform's S3 backend can't read it. Then run the `terraform` commands in a shell where you first ran `eval "$(aws configure export-credentials --profile personal --format env)"` (with your profile name), and leave `profile` out of `backend.hcl`.
+
+1. **State bucket.** `cp infra/aws-sync/bootstrap/terraform.tfvars.example infra/aws-sync/bootstrap/terraform.tfvars`, fill it in, then `terraform -chdir=infra/aws-sync/bootstrap init`, `plan` and `apply`. Its own state stays in `bootstrap/terraform.tfstate` (gitignored): keep that file.
+2. **Sync bucket, user and role.** `cp infra/aws-sync/terraform.tfvars.example infra/aws-sync/terraform.tfvars` and `cp infra/aws-sync/backend.hcl.example infra/aws-sync/backend.hcl`, fill both in (`bucket` in `backend.hcl` is the `state_bucket_name` output of step 1), then `terraform -chdir=infra/aws-sync init -backend-config=backend.hcl`, `plan` and `apply`. This creates:
+   - a private, versioned bucket;
+   - the role `<application_name>-sync-<environment>`, which can only read, write and delete objects under `<prefix>/` in it;
+   - the user `eve-sync`, which can only assume that role.
+
+   If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
+3. **Access key.** Create it by hand in the console, signed in to the same personal account (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
+4. **AWS profiles.** `aws configure --profile eve-sync-user` and paste the key. Then add the role profile to `~/.aws/config`, with the `sync_role_arn` output of step 2:
+
+   ```ini
+   [profile eve-sync]
+   role_arn = arn:aws:iam::<account>:role/eve-online-industry-tracker-sync-prod
+   source_profile = eve-sync-user
+   region = eu-west-1
+   ```
+
+   The app uses `eve-sync` and assumes the role by itself.
+5. Add a `sync` block to `config/private/secret.json` on every PC:
+
+```json
+"sync": {
+    "enabled": true,
+    "bucket": "your-unique-bucket-name",
+    "prefix": "eve-industry-tracker",
+    "region": "eu-west-1",
+    "aws_profile": "eve-sync"
+}
+```
+
+`prefix` defaults to `eve-industry-tracker`. `enabled: false` (or no block) switches sync off. `terraform.tfvars`, `backend.hcl`, `.terraform.lock.hcl` and the bootstrap state stay local (all gitignored); the sync Terraform's state is in the state bucket, so you can run it from either PC. The app can also use another profile you already have through `aws_profile`, but the `eve-sync` role is the safer choice on a second PC.
+
+### Using it
+
+- **Start first on the PC with the most complete data.** The first start uploads it. As long as nothing was uploaded yet, a start uploads at once and the flags below do nothing special. On a fresh install with no database yet, start once with `--sync-offline` so the app creates it, then start again with sync.
+- **On every other PC, the first start with sync needs `--sync-use-remote`.** It has no earlier sync, so a plain start stops with "Local data differs from the last upload". The flag replaces that PC's local data with the upload and keeps the old files as `.before-sync`. Never use `--sync-use-local` there unless that PC's data should win: it uploads that PC's data over the shared copy.
+- **Always stop with `Ctrl+C`.** Closing the terminal window skips the upload and keeps that session's data on that PC only.
+- After a download, the replaced files are kept as `eve_app.db.before-sync` and `eve_oauth.db.before-sync` (one undo step), for the local files that existed. They are removed after the next successful upload.
+- An interrupted or failed upload leaves the previous upload intact: other PCs keep downloading that one.
+- Don't copy the database folder's `sync_pc_id` file between PCs: it tells the PCs apart for the lock.
+- **Scripts:** run the scripts in `scripts/` that write to the databases only on the PC that holds the lock (the one running, or about to start, the app).
+
+Flags for `python -m eve_online_industry_tracker`:
+
+| Flag | What it does |
+|------|--------------|
+| `--take-over` | Takes the lock from another PC and continues from the last upload. Don't use it while the other PC still runs: its EVE logins keep refreshing until it stops, and its upload is refused. |
+| `--sync-use-local` | Uploads this PC's data as the new shared copy, whenever given (not only when local data differs). |
+| `--sync-use-remote` | Replaces this PC's data with the upload, whenever given (not only when local data differs). |
+| `--sync-offline` | Starts without sync and without the lock. The next sync start uploads this PC's data, or asks if another PC uploaded since. |
+
+`--sync-use-local` and `--sync-use-remote` can't be combined.
+
+### Costs
+
+About $0.03 a month for storage. Data transfer into S3 is free and requests cost a fraction of a cent. Downloads fall within AWS's free 100 GB a month of data transfer out. Old versions expire after 3 days.
+
+---
+
 ## Configuration
 
 ### `config/config.json`
@@ -331,6 +404,24 @@ You are likely behind a corporate proxy (e.g. Zscaler). The app already uses you
 
 **Startup shows `/health` 503 for a while**
 Normal — initialization runs in the background. Wait until the log shows `Flask is ready!` or open http://localhost:8501 and it will load once ready.
+
+**`Sync lock held by <pc> since <time>. Stop the app there, or start with --take-over ...`**
+Another PC is running the app, or stopped without uploading (window closed, crash). Stop it with `Ctrl+C` there. If it is gone for good, start with `--take-over` to continue from the last upload; the data of its last session is not in the upload (it stays on that PC).
+
+**`Local data differs from the last upload (local generation n, remote m). ...`**
+This PC ran without sync, ran while another PC uploaded, or this is the first start on a new PC (no earlier sync). On a new PC, or when the upload should win, start with `--sync-use-remote` (it replaces this PC's data; the old files stay as `.before-sync`). Use `--sync-use-local` only when this PC's data should win: it uploads this PC's data over the shared copy.
+
+**`Sync lock was taken over by <pc> at <time>. Nothing was uploaded ...`**
+Another PC used `--take-over` while this one ran. This session's data stays on this PC. Next start, choose with `--sync-use-local` or `--sync-use-remote`.
+
+**`Downloaded <db> does not match the upload (sha256); nothing was replaced.`**
+The download was corrupt. Nothing local changed: start again.
+
+**`Upload failed; the lock stays. Next start on this PC will retry.`** / **`Upload interrupted; the lock stays. ...`**
+The upload on stop failed (network, AWS profile) or you pressed `Ctrl+C` again. Your data is safe locally. Start the app on this PC again and stop it with `Ctrl+C` to retry.
+
+**`Sync could not reach AWS: ...`**
+Check the network and the AWS profile, or start with `--sync-offline` to run without sync.
 
 **"Logged in as the wrong character"**
 The login was for one named character and you authorized another, so the app refused it with a message naming both. Pick the right character on the EVE login page, then click **Activate** again.

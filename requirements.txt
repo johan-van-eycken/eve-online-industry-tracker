@@ -10,6 +10,9 @@ flask==3.1.1
 pulp==3.3.0
 tqdm==4.66.1
 
+# Optional database sync to S3 (imported only when sync is enabled)
+boto3==1.44.15
+
 # EVE SSO JWT validation
 PyJWT[crypto]==2.10.1
 
