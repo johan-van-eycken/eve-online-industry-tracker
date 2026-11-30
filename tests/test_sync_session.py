@@ -419,3 +419,38 @@ def test_build_session_quiets_the_aws_loggers(monkeypatch, tmp_path):
         logging.getLogger(name).setLevel(logging.DEBUG)
     session_mod.build_session(SyncSettings("bucket", "pre", "eu-west-1", "p", tmp_path))
     assert all(logging.getLogger(n).level == logging.WARNING for n in ("boto3", "botocore", "s3transfer", "urllib3"))
+
+
+def _s3_and_other_warnings():
+    import warnings
+    from urllib3.exceptions import InsecureRequestWarning
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        from eve_online_industry_tracker.infrastructure.sync.session import quiet_truststore_false_alarm
+
+        quiet_truststore_false_alarm()
+        for host in ("bucket.s3.eu-west-1.amazonaws.com", "esi.evetech.net"):
+            warnings.warn(f"Unverified HTTPS request is being made to host '{host}'. ...", InsecureRequestWarning)
+    return [str(w.message).split("'")[1] for w in seen]
+
+
+def test_truststore_false_alarm_hidden_only_for_aws(monkeypatch):
+    import ssl
+
+    fake = type("SSLContext", (), {"__module__": "truststore._api"})
+    monkeypatch.setattr(ssl, "SSLContext", fake)
+    monkeypatch.delenv("EIT_SSL_VERIFY", raising=False)
+    assert _s3_and_other_warnings() == ["esi.evetech.net"]
+
+
+def test_truststore_false_alarm_kept_without_truststore_or_with_verify_off(monkeypatch):
+    import ssl
+
+    monkeypatch.delenv("EIT_SSL_VERIFY", raising=False)
+    monkeypatch.setattr(ssl, "SSLContext", type("SSLContext", (), {"__module__": "ssl"}))
+    assert _s3_and_other_warnings() == ["bucket.s3.eu-west-1.amazonaws.com", "esi.evetech.net"]
+
+    monkeypatch.setattr(ssl, "SSLContext", type("SSLContext", (), {"__module__": "truststore._api"}))
+    monkeypatch.setenv("EIT_SSL_VERIFY", "0")
+    assert _s3_and_other_warnings() == ["bucket.s3.eu-west-1.amazonaws.com", "esi.evetech.net"]
