@@ -32,8 +32,8 @@ class SyncSettings:
 
 def pc_id(db_dir: Path) -> str:
     path = Path(db_dir) / "sync_pc_id"
-    if path.exists():
-        return path.read_text().strip()
+    if path.exists() and (value := path.read_text().strip()):
+        return value
     value = uuid.uuid4().hex
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(value)

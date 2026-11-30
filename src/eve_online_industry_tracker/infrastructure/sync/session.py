@@ -1,0 +1,133 @@
+import gzip
+import hashlib
+import socket
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .settings import SyncSettings, SyncState, pc_id
+from .snapshot import Snapshot, make_snapshot, restore_snapshot
+from .store import LockHeld, LockLost, S3Store
+
+DB_NAMES = ("eve_app.db", "eve_oauth.db")
+
+
+class SyncStop(Exception):
+    """A user-facing reason not to start (or not to push). The launcher prints it and exits 1."""
+
+
+def _gunzip_sha256(gz_path: Path) -> str:
+    digest = hashlib.sha256()
+    with gzip.open(gz_path, "rb") as gz:
+        for chunk in iter(lambda: gz.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class SyncSession:
+    def __init__(self, settings: SyncSettings, store: S3Store, *, pc_name: str):
+        self.settings = settings
+        self.store = store
+        self.pc_name = pc_name
+        self.db_dir = Path(settings.db_dir)
+        self.pc_id = pc_id(self.db_dir)
+        self.etag: str | None = None
+        self.since: str | None = None
+
+    def _state(self) -> SyncState | None:
+        try:
+            return SyncState.load(self.db_dir)
+        except (ValueError, KeyError, TypeError, OSError):
+            return None  # corrupt marker: treat as unknown, so start asks
+
+    def _snapshots(self, out_dir: str) -> dict[str, Snapshot]:
+        return {name: make_snapshot(self.db_dir / name, Path(out_dir)) for name in DB_NAMES}
+
+    def _push_local(self, generation: int) -> None:
+        with tempfile.TemporaryDirectory(dir=self.db_dir) as tmp:
+            self.store.upload(self._snapshots(tmp), generation=generation, pc_name=self.pc_name)
+        SyncState(generation, False).save(self.db_dir)
+
+    def _pull(self, manifest: dict) -> None:
+        with tempfile.TemporaryDirectory(dir=self.db_dir) as tmp:
+            downloads = {name: self.store.download(name, Path(tmp) / f"{name}.gz") for name in DB_NAMES}
+            # Verify both before replacing either, so a bad download leaves local untouched.
+            for name, gz_path in downloads.items():
+                if _gunzip_sha256(gz_path) != manifest["files"][name]["sha256"]:
+                    raise SyncStop(f"Downloaded {name} does not match the upload (sha256); nothing was replaced.")
+            for name, gz_path in downloads.items():
+                restore_snapshot(gz_path, self.db_dir / name)
+        SyncState(manifest["generation"], True).save(self.db_dir)
+
+    def start(self, *, take_over: bool = False, use_local: bool = False, use_remote: bool = False) -> None:
+        try:
+            self.etag = self.store.claim_lock(self.pc_id, self.pc_name)
+        except LockHeld as held:
+            lock = held.lock
+            if lock.get("holder") != self.pc_id and not take_over:
+                m = self.store.manifest() or {}
+                raise SyncStop(
+                    f"Sync lock held by {lock.get('pc_name')} since {lock.get('since')}. Stop the app there, "
+                    f"or start with --take-over to continue from the last upload "
+                    f"(generation {m.get('generation', 0)}, {m.get('uploaded_at', 'never')})."
+                )
+            self.etag = self.store.take_over(self.pc_id, self.pc_name)
+        # shortcut: close to the store's own timestamp, only rewritten into lock.json right before release.
+        self.since = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            manifest = self.store.manifest()
+            state = self._state()
+            if manifest is None:
+                self._push_local(1)
+            else:
+                remote = manifest["generation"]
+                local = state.generation if state else None
+                if use_remote or (state and state.clean and remote > local):
+                    self._pull(manifest)
+                elif state and remote == local:
+                    pass  # dirty after a crash or offline run: keep local, the next push uploads it
+                elif use_local:
+                    self._push_local(remote + 1)
+                else:
+                    raise SyncStop(
+                        f"Local data differs from the last upload (local generation "
+                        f"{'none' if local is None else local}, remote {remote}). Start with --sync-use-local "
+                        "to upload this PC's data, or --sync-use-remote to replace it with the upload."
+                    )
+        except SyncStop:
+            if not take_over:
+                self.store.release()
+            raise
+        self.offline()  # mark dirty: this PC is about to write
+
+    def push(self) -> None:
+        try:
+            self.etag = self.store.check_lock(self.etag, self.pc_id, self.pc_name, self.since)
+        except LockLost as lost:
+            lock = lost.lock or {}
+            raise SyncStop(
+                f"Sync lock was taken over by {lock.get('pc_name', 'another PC')} at {lock.get('since', 'unknown')}. "
+                "Nothing was uploaded, so the two PCs don't overwrite each other's data. "
+                "This session's data stays on this PC."
+            ) from lost
+        manifest = self.store.manifest() or {}
+        generation = manifest.get("generation", 0)
+        with tempfile.TemporaryDirectory(dir=self.db_dir) as tmp:
+            snaps = self._snapshots(tmp)
+            remote_files = manifest.get("files", {})
+            if any(remote_files.get(name, {}).get("sha256") != s.sha256 for name, s in snaps.items()):
+                generation += 1
+                self.store.upload(snaps, generation=generation, pc_name=self.pc_name)
+        SyncState(generation, True).save(self.db_dir)
+        self.store.release()
+
+    def offline(self) -> None:
+        state = self._state()
+        SyncState(state.generation if state else 0, False).save(self.db_dir)
+
+
+def build_session(settings: SyncSettings) -> SyncSession:
+    import boto3  # only when sync is enabled
+
+    client = boto3.Session(profile_name=settings.aws_profile, region_name=settings.region).client("s3")
+    return SyncSession(settings, S3Store(client, settings.bucket, settings.prefix), pc_name=socket.gethostname())

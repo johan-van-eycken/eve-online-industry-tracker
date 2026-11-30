@@ -44,3 +44,10 @@ def test_state_roundtrip_and_missing_is_none(tmp_path):
     SyncState(generation=3, clean=True).save(tmp_path)
     assert SyncState.load(tmp_path) == SyncState(3, True)
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_empty_pc_id_file_is_regenerated(tmp_path):
+    (tmp_path / "sync_pc_id").write_text("  \n")
+    value = pc_id(tmp_path)
+    assert len(value) == 32
+    assert (tmp_path / "sync_pc_id").read_text().strip() == value
