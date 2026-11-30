@@ -724,9 +724,10 @@ class Character:
             # Save to database
             self.save_character()
 
-            # Best-effort: refresh market fees now that standings are updated.
-            # If skills are not loaded yet, this will compute partial data and be overwritten later.
-            self.refresh_market_fees()
+            # Refresh market fees now that standings are updated, but only once skills are loaded:
+            # in refresh_all they load right after this, and refresh_skills recomputes the fees.
+            if isinstance(self.skills, dict) and self.skills.get("skills"):
+                self.refresh_market_fees()
 
             logging.debug(f"Profile data successfully refreshed for {self.character_name}.")
         
