@@ -129,12 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
     choice.add_argument(
         "--sync-use-local",
         action="store_true",
-        help="When local data differs from the last upload, upload this PC's data.",
+        help="Upload this PC's data as the new shared copy (overwrites the last upload).",
     )
     choice.add_argument(
         "--sync-use-remote",
         action="store_true",
-        help="When local data differs from the last upload, replace it with the upload.",
+        help="Replace this PC's data with the last upload (the old files stay as .before-sync).",
     )
     parser.add_argument(
         "--sync-offline",

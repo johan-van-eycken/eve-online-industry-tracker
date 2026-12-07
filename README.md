@@ -70,7 +70,7 @@ Don't skip the `pip install -U pip setuptools wheel` line. A new venv has no set
 
 ### 3. Configure
 
-All your own values go in **`config/private/secret.json`**. It isn't in the repo, so create it (UTF-8). If you start the app without it, the app writes this template for you and stops:
+All your own values go in **`config/private/secret.json`**. It isn't in the repo, so create it (UTF-8). If you start the app without it, the app writes a template with placeholders (`YOUR_CLIENT_ID`, …) and stops. Fill it in like this:
 
 ```json
 {
@@ -187,7 +187,7 @@ If your profile was made with `aws login`, Terraform's S3 backend can't read it.
 
    If you change `prefix` from the default, use the same value as `sync.prefix` in `secret.json`: a mismatch gives AccessDenied, shown as "Sync could not reach AWS".
 3. **Access key.** Create it by hand in the console, signed in to the same personal account (IAM → Users → `eve-sync` → Security credentials). Terraform deliberately doesn't create it, so the key never lands in the state.
-4. **AWS profiles.** `aws configure --profile eve-sync-user` and paste the key. Then add the role profile to `~/.aws/config`, with the `sync_role_arn` output of step 2:
+4. **AWS profiles.** `aws configure --profile eve-sync-user` and paste the key. Then add the role profile to `~/.aws/config` (Windows: `%USERPROFILE%\.aws\config`), with the `sync_role_arn` output of step 2:
 
    ```ini
    [profile eve-sync]
@@ -353,8 +353,13 @@ About 400 tests read the local SDE (`database/eve_sde.db`), and a few read a git
 │   └── private/                       # private submodule
 │       └── secret.json
 ├── database/                          # local SQLite databases and settings (gitignored)
+├── infra/
+│   └── aws-sync/                      # optional Terraform for the S3 sync (bootstrap/, modules/)
 ├── scripts/
-│   └── import_sde.py
+│   ├── import_sde.py
+│   ├── backfill_asset_acquisition_costs.py
+│   ├── backfill_corp_transfer_costs.py
+│   └── seed_structure_cache.py
 ├── tests/
 ├── docs/
 ├── streamlit_app.py                   # Streamlit entry (started by the launcher)
@@ -422,6 +427,15 @@ The upload on stop failed (network, AWS profile) or you pressed `Ctrl+C` again. 
 
 **`Sync could not reach AWS: ...`**
 Check the network and the AWS profile, or start with `--sync-offline` to run without sync.
+
+**`Sync settings could not be loaded: ...`**
+The `sync` block in `secret.json` is there but invalid (for example `bucket` is missing). Fix it, or set `"enabled": false`.
+
+**`Sync start interrupted; the lock was released. ...`**
+You pressed `Ctrl+C` while the start was syncing. The lock is free again, so just start again. If that start says "Local data differs", start once with `--sync-use-local`, as the message says.
+
+**`The sync lock stays on this PC; the next start here continues, another PC needs --take-over.`**
+Flask or Streamlit stopped unexpectedly, so nothing was uploaded. Start the app on this PC again and stop it with `Ctrl+C` to upload. Another PC can only start with `--take-over`, without this session's data.
 
 **"Logged in as the wrong character"**
 The login was for one named character and you authorized another, so the app refused it with a message naming both. Pick the right character on the EVE login page, then click **Activate** again.
