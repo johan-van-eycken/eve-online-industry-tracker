@@ -206,6 +206,9 @@ class ChainPlan:
     #: of a blueprint of the row's type with that ME and at least those runs,
     #: or None. None for a hand-built plan: no parallel jobs.
     claim_parallel_blueprint: Any = field(default=None, repr=False, compare=False)
+    #: (decision, max_runs, ME, pilot id) -> the free BPC a cut batch uses
+    #: whole instead ({item_id, owner_character_id, runs}), or None.
+    swap_to_fitting_bpc: Any = field(default=None, repr=False, compare=False)
     #: (parents built today, component types sub-built today) -> sub-component
     #: decisions for the parents' next batch, net of the stock today leaves.
     #: None for a hand-built plan: nothing is built ahead.

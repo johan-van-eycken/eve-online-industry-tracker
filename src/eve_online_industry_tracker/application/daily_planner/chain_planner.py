@@ -717,21 +717,62 @@ class ChainPlanner:
                 unknown_rig,
             )
 
-        def _claim_parallel(decision: ItemDecision, runs: int, material_efficiency: int) -> dict[str, Any] | None:
-            # A free blueprint of the row's type for one more job of the same
-            # batch: a BPC with enough runs first (most runs first), then a BPO,
-            # at the batch's ME so its materials stay exact. Named items only.
+        def _fitting(
+            decision: ItemDecision, material_efficiency: int, max_runs: int, owner_ok: Any,
+        ) -> list[tuple[str, Any, int]]:
+            # Free blueprints of the row's type at the batch's ME (its materials
+            # stay exact), named items only: BPCs a job uses whole (runs within
+            # max_runs), most runs first, corp before a pilot's, lowest item;
+            # then the BPOs in asset order.
             bp_type_id = orow.get_blueprint_type_id(decision.overview_row) or 0
-            label = f"manufacture of {decision.type_name} ({decision.type_id}), parallel job"
+            bpcs, bpos = [], []
             for kind, key, asset in ledger.free_blueprints(bp_type_id):
                 if not isinstance(key, int) or isinstance(key, bool):
                     continue
                 if _blueprint_efficiency(asset, "material") != int(material_efficiency):
                     continue
-                if kind == "bpc" and _blueprint_runs(asset) < int(runs):
+                if not owner_ok(ledger.owner_of(key)):
+                    continue
+                if kind == "bpo":
+                    bpos.append((kind, key, 0))
+                elif 0 < _blueprint_runs(asset) <= int(max_runs):
+                    bpcs.append((_blueprint_runs(asset), ledger.owner_of(key) is not None, key))
+            bpcs.sort(key=lambda e: (-e[0], e[1], e[2]))
+            return [("bpc", key, runs) for runs, _, key in bpcs] + bpos
+
+        def _claim_parallel(
+            decision: ItemDecision, runs: int, material_efficiency: int, *, max_runs: int | None = None,
+        ) -> dict[str, Any] | None:
+            # A free blueprint for one more job of the batch: a BPC it uses
+            # whole within max_runs (default the batch's runs), else a BPO
+            # when the room holds the whole batch.
+            bound = int(runs) if max_runs is None else int(max_runs)
+            label = f"manufacture of {decision.type_name} ({decision.type_id}), parallel job"
+            for kind, key, bp_runs in _fitting(decision, material_efficiency, bound, lambda owner: True):
+                if kind == "bpo" and bound < int(runs):
                     continue
                 if ledger.claim(key, decision.type_id, label):
-                    return {"item_id": key, "owner_character_id": ledger.owner_of(key), "kind": kind}
+                    return {"item_id": key, "owner_character_id": ledger.owner_of(key), "kind": kind,
+                            "runs": bp_runs if kind == "bpc" else int(runs)}
+            return None
+
+        def _swap(decision: ItemDecision, max_runs: int, material_efficiency: int,
+                  character_id: int) -> dict[str, Any] | None:
+            # The batch must be cut to max_runs: the free BPC it uses whole
+            # instead (corp or the pilot's own), and the batch's own BPC goes back.
+            label = f"manufacture of {decision.type_name} ({decision.type_id}), whole BPC"
+            for kind, key, bp_runs in _fitting(decision, material_efficiency, max_runs,
+                                      lambda owner: owner is None or owner == int(character_id)):
+                if kind != "bpc" or not ledger.claim(key, decision.type_id, label):
+                    continue
+                bp_type_id = orow.get_blueprint_type_id(decision.overview_row) or 0
+                for segment in research_first.job_segments(decision.overview_row) or []:
+                    item = research_first.segment_bpc_item_id(segment)
+                    own = ledger.bpc_key(bp_type_id, item) if item is not None else None
+                    if own is not None and own != key:
+                        ledger.release(own, decision.type_id)
+                return {"item_id": key, "owner_character_id": ledger.owner_of(key),
+                        "runs": bp_runs}
             return None
 
         return ChainPlan(
@@ -746,6 +787,7 @@ class ChainPlanner:
             replan_released=_replan,
             undo_replan=_undo_replan,
             claim_parallel_blueprint=_claim_parallel,
+            swap_to_fitting_bpc=_swap,
             plan_ahead_sub_builds=_ahead,
         )
 

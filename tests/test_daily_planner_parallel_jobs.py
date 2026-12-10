@@ -187,14 +187,17 @@ def test_the_chain_planner_books_free_bpcs_of_the_batchs_me_and_runs_once_each()
     decision = _decision(row)
     phase1 = {**_SUB_PHASE1, "bpc_assets_by_type_id": {999: [
         _bpc(501, runs=10, me=10),   # the batch's own BPC
-        _bpc(502, runs=20, me=10),   # free, enough runs, same ME
+        _bpc(502, runs=10, me=10),   # free, the batch's runs, same ME
         _bpc(503, runs=10, me=8),    # other ME: other materials
-        _bpc(504, runs=5, me=10),    # too few runs for the batch
+        _bpc(504, runs=5, me=10),    # a remnant: only within a bound of 5
         _bpc(505, runs=10, me=10),   # in an active job
+        _bpc(507, runs=20, me=10),   # more runs than the batch: cut, it would leave a remnant
     ]}, "busy_blueprint_item_ids": [505]}
     plan = _planner(own_parent_blueprints=False).plan_chain([decision], phase1)
     first = plan.claim_parallel_blueprint(decision, 10, 10)
-    assert first == {"item_id": 502, "owner_character_id": None, "kind": "bpc"}
+    assert first == {"item_id": 502, "owner_character_id": None, "kind": "bpc", "runs": 10}
+    assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=4) is None
+    assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=5)["item_id"] == 504
     assert plan.claim_parallel_blueprint(decision, 10, 10) is None
 
 
