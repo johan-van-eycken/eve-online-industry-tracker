@@ -87,7 +87,10 @@ def sale_stock(
                                    cost, source, _parse(row.acquisition_date), IN_MARKET))
 
         snapshots: dict[int, datetime] = {}
-        for owner_id, observed in app_session.query(owner_of(history), history.observed_at).distinct():
+        # Only asset refreshes are snapshots: the jobs refresh writes "historical_backfill" rows stamped with
+        # a job's completion time, which says nothing about the assets.
+        for owner_id, observed in app_session.query(owner_of(history), history.observed_at).filter(
+                history.snapshot_source == "asset_refresh").distinct():
             moment = _parse(observed)
             if moment and (owner_id not in snapshots or moment > snapshots[owner_id]):
                 snapshots[owner_id] = moment

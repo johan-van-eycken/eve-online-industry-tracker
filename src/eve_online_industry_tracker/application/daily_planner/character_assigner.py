@@ -3315,7 +3315,8 @@ def _take_buy_exit(decision: ItemDecision, action: AssignedAction, row: dict[str
     batch, cost = orow.get_manufacturing_job(row).get("runs"), orow.get_total_cost(row)
     if take is None or action.quantity is None:
         if split is not None and split.unknown_reason:
-            action.notes = f"{action.notes}; buy book unknown: {split.unknown_reason.removeprefix('buy book unknown: ')}"
+            # No take: the split could not be priced (sell price or batch cost), which says nothing of the book.
+            action.notes = f"{action.notes}; buy split unknown: {split.unknown_reason.removeprefix('buy book unknown: ')}"
         return
     if row is decision.overview_row:
         took = take(int(action.quantity))

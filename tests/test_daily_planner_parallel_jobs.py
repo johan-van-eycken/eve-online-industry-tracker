@@ -261,6 +261,7 @@ from functools import partial  # noqa: E402
 
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (  # noqa: E402
     BuyBookLedger,
+    ExitSplit,
     planner_margin_ok,
 )
 
@@ -316,6 +317,14 @@ def test_a_row_without_a_buy_part_gets_no_note_and_an_unknown_book_its_reason():
     [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
     assert job.buy_exit_units is None   # unknown, not a known empty book
     assert "; buy book unknown: HTTP 502" in job.notes and "unknown: buy book" not in job.notes
+
+
+def test_an_unknown_sell_price_or_batch_cost_is_no_book_reason():
+    d, _ledger = on_book([], runs=10)
+    d.exit_take = None
+    d.exit_split = ExitSplit(0, 0.0, 0.0, None, 10, "sell price or batch cost unknown")
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert "; buy split unknown: sell price or batch cost unknown" in job.notes and "buy book" not in job.notes
 
 
 def test_a_variant_row_gates_the_buy_orders_on_its_own_unit_cost():

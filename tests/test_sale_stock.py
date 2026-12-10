@@ -41,8 +41,9 @@ def _from_job(asset, job_id):
     return asset
 
 
-def _snapshot(observed_at):
-    return CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at=observed_at, type_id=1)
+def _snapshot(observed_at, source="asset_refresh"):
+    return CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at=observed_at, type_id=1,
+                                        snapshot_source=source)
 
 
 def _db(app_engine, *rows):
@@ -93,6 +94,14 @@ def test_a_delivered_job_counts_until_the_assets_show_it(app_engine):
         ("to deliver", datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc))]
 
 
+def test_a_jobs_own_backfill_row_is_no_asset_snapshot(app_engine):
+    """The jobs refresh writes a historical_backfill row stamped with the completion time."""
+    session = _db(app_engine, _snapshot("2026-12-10T06:00:00Z"),
+                  _snapshot("2026-12-10T10:30:00Z", source="historical_backfill"),
+                  _job(1, "delivered", completed="2026-12-10T10:30:00Z"))
+    assert [l.status for l in sale_stock(session, ["Market"], now=NOW)] == ["to deliver"]
+
+
 def test_a_job_whose_output_is_already_in_market_counts_once(app_engine):
     session = _db(app_engine, _snapshot("2026-12-10T10:00:00Z"), _from_job(_asset(1, 77, qty=4), 1),
                   _job(1, "active"), _from_job(_asset(2, 77, qty=4), 2),
@@ -126,14 +135,41 @@ class _Pricing:
     hub = 200.0
     fees = (0.05, 0.03, None)
 
+    reads: list = []
+    expire_after_first_read = False
+    warm_calls: list = []
+    warm_fails = False
+    cold_until_warm = False
+
     def __init__(self, *, state):
-        pass
+        from types import SimpleNamespace
+        self._market_pricing = SimpleNamespace(get_type_price_map=self._warm)
+
+    def _warm(self, **kwargs):
+        _Pricing.warm_calls.append(kwargs)
+        if _Pricing.warm_fails:
+            from sqlalchemy.exc import SQLAlchemyError
+            raise SQLAlchemyError("boom")
+        _Pricing.cold_until_warm = False
+        return {}
+
+    def _read(self, type_id):
+        _Pricing.reads.append(type_id)
+        if _Pricing.unknown_book:
+            return None, _Pricing.unknown_book
+        if _Pricing.cold_until_warm or (_Pricing.expire_after_first_read and len(_Pricing.reads) > 1):
+            return None, "not cached"
+        return [[150.0, 3], [90.0, 2]], None
 
     def _buy_levels_unknown_reason(self, type_id):
-        return _Pricing.unknown_book
+        return self._read(type_id)[1]
 
     def _get_buy_levels(self, *, type_id):
-        return [[150.0, 3], [90.0, 2]]
+        return self._read(type_id)[0] or []
+
+    def _get_buy_levels_with_reason(self, *, type_id):
+        levels, reason = self._read(type_id)
+        return levels or [], reason
 
     def _get_orderbook_levels(self, *, type_id):
         return [[200.0, 10]]
@@ -159,7 +195,8 @@ def _route_client(app_engine, sde_engine, monkeypatch, *rows):
     import flask_app.routes.daily_planner as routes
 
     _db(app_engine, *rows).close()
-    _Pricing.suggested = []
+    _Pricing.suggested, _Pricing.reads, _Pricing.warm_calls = [], [], []
+    _Pricing.expire_after_first_read = _Pricing.warm_fails = _Pricing.cold_until_warm = False
     _Pricing.fifo = (120.0, "manufactured", "ledger_fifo", "fifo: industry job 1")
     _Pricing.unknown_book, _Pricing.hub, _Pricing.fees = None, 200.0, (0.05, 0.03, None)
     monkeypatch.setattr(routes, "require_ready", lambda s: None)
@@ -255,3 +292,25 @@ def test_an_unknown_hub_price_makes_the_sell_part_unknown(app_engine, sde_engine
     (row,) = _rows(client)["rows"]
     assert row["sell"]["advised_price"] is None and row["sell"]["unknown_reason"] == "hub sell price unknown"
     assert not _Pricing.suggested
+
+
+def test_a_cold_buy_view_cache_is_warmed_once_for_all_types(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5), _asset(2, 35, qty=2))
+    _Pricing.cold_until_warm = True
+    rows = _rows(client)["rows"]
+    assert _Pricing.warm_calls == [{"type_ids": [34, 35], "hub": "jita", "side": "buy"}]
+    assert all(r["buy"]["unknown_reason"] is None for r in rows)
+
+
+def test_a_failed_warm_up_keeps_the_explicit_unknown_reason(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    _Pricing.cold_until_warm = _Pricing.warm_fails = True
+    (row,) = _rows(client)["rows"]
+    assert row["buy"]["unknown_reason"] == "not cached"
+
+
+def test_one_buy_book_read_cannot_turn_unknown_into_no_buyers(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    _Pricing.expire_after_first_read = True  # a second read would find the cache expired
+    (row,) = _rows(client)["rows"]
+    assert len(_Pricing.reads) == 1 and row["buy"]["units"] == 3 and row["buy"]["unknown_reason"] is None

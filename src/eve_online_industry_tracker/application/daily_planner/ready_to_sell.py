@@ -15,6 +15,8 @@ from eve_online_industry_tracker.application.daily_planner.sale_stock import (
     IN_MARKET, StockLine, container_names, sale_stock,
 )
 from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
+from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
+from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +77,18 @@ def ready_to_sell(
     type_ids = sorted({g["line"].type_id for g in groups})
     books: dict[int, list[tuple]] = {}
     unknown: dict[int, str] = {}
+    try:  # the route reads the 1 h buy-view cache only: fill it once for all types (a failure leaves "not cached")
+        pricing._market_pricing.get_type_price_map(type_ids=type_ids, hub="jita", side="buy")
+    except AdminSettingInvalid:
+        raise  # a stored invalid setting fails loudly, naming it
+    except (SQLAlchemyError, *ESI_REQUEST_ERRORS) as exc:   # a bug propagates
+        logger.warning("Ready to sell: buy-book warm-up failed: %s", exc)
     for type_id in type_ids:
-        reason = pricing._buy_levels_unknown_reason(type_id)
+        levels, reason = pricing._get_buy_levels_with_reason(type_id=type_id)
         if reason:
             unknown[type_id] = reason
         else:
-            books[type_id] = [(float(p), int(v), 1) for p, v in pricing._get_buy_levels(type_id=type_id)]
+            books[type_id] = [(float(p), int(v), 1) for p, v in levels]
     ledger = BuyBookLedger(books, unknown)
     missing = [t for t in type_ids if not next(g["line"].type_name for g in groups if g["line"].type_id == t)]
     resolved = resolve_names(missing) if missing else {}

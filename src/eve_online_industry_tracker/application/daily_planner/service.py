@@ -200,6 +200,11 @@ def compute_freshness_stats(
     item's `snapshot_buy_price`, with the same threshold: an item is
     comparable when either price is known on both sides, and stale when
     either drifted.
+
+    A move of the best buy price marks a plan stale from the next UTC day's
+    first buy-book read or a recompute, not within the plan's own day: the
+    Market Orders reads are insert-or-ignore, so the day's snapshot row is the
+    plan's own read.
     """
     threshold = abs(float(drift_threshold_pct)) / 100.0
     total = len(plan_items)

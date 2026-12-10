@@ -590,14 +590,21 @@ class PricingSuggestionService:
         (_buy_levels_unknown_reason tells that apart). A read book is the
         day's buy-book snapshot of the type when the day has none yet (the
         plan's fresh read is never overwritten by this cached one)."""
-        levels, _ = self._read_buy_levels(type_id=type_id, region_id=region_id)
+        return self._get_buy_levels_with_reason(type_id=type_id, region_id=region_id)[0]
+
+    def _get_buy_levels_with_reason(
+        self, *, type_id: int, region_id: int = 10000002,
+    ) -> tuple[list[list[float]], str | None]:
+        """(_get_buy_levels, _buy_levels_unknown_reason) from ONE cache read, so a TTL expiring in between cannot
+        turn an unknown book into "no buyers"."""
+        levels, reason = self._read_buy_levels(type_id=type_id, region_id=region_id)
         if levels is None:
-            return []
+            return [], reason
         from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
         # The cached view was already cut to orderbook_depth when it was written.
         market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels),
                                             only_if_new=True)
-        return levels
+        return levels, None
 
     def _buy_levels_unknown_reason(self, type_id: int, region_id: int = 10000002) -> str | None:
         """Why the type's buy book is unknown ("not cached", "cache read failed: ..."); None for a known book,
