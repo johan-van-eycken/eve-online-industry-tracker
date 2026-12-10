@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from eve_online_industry_tracker.application.daily_planner.buy_exit import ExitSplit
+
 
 @dataclass
 class PipelineState:
@@ -48,6 +50,13 @@ class ScoredItem:
     # (missing cost basis or job time)". Additive field with a safe default
     # so existing construction sites keep working.
     unscoreable_reason: str | None = None
+    # The batch over buy orders and a sell order (ledger peek; None: no buy book was passed).
+    # absolute_profit_per_batch and margin_pct are the blend of both parts when it has buy units.
+    exit_split: ExitSplit | None = None
+    # units -> ExitSplit at that many units (BuyBookLedger.peek, cost, tax and margin bound); None: no split.
+    exit_peek: Any = field(default=None, repr=False, compare=False)
+    # A unit's sell-order proceeds net of sales tax and broker fee.
+    sell_unit_net: float | None = None
 
 
 @dataclass
@@ -85,8 +94,9 @@ class ItemDecision:
     # clamped; weighs the profit in the slot order. 1.0 = no history.
     accuracy_ema: float = 1.0
     # Phase 4 build rules (set on a build; on a skip/watch only what was computed
-    # before the rule fired): days to sell the capped batch plus the pipeline,
-    # its profit/cost per day, and how many runs the market absorbs.
+    # before the rule fired): days to sell the capped batch's sell-order units plus
+    # the pipeline (0 when the buy orders take it all), its profit/cost per day of
+    # build and sell time, and how many runs the market absorbs.
     expected_days_to_sell: float | None = None
     capital_return_per_day: float | None = None
     market_cap_runs: int | None = None
@@ -96,6 +106,10 @@ class ItemDecision:
     # PipelineState.momentum_signal, persisted for the Build Plan table.
     # None: not analysed (a sub-component).
     momentum_signal: float | None = None
+    # Copied from ScoredItem (see there); profit_at() reads them.
+    exit_split: ExitSplit | None = None
+    exit_peek: Any = field(default=None, repr=False, compare=False)
+    sell_unit_net: float | None = None
     # Chain context flag — True for sub-components added in Phase 5 Pass 2
     is_sub_component: bool = False
     # overview row snapshot for downstream phases

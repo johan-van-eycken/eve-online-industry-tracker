@@ -5,8 +5,14 @@ In Phase A, competition_index=None → competition_factor=1.0, mineral_squeeze_p
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Any
 
+from eve_online_industry_tracker.application.daily_planner.buy_exit import (
+    BuyBookLedger,
+    ExitSplit,
+    planner_margin_ok,
+)
 from eve_online_industry_tracker.application.daily_planner.input_row import PlannerInputRow
 from eve_online_industry_tracker.application.daily_planner.learning_weights import read_weight
 from eve_online_industry_tracker.application.daily_planner.models import PipelineState, ScoredItem
@@ -23,6 +29,7 @@ DEFAULT_MINERAL_SQUEEZE_FACTOR: float = float(_PLANNER_SETTINGS["planner_mineral
 #: planner_saturation_full_days, for a caller without settings.
 DEFAULT_SATURATION_FLOOR: float = float(_PLANNER_SETTINGS["planner_saturation_floor"]["default"])
 DEFAULT_SATURATION_FULL_DAYS: int = int(_PLANNER_SETTINGS["planner_saturation_full_days"]["default"])
+DEFAULT_MIN_MARGIN_PCT: float = float(_PLANNER_SETTINGS["planner_min_margin_pct"]["default"])
 
 
 class ProfitabilityScorer:
@@ -39,9 +46,14 @@ class ProfitabilityScorer:
         mineral_squeeze_factor: float = DEFAULT_MINERAL_SQUEEZE_FACTOR,  # daily_planner/planner_mineral_squeeze_factor
         saturation_floor: float = DEFAULT_SATURATION_FLOOR,  # daily_planner/planner_saturation_floor
         saturation_full_days: int = DEFAULT_SATURATION_FULL_DAYS,  # daily_planner/planner_saturation_full_days
+        buy_ledger: BuyBookLedger | None = None,  # the plan's buy books; None: sell orders only, as before
+        sales_tax: float | None = None,  # the row's sales tax fraction; None: unknown
+        min_margin_pct: float = DEFAULT_MIN_MARGIN_PCT,  # daily_planner/planner_min_margin_pct
     ) -> ScoredItem:
         """Apply Phase 3 multipliers and return a ScoredItem. The caller reads
-        the mineral squeeze factor and the two saturation settings per compute."""
+        the mineral squeeze factor and the two saturation settings per compute.
+        With a buy ledger the batch is split over the buy orders and a sell
+        order (_split_over_exits), and its profit and margin are the blend."""
         type_id = pipeline.type_id
 
         # ── Base values ───────────────────────────────────────────────────────
@@ -148,6 +160,11 @@ class ProfitabilityScorer:
         absolute_profit_per_batch, cost_basis_reason = _compute_absolute_profit(row, market_depth)
         if cost_basis_reason is not None:
             unscoreable_reasons.append(cost_basis_reason)
+        split: dict[str, Any] = {}
+        if buy_ledger is not None:
+            split = _split_over_exits(row, market_depth, buy_ledger, sales_tax, min_margin_pct)
+            absolute_profit_per_batch = split.pop("profit", absolute_profit_per_batch)
+            margin_pct = split.pop("margin_pct", margin_pct)
 
         return ScoredItem(
             type_id=type_id,
@@ -164,6 +181,7 @@ class ProfitabilityScorer:
             isk_per_hour=isk_per_hour,
             margin_pct=margin_pct,
             unscoreable_reason="; ".join(unscoreable_reasons) or None,
+            **split,
         )
 
 
@@ -202,6 +220,35 @@ def _compute_absolute_profit(
     if row.profit_amount is not None:
         return row.profit_amount, None
     return 0.0, "no cost basis (material cost and profit unavailable)"
+
+
+def _split_over_exits(
+    row: PlannerInputRow, market_depth: Any | None, ledger: BuyBookLedger, sales_tax: float | None,
+    min_margin_pct: float,
+) -> dict[str, Any]:
+    """The batch split over the buy orders (ledger peek, no broker fee) and a
+    sell order for the rest at _compute_absolute_profit's net price: the
+    ScoredItem's exit fields, plus the blended "profit" and "margin_pct" when
+    the buy orders take units. Without them the row keeps today's figures. A
+    row _compute_absolute_profit does not price on its net share and whole
+    cost gets no buy part, with the reason."""
+    sell_price = _sell_price(market_depth)
+    raw = row.raw if isinstance(row.raw, dict) else {}
+    gross = orow._as_optional_float(raw.get("gross_sale_value"))
+    net = orow._as_optional_float(raw.get("net_proceeds"))
+    total_cost = orow.get_total_cost(raw)
+    if sell_price is None or not gross or gross <= 0 or not net or net <= 0 or total_cost is None or row.quantity <= 0:
+        return {"exit_split": ExitSplit(0, 0.0, 0.0, None, row.quantity, "sell price or batch cost unknown")}
+    sell_unit_net = sell_price * net / gross
+    peek = partial(ledger.peek, row.type_id, unit_cost=total_cost / row.quantity, sales_tax=sales_tax,
+                   keep=planner_margin_ok(min_margin_pct))
+    split = peek(row.quantity)
+    out: dict[str, Any] = {"exit_split": split, "exit_peek": peek, "sell_unit_net": sell_unit_net}
+    if split.buy_units:
+        proceeds = split.buy_net + split.sell_units * sell_unit_net
+        out["profit"] = proceeds - total_cost
+        out["margin_pct"] = (proceeds - total_cost) / proceeds * 100.0
+    return out
 
 
 def _margin_at_sale_price(row: PlannerInputRow, sell_price: float | None) -> float | None:

@@ -987,6 +987,9 @@ class DailyPlannerService:
         trit_trend_7d: float | None = phase1.get("trit_trend_7d")
         squeeze_factor = self._mineral_squeeze_factor()
         saturation = self._saturation_settings()
+        buy_ledger = phase1.get("buy_ledger")
+        sales_tax_by_type: dict[int, float] = phase1.get("sales_tax_by_type") or {}
+        min_margin_pct = float(_adm(self._admin, "planner_min_margin_pct"))
         scored = []
         for ps in pipeline_states:
             row = input_by_type.get(ps.type_id)
@@ -1010,6 +1013,9 @@ class DailyPlannerService:
                     trit_trend_7d=trit_trend_7d,
                     mineral_squeeze_factor=squeeze_factor,
                     **saturation,
+                    buy_ledger=buy_ledger,
+                    sales_tax=sales_tax_by_type.get(ps.type_id),
+                    min_margin_pct=min_margin_pct,
                 )
                 scored.append(scored_item)
             except (TypeError, ValueError):

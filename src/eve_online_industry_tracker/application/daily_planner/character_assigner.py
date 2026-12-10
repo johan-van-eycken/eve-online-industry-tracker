@@ -49,6 +49,8 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
     batch_fraction as _batch_fraction,
     check_deadlines,
     day_sized_runs,
+    exit_at,
+    profit_at,
     slot_day_profit as _slot_day_profit,
 )
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction, ItemDecision
@@ -194,8 +196,9 @@ class CharacterAssigner:
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
 
-        def value(d: ItemDecision) -> float:
-            return _resource_value(d, self._job_runs(d), slots, money, max_sell_days)
+        def value(d: ItemDecision, prior_jobs: int = 0) -> float:
+            runs = self._job_runs(d)
+            return _resource_value(d, runs, slots, money, max_sell_days, prior_runs=(runs or 0) * prior_jobs)
         self._job_value = value
         top_level.sort(key=lambda d: (-value(d), -(d.capital_return_per_day or 0), -d.adjusted_score))
         need = sum(_job_capital(d, self._job_runs(d)) for d in top_level[:slots])
@@ -3173,9 +3176,10 @@ _BPO_SOURCE = "owned_blueprint_original"
 def _with_extras(top_level: list[ItemDecision], slots: int, job_runs: Any, job_value: Any):
     """(decision, extra) in job_value order (_resource_value): every first job, and
     each product's possible extra jobs (market_room_runs / its runs - 1, at
-    most the free slots) at the same value, after the first jobs of that
-    value. An extra job beats a weaker product's first job; whether it gets
-    a blueprint, a slot and the wallet is _parallel_step's to say."""
+    most the free slots) at their own value (job_value(decision, earlier jobs):
+    the buy orders fill the first jobs), after the first jobs of that value.
+    An extra job beats a weaker product's first job; whether it gets a
+    blueprint, a slot and the wallet is _parallel_step's to say."""
     entries: list[tuple[float, int, int, ItemDecision, bool]] = []
     for index, decision in enumerate(top_level):
         runs = job_runs(decision)
@@ -3183,8 +3187,8 @@ def _with_extras(top_level: list[ItemDecision], slots: int, job_runs: Any, job_v
         entries.append((-value, 0, index, decision, False))
         room = getattr(decision, "market_room_runs", None)
         if runs and room is not None and value > 0:
-            for _ in range(min(slots, max(0, int(room) // int(runs) - 1))):
-                entries.append((-value, 1, index, decision, True))
+            for prior in range(1, 1 + min(slots, max(0, int(room) // int(runs) - 1))):
+                entries.append((-job_value(decision, prior), 1, index, decision, True))
     entries.sort(key=lambda e: e[:3])
     return [(e[3], e[4]) for e in entries]
 
@@ -3241,32 +3245,43 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
 
 
 def _sell_days(decision: ItemDecision, runs: int | None) -> float:
-    """Days until a job of `runs` is sold: the decision's expected days for its
-    market-capped batch, plus the extra units over the sell rate; at least 1."""
+    """Days until a job of `runs` is sold to its sell order: the decision's
+    expected days for its market-capped batch, plus the extra sell-order units
+    (exit_at) over the sell rate; at least 1."""
     days = float(getattr(decision, "expected_days_to_sell", None) or 0.0)
     velocity = float(getattr(decision, "effective_velocity", None) or 0.0)
     batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
     cap = getattr(decision, "market_cap_runs", None) or batch
-    quantity = orow.get_product_quantity(decision.overview_row)
-    if runs and isinstance(batch, int) and batch > 0 and cap and velocity > 0 and quantity > 0:
-        days += (runs - cap) * (quantity / batch) / velocity
+    if runs and isinstance(batch, int) and batch > 0 and cap and velocity > 0:
+        # shortcut: a capped batch the buy orders take whole has 0 expected days, so a larger job's
+        # sell units are counted without the pipeline's days; store pipeline_units if that matters.
+        at, at_cap = exit_at(decision, decision.overview_row, runs), exit_at(decision, decision.overview_row, cap)
+        days += (at[1] - at_cap[1]) / velocity
     return max(1.0, days)
 
 
 def _resource_value(
     decision: ItemDecision, runs: int | None, slots: int, budget: float | None, max_sell_days: float,
+    *, prior_runs: int = 0,
 ) -> float:
-    """The job's profit (weighed by its learned accuracy) per share of the two
-    limits it uses: its slot-days of the free slots, plus its capital x days
-    to sell of budget x max days to sell (0 without a budget: then only the
-    slots count, profit per slot-day). 0 when unknown."""
+    """The job's profit (profit_at, weighed by its learned accuracy) per share
+    of the two limits it uses: its slot-days of the free slots, plus its
+    capital x days to sell of budget x max days to sell (0 without a budget:
+    then only the slots count, profit per slot-day). A parallel job after
+    `prior_runs` runs of earlier jobs gets the profit those runs leave it
+    (the buy orders fill the earlier jobs first). 0 when unknown."""
     fraction = _batch_fraction(decision, runs)
     seconds = orow.get_elapsed_time_seconds(decision.overview_row)
     if fraction is None or not seconds or seconds <= 0:
         return 0.0
     # What past plans of this product realized against their prediction.
     learned = float(getattr(decision, "accuracy_ema", 1.0) or 1.0)
-    profit = (getattr(decision, "absolute_profit_per_batch", None) or 0.0) * fraction * learned
+    split = getattr(decision, "exit_split", None)
+    if prior_runs and split is not None and split.buy_units:
+        profit = (profit_at(decision, prior_runs + runs) or 0.0) - (profit_at(decision, prior_runs) or 0.0)
+    else:  # linear: an extra job is worth the first one exactly
+        profit = profit_at(decision, runs) or 0.0
+    profit *= learned
     slot_share = max(1, math.ceil(seconds * fraction / DAY_SECONDS)) / max(1, slots)
     capital_share = 0.0
     if budget and budget > 0 and max_sell_days > 0:
