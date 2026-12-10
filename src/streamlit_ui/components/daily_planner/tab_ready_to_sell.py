@@ -16,6 +16,10 @@ def _note(row: dict[str, Any]) -> str:
         parts.append(f"buy orders unknown: {row['buy']['unknown_reason']}")
     if (row.get("sell") or {}).get("unknown_reason"):
         parts.append(f"sell order unknown: {row['sell']['unknown_reason']}")
+    if row.get("name_unknown"):
+        parts.append("type name unknown")
+    if row.get("fees_note"):
+        parts.append(row["fees_note"])
     return "; ".join(parts)
 
 
@@ -43,6 +47,8 @@ def ready_to_sell_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 def render_tab_ready_to_sell(state: DailyPlannerPageState) -> None:
     st.subheader("Ready to sell")
+    st.caption("Buy units here are computed for this stock alone, independent of the plan's own reservation of "
+               "the buy book.")
     st.caption("Stock in the sale containers and jobs still to deliver, newest first: the units Jita buy orders "
                "take at a profit now, and the advised sell order for the rest. Nothing is placed.")
     try:
@@ -58,4 +64,10 @@ def render_tab_ready_to_sell(state: DailyPlannerPageState) -> None:
         return
     import pandas as pd
 
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    isk = st.column_config.NumberColumn(format="%,.2f")
+    st.dataframe(
+        pd.DataFrame(rows), hide_index=True, width="stretch",
+        column_config={
+            "Cost/unit": isk, "Lowest buy price": isk, "Buy profit": isk, "Advised price": isk, "ISK/day": isk,
+            "Est. days": st.column_config.NumberColumn(format="%.1f"),
+        })

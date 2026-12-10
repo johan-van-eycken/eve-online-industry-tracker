@@ -91,28 +91,34 @@ def ready_to_sell(
         corp_id = line.owner_id if line.owner_kind == "corporation" else None
         character_id = fallback_character_id if corp_id is not None else line.owner_id
         cost, cost_reason = None, None
-        if g["unknown"]:
-            cost_reason = g["unknown"]
-        elif line.status == IN_MARKET:
+        if line.status == IN_MARKET:  # always the FIFO next lot, as Market Orders; the asset's own cost is no gate
             if character_id is None:
                 cost_reason = "no character to look the cost basis up with"
             else:
                 cost, _src, _kind, detail = pricing._get_cost_basis(
                     character_id=character_id, type_id=line.type_id, corporation_id=corp_id)
                 cost_reason = None if cost else f"no cost basis ({detail})"
+        elif g["unknown"]:
+            cost_reason = g["unknown"].removeprefix("unknown: ")
         else:
             cost = g["cost_sum"] / g["units"]
-        sales_tax = pricing._get_fees(character_id=character_id)[0] if character_id is not None else None
+        sales_tax, fees_note = None, None
+        if character_id is not None:
+            sales_tax, _broker, fees_note = pricing._get_fees(character_id=character_id)
         split = ledger.take(line.type_id, g["units"], cost, sales_tax=sales_tax,
                             keep=advice_margin_ok(fraction, sales_tax or 0.0, 0.0))  # no broker fee on a sale to a buy order
         buy_reason = split.unknown_reason
         if cost_reason:
             buy_reason = f"cost unknown: {cost_reason}"
             notes.append(f"{line.type_name or resolved.get(line.type_id) or line.type_id}: {buy_reason}")
+        name_unknown = not (line.type_name or resolved.get(line.type_id))
+        if name_unknown:
+            notes.append(f"type {line.type_id}: type name unknown (not in the assets or the SDE)")
         profit = split.buy_net - split.buy_units * cost if cost and split.buy_units else None
         rows.append({
             "type_id": line.type_id,
             "type_name": line.type_name or resolved.get(line.type_id) or f"type {line.type_id}",
+            "name_unknown": name_unknown, "fees_note": fees_note,
             "status": line.status, "units": g["units"], "unit_cost": cost, "cost_unknown_reason": cost_reason,
             "buy": {"units": split.buy_units, "floor_price": split.floor_price, "profit": profit,
                     "unknown_reason": buy_reason},

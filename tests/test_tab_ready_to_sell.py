@@ -22,3 +22,10 @@ def test_rows_show_both_exits_and_unknowns_with_their_reason():
                      "Advised price": 210.0, "Est. days": 2.5, "ISK/day": 400.0, "Note": ""}
     assert unknown["Type"] == "type 77" and unknown["Cost/unit"] is None and unknown["Buy profit"] is None
     assert unknown["Note"] == "cost unknown: job has no unit_build_cost; sell order unknown: hub sell price unknown"
+
+
+def test_note_carries_fee_and_name_notes():
+    (row,) = ready_to_sell_rows({"rows": [
+        {"type_id": 77, "type_name": "type 77", "name_unknown": True, "fees_note": "fees assumed: x",
+         "status": "to deliver", "units": 1, "unit_cost": 5.0, "buy": {}, "sell": {}}]})
+    assert row["Note"] == "type name unknown; fees assumed: x"

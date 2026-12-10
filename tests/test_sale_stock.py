@@ -121,12 +121,16 @@ def test_the_str_setting_round_trips(tmp_path):
 class _Pricing:
     """Stub of PricingSuggestionService: a known Jita buy book of 3 units at 150, then 2 at 90."""
     suggested: list = []
+    fifo = (120.0, "manufactured", "ledger_fifo", "fifo: industry job 1")  # differs from the asset cost 100
+    unknown_book = None
+    hub = 200.0
+    fees = (0.05, 0.03, None)
 
     def __init__(self, *, state):
         pass
 
     def _buy_levels_unknown_reason(self, type_id):
-        return None
+        return _Pricing.unknown_book
 
     def _get_buy_levels(self, *, type_id):
         return [[150.0, 3], [90.0, 2]]
@@ -135,13 +139,13 @@ class _Pricing:
         return [[200.0, 10]]
 
     def _get_hub_price(self, *, type_id, competitor_levels=None):
-        return 200.0
+        return _Pricing.hub
 
     def _get_cost_basis(self, *, character_id, type_id, fallback_price=None, corporation_id=None):
-        return 100.0, "manufactured", "ledger_fifo", "fifo: industry job 1"
+        return _Pricing.fifo
 
     def _get_fees(self, *, character_id):
-        return 0.05, 0.03, None
+        return _Pricing.fees
 
     def suggest_price(self, **kwargs):
         _Pricing.suggested.append(kwargs)
@@ -156,6 +160,8 @@ def _route_client(app_engine, sde_engine, monkeypatch, *rows):
 
     _db(app_engine, *rows).close()
     _Pricing.suggested = []
+    _Pricing.fifo = (120.0, "manufactured", "ledger_fifo", "fifo: industry job 1")
+    _Pricing.unknown_book, _Pricing.hub, _Pricing.fees = None, 200.0, (0.05, 0.03, None)
     monkeypatch.setattr(routes, "require_ready", lambda s: None)
     monkeypatch.setattr(routes, "PricingSuggestionService", _Pricing)
     app = create_app()
@@ -172,9 +178,9 @@ def _route_client(app_engine, sde_engine, monkeypatch, *rows):
 def test_the_route_splits_each_line_into_buy_orders_and_a_sell_order(app_engine, sde_engine, monkeypatch):
     client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
     (row,) = client.get("/planner/ready_to_sell").get_json()["data"]["rows"]
-    # cost 100, tax 5%: 150 and 90 both clear the 8% target? 90 * 0.95 = 85.5 < 100: only the 3 units at 150.
-    assert row["status"] == "in Market" and row["unit_cost"] == 100.0
-    assert row["buy"] == {"units": 3, "floor_price": 150.0, "profit": 3 * (150 * 0.95 - 100), "unknown_reason": None}
+    # FIFO cost 120 (asset cost is 100), tax 5%: 90 * 0.95 < 120, so only the 3 units at 150.
+    assert row["status"] == "in Market" and row["unit_cost"] == 120.0
+    assert row["buy"] == {"units": 3, "floor_price": 150.0, "profit": 3 * (150 * 0.95 - 120), "unknown_reason": None}
     assert row["sell"]["units"] == 2 and row["sell"]["advised_price"] == 210.0
     (call,) = _Pricing.suggested
     assert call["quantity"] == 2 and call["current_price"] == 200.0 and call["corporation_id"] == CORP
@@ -186,3 +192,66 @@ def test_a_to_deliver_line_uses_the_jobs_build_cost(app_engine, sde_engine, monk
     (row,) = client.get("/planner/ready_to_sell").get_json()["data"]["rows"]
     assert row["status"] == "to deliver" and row["unit_cost"] == 60.0 and row["type_name"] == "type 77"
     assert row["buy"]["units"] == 4 and row["sell"]["units"] == 0
+
+
+def _rows(client):
+    return client.get("/planner/ready_to_sell").get_json()["data"]
+
+
+def test_an_in_market_line_without_asset_cost_uses_the_fifo_cost(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5, unit_cost=None))
+    (row,) = _rows(client)["rows"]
+    assert row["unit_cost"] == 120.0 and row["cost_unknown_reason"] is None and row["buy"]["units"] == 3
+
+
+def test_an_in_market_line_unknown_after_fifo_says_why_once(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5, unit_cost=None))
+    _Pricing.fifo = (None, None, None, "fifo: no open lot")
+    (row,) = _rows(client)["rows"]
+    assert row["unit_cost"] is None and "fifo: no open lot" in row["cost_unknown_reason"]
+    assert "unknown: unknown" not in row["buy"]["unknown_reason"]
+
+
+def test_a_to_deliver_line_with_unknown_cost_has_no_doubled_prefix(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _job(1, "active", unit_cost=None))
+    (row,) = _rows(client)["rows"]
+    assert row["cost_unknown_reason"] == "job has no unit_build_cost"
+    assert row["buy"]["unknown_reason"] == "cost unknown: job has no unit_build_cost"
+
+
+def test_a_nameless_to_deliver_line_gets_a_note(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _job(1, "active"))
+    data = _rows(client)
+    assert any("type 77" in n and "name" in n for n in data["notes"])
+    assert data["rows"][0]["name_unknown"] is True
+
+
+def test_assumed_fees_are_in_the_row(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    _Pricing.fees = (0.05, 0.03, "fees assumed: no stored fees")
+    (row,) = _rows(client)["rows"]
+    assert row["fees_note"] == "fees assumed: no stored fees"
+
+
+def test_a_blank_container_setting_is_noted(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34))
+    import flask_app.routes.daily_planner as routes
+    monkeypatch.setattr("eve_online_industry_tracker.application.daily_planner.admin_setting.planner_setting",
+                        lambda admin, key, fallback=None: "  ")
+    data = _rows(client)
+    assert data["rows"] == [] and "no sale-stock containers set" in data["notes"][0]
+
+
+def test_an_unknown_book_reason_reaches_the_buy_part(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    _Pricing.unknown_book = "not cached"
+    (row,) = _rows(client)["rows"]
+    assert row["buy"]["units"] == 0 and row["buy"]["unknown_reason"] == "not cached" and row["sell"]["units"] == 5
+
+
+def test_an_unknown_hub_price_makes_the_sell_part_unknown(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    _Pricing.hub = None
+    (row,) = _rows(client)["rows"]
+    assert row["sell"]["advised_price"] is None and row["sell"]["unknown_reason"] == "hub sell price unknown"
+    assert not _Pricing.suggested
