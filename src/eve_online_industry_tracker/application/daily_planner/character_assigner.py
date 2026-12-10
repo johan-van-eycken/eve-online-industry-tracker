@@ -220,6 +220,8 @@ class CharacterAssigner:
         pct = _adm(admin_settings, "planner_max_product_capital_pct")
         if charger is not None and pct is not None:
             charger.product_cap = budget.spendable * float(pct) / 100
+        if charger is not None:
+            charger.swap_bpc = getattr(chain_plan, "swap_to_fitting_bpc", None)
 
         resize = getattr(chain_plan, "resize_sub_components", None)
         # Research-first parents that got no research slot and build from
@@ -3315,6 +3317,8 @@ class _BuildCharger:
         #: The most one product's jobs (first and extra) may take from the
         #: wallet (planner_max_product_capital_pct of the budget); None: no cap.
         self.product_cap: float | None = None
+        #: ChainPlan.swap_to_fitting_bpc, or None (a hand-built plan): no swap.
+        self.swap_bpc: Any = None
         #: {parent type_id: ISK its jobs took so far}.
         self.product_spent: dict[int, float] = {}
 
@@ -3455,9 +3459,14 @@ class _BuildCharger:
             capped = cap_left < limit
             limit = min(limit, cap_left)
         runs = 0 if budget.blocked_reason or runs_cap <= 0 else max_affordable_runs(cost_of, runs_cap, limit)
+        cut_to = runs
+        whole = self._whole_bpc(decision, action, runs, batch_runs) if not extra else None
+        if whole is not None:   # cut on its own BPC it would leave a remnant: one that fits, used whole
+            runs = int(whole["runs"])
+            action.blueprint_item_id = whole["item_id"]
         # A sliver of its batch (under a quarter of its runs) holds a slot for
-        # little: dropped. A 1-run batch (a 1-run BPC) is never a sliver.
-        sliver = 0 < runs and runs * 4 < target
+        # little: dropped. A 1-run batch (a 1-run BPC) and a whole BPC are never a sliver.
+        sliver = whole is None and 0 < runs and runs * 4 < target
         if runs == 0 or sliver:
             # Priced before the release: cost_of reads the reservations it frees (KeyError otherwise).
             one_run = cost_of(1)
@@ -3487,11 +3496,32 @@ class _BuildCharger:
             cut_batch(action, runs, batch_runs)
             if not extra:
                 self.scale[parent_type_id] = runs / batch_runs
-            action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')} (wallet / market)"
+            if whole is not None:
+                action.notes = (f"{action.notes}; built on BPC item {whole['item_id']} with "
+                                f"{_count(runs, 'run', 'runs')} (uses it whole) instead of cutting from "
+                                f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
+            else:
+                action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')} (wallet / market)"
         budget.charge(cost)
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
             build_per_run * runs if build_per_run else (cost or 0.0))
         return True
+
+    def _whole_bpc(self, decision: ItemDecision, action: AssignedAction, runs: int,
+                   batch_runs: int) -> dict[str, Any] | None:
+        """The free BPC a batch cut to `runs` uses whole instead (swap_bpc), or
+        None: only a batch that is one job on one owned BPC of all its runs."""
+        if self.swap_bpc is None or not 0 < runs < batch_runs:
+            return None
+        segments = research_first.job_segments(decision.overview_row) or []
+        if len(segments) != 1:
+            return None
+        segment = segments[0]
+        me = segment.get("blueprint_material_efficiency")
+        if (segment.get("source") != research_first.OWNED_BPC_SOURCE or me is None
+                or int(segment.get("runs") or 0) != batch_runs):
+            return None
+        return self.swap_bpc(decision, runs, int(me), int(action.character_id))
 
     def charge_science(self, decision: ItemDecision, action: AssignedAction) -> bool:
         """Charge a research / copy / invent action (science_cost) to the

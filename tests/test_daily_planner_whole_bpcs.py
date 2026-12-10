@@ -54,3 +54,66 @@ def test_parallel_claim_takes_a_remnant_within_the_bound():
     plan, decision = _plan(_bpc(502, runs=10), _bpc(504, runs=4))
     assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=4) == {
         "item_id": 504, "owner_character_id": None, "kind": "bpc", "runs": 4}
+
+
+# --- The charger swaps a cut job onto a BPC it uses whole ---------------------
+
+from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner  # noqa: E402
+from eve_online_industry_tracker.application.daily_planner.models import ChainPlan  # noqa: E402
+from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget  # noqa: E402
+from fakes import _Chars  # noqa: E402
+from planner_skill_fakes import NO_SKILL_REQUIREMENTS  # noqa: E402
+from test_daily_planner_parallel_jobs import MAT, M, _AdminStub, _char, _jobs, _missiles  # noqa: E402
+
+
+class _Swap:
+    """Stands in for ChainPlanner's swap hook: hands out the given BPC once."""
+
+    def __init__(self, bpc=None):
+        self.bpc, self.calls = bpc, []
+
+    def __call__(self, decision, max_runs, material_efficiency, character_id):
+        self.calls.append((decision.type_id, max_runs, material_efficiency, character_id))
+        bpc, self.bpc = self.bpc, None
+        return bpc
+
+
+def _charged(decision, swap, balance):
+    budget = WalletBudget(balance=balance, reserve_pct=0)
+    plan = ChainPlan(decisions=[decision], swap_to_fitting_bpc=swap)
+    actions = CharacterAssigner().assign(
+        plan, [], _Chars([_char(1, 5)]), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+        blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget,
+    )
+    return _jobs(actions), budget
+
+
+def test_a_cut_job_moves_to_a_bpc_it_uses_whole():
+    swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
+    (job,), budget = _charged(_missiles(room_runs=100), swap, 6 * M)   # 1M a run: 6 runs fit
+    assert job.runs == 5 and job.blueprint_item_id == 9
+    assert job.materials == {MAT: 5}
+    assert budget.spent == 5 * M
+    assert "built on BPC item 9 with 5 runs (uses it whole) instead of cutting from 10 to 6 runs" in job.notes
+    assert swap.calls == [(100, 6, 10, 1)]
+
+
+def test_without_a_fitting_bpc_the_job_is_cut_as_before():
+    (job,), _ = _charged(_missiles(room_runs=100), _Swap(None), 6 * M)
+    assert job.runs == 6
+    assert "cut from 10 to 6 runs (wallet / market)" in job.notes
+
+
+def test_a_whole_small_bpc_is_no_sliver():
+    swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 2})
+    (job,), _ = _charged(_missiles(room_runs=100), swap, 2 * M)   # 2 of 10 runs: a sliver when cut
+    assert job.runs == 2 and job.blueprint_item_id == 9
+
+
+def test_no_swap_for_a_bpo_batch_or_an_uncut_job():
+    bpo = _missiles(room_runs=100)
+    bpo.overview_row["manufacturing_job"]["job_segments"][0]["source"] = "owned_blueprint_original"
+    swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
+    _charged(bpo, swap, 6 * M)
+    _charged(_missiles(room_runs=100), swap, 100 * M)
+    assert swap.calls == []
