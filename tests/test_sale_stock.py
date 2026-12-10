@@ -36,6 +36,11 @@ def _job(job_id, status, *, end="2026-12-10T08:00:00Z", completed=None, out_loc=
         unit_build_cost=unit_cost)
 
 
+def _from_job(asset, job_id):
+    asset.acquisition_reference_type, asset.acquisition_reference_id = "industry_job", job_id
+    return asset
+
+
 def _snapshot(observed_at):
     return CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at=observed_at, type_id=1)
 
@@ -86,6 +91,14 @@ def test_a_delivered_job_counts_until_the_assets_show_it(app_engine):
     lines = sale_stock(session, ["Market"], now=NOW)
     assert [(l.status, l.delivered_at) for l in lines] == [
         ("to deliver", datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc))]
+
+
+def test_a_job_whose_output_is_already_in_market_counts_once(app_engine):
+    session = _db(app_engine, _snapshot("2026-12-10T10:00:00Z"), _from_job(_asset(1, 77, qty=4), 1),
+                  _job(1, "active"), _from_job(_asset(2, 77, qty=4), 2),
+                  _job(2, "delivered", completed="2026-12-10T10:30:00Z"))
+    assert [(l.status, l.units) for l in sale_stock(session, ["Market"], now=NOW)] == [
+        ("in Market", 4), ("in Market", 4)]
 
 
 def test_the_str_setting_round_trips(tmp_path):

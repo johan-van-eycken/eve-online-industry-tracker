@@ -72,10 +72,13 @@ def sale_stock(
         if not container_ids:
             continue
         type_names: dict[int, str | None] = {}
+        seen_jobs: set[int] = set()  # jobs whose output already sits in the container: never also "to deliver"
         for row in app_session.query(assets).filter(
                 assets.location_id.in_(container_ids),
                 or_(assets.type_category_id.is_(None), assets.type_category_id != BLUEPRINT_CATEGORY_ID)):
             type_names[row.type_id] = row.type_name
+            if row.acquisition_reference_type == "industry_job" and row.acquisition_reference_id is not None:
+                seen_jobs.add(int(row.acquisition_reference_id))
             if (row.acquisition_unit_cost or 0) > 0:
                 cost, source = float(row.acquisition_unit_cost), row.acquisition_source or "asset"
             else:
@@ -91,6 +94,8 @@ def sale_stock(
         for job in app_session.query(jobs).filter(
                 jobs.activity_id == MANUFACTURING, jobs.output_location_id.in_(container_ids)):
             owner_id = getattr(job, owner_col)
+            if job.job_id in seen_jobs:
+                continue
             if job.status == "delivered":
                 at = _parse(job.completed_date)
                 if at is None or (owner_id in snapshots and at <= snapshots[owner_id]):
