@@ -29,6 +29,29 @@ def _fifo_acquisition_source(detail: str | None) -> str:
     return text.removeprefix("fifo: ") or "unknown"
 
 
+def min_target_margin(state: Any) -> float:
+    """defaults.market_advisory.min_target_margin_pct as a fraction, clamped to 0-0.5; 0.08 when not set."""
+    try:
+        cfg_manager = getattr(state, "cfg_manager", None)
+        if cfg_manager:
+            cfg = cfg_manager.all() or {}
+            advisory_cfg = ((cfg.get("defaults") or {}).get("market_advisory") or {})
+            if "min_target_margin_pct" in advisory_cfg:
+                raw_fraction = float(advisory_cfg["min_target_margin_pct"]) / 100
+                fraction = max(0.0, min(0.50, raw_fraction))
+                if fraction != raw_fraction:
+                    logging.warning(
+                        "defaults.market_advisory.min_target_margin_pct=%s is outside 0-50; using %s%%",
+                        advisory_cfg["min_target_margin_pct"], f"{fraction * 100:g}",
+                    )
+                return fraction
+    except (AttributeError, TypeError, ValueError) as exc:
+        logging.warning(
+            "defaults.market_advisory.min_target_margin_pct is unreadable (%s); using the default 8%%", exc
+        )
+    return 0.08
+
+
 class PricingSuggestionService:
     """Suggest optimal sell prices based on market data and sales history."""
 
@@ -541,9 +564,8 @@ class PricingSuggestionService:
         """daily_planner.planner_vwap_days, as the planner prices with it."""
         return int(self._planner_setting("planner_vwap_days"))
 
-    def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
-        """The cached Jita 4-4 buy levels, best price first, minus our own buy
-        orders (selling into our own order is no sale); [] when not cached."""
+    def _read_buy_levels(self, *, type_id: int, region_id: int) -> tuple[list[list[float]] | None, str | None]:
+        """(the cached Jita 4-4 buy levels best first minus our own buy orders, None) or (None, why unknown)."""
         try:
             from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo
             app_session = self._sessions.app_session()
@@ -554,12 +576,31 @@ class PricingSuggestionService:
                 )
                 if int(type_id) in views:
                     levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])
-                    return self._without_own_orders(app_session, type_id, levels, is_buy=True)
+                    return self._without_own_orders(app_session, type_id, levels, is_buy=True), None
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
             logging.warning("Pricing suggestion: cached buy levels of type %s unavailable: %s", type_id, exc)
-        return []
+            return None, f"cache read failed: {exc}"
+        return None, "not cached"
+
+    def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+        """The cached Jita 4-4 buy levels, best price first, minus our own buy
+        orders (selling into our own order is no sale); [] when not cached
+        (_buy_levels_unknown_reason tells that apart). A read book is also the
+        day's buy-book snapshot of the type."""
+        levels, _ = self._read_buy_levels(type_id=type_id, region_id=region_id)
+        if levels is None:
+            return []
+        from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
+        # The cached view was already cut to orderbook_depth when it was written.
+        market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels))
+        return levels
+
+    def _buy_levels_unknown_reason(self, type_id: int, region_id: int = 10000002) -> str | None:
+        """Why the type's buy book is unknown ("not cached", "cache read failed: ..."); None for a known book,
+        an empty one included."""
+        return self._read_buy_levels(type_id=type_id, region_id=region_id)[1]
 
     @staticmethod
     def _instant_sell(buy_levels: list[list[float]], *, quantity: int, cost_basis: float | None,
@@ -591,25 +632,7 @@ class PricingSuggestionService:
         return slow, slow and profitable
 
     def _get_min_target_margin(self) -> float:
-        try:
-            cfg_manager = getattr(self._state, "cfg_manager", None)
-            if cfg_manager:
-                cfg = cfg_manager.all() or {}
-                advisory_cfg = ((cfg.get("defaults") or {}).get("market_advisory") or {})
-                if "min_target_margin_pct" in advisory_cfg:
-                    raw_fraction = float(advisory_cfg["min_target_margin_pct"]) / 100
-                    fraction = max(0.0, min(0.50, raw_fraction))
-                    if fraction != raw_fraction:
-                        logging.warning(
-                            "defaults.market_advisory.min_target_margin_pct=%s is outside 0-50; using %s%%",
-                            advisory_cfg["min_target_margin_pct"], f"{fraction * 100:g}",
-                        )
-                    return fraction
-        except (AttributeError, TypeError, ValueError) as exc:
-            logging.warning(
-                "defaults.market_advisory.min_target_margin_pct is unreadable (%s); using the default 8%%", exc
-            )
-        return 0.08
+        return min_target_margin(self._state)
 
     # ── Orderbook preprocessing ───────────────────────────────────────────────
 

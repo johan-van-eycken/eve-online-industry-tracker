@@ -23,6 +23,8 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr, utc_now as _now
 from eve_online_industry_tracker.application.daily_planner.admin_setting import planner_setting as _adm
 from eve_online_industry_tracker.application.daily_planner.action_plan_builder import ActionPlanBuilder
+from eve_online_industry_tracker.application.daily_planner.buy_exit import BuyBookLedger, draw_sale_stock
+from eve_online_industry_tracker.application.daily_planner.sale_stock import container_names, sale_stock
 from eve_online_industry_tracker.application.daily_planner.chain_planner import NOT_BUILT_STAGE, ChainPlanner
 from eve_online_industry_tracker.application.daily_planner.character_assigner import (
     CharacterAssigner,
@@ -48,7 +50,10 @@ from eve_online_industry_tracker.application.daily_planner.shopping_list_builder
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.type_metadata import TypeMetadataResolver
+from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
+from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
+from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import (
     BuildPlanItemModel,
     BuildPlanModel,
@@ -59,6 +64,10 @@ logger = logging.getLogger(__name__)
 
 #: The effect of a failed modifier read on the score, in its reason text.
 _SCORED_WITHOUT_IT = "scored without it"
+
+#: The Forge and Jita IV - Moon 4 - Caldari Navy Assembly Plant: the buy books the plan sells into.
+_JITA_REGION_ID = 10000002
+_JITA_4_4 = 60003760
 
 
 def _db_read_unavailable(label: str, exc: BaseException, effect: str) -> str:
@@ -820,6 +829,8 @@ class DailyPlannerService:
         # freshness, which read its other fields.
         price_map = _merge_price_sources(market_depth, material_prices)
 
+        buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
+
         return {
             "corp_wallet": corp_wallet,
             "corp_wallet_refreshed_at": corp_wallet_refreshed_at,
@@ -850,7 +861,89 @@ class DailyPlannerService:
             "bpo_assets_by_type_id": bpo_assets_by_type_id,
             "bpc_assets_by_type_id": bpc_assets_by_type_id,
             "hub": hub,
+            # The Jita 4-4 buy books, the sale stock's claim already drawn.
+            "buy_ledger": buy_ledger,
+            "sales_tax_by_type": sales_tax_by_type,
         }
+
+    def _collect_buy_exit(
+        self, input_rows: list[Any], sell_velocities: dict[int, float],
+    ) -> tuple[BuyBookLedger, dict[int, float]]:
+        """(the plan's buy-book ledger with the sale stock's claim drawn, sales tax per product type).
+
+        Books are fetched for the products the plan can price (a known margin and a known sell rate: own
+        sales or region volume, PipelineAnalyzer's velocity signals) and the sale-stock types, in one call;
+        the day's snapshot of them is written on the side."""
+        sales_tax_by_type = _sales_tax_by_type(r.raw for r in input_rows)
+        with _ComputeStep(self, "reading sale stock"):
+            stock = self._get_sale_stock()
+        candidates = [
+            r.type_id for r in input_rows
+            if r.profit_margin_fraction is not None
+            and (sell_velocities.get(r.type_id, 0.0) > 0
+                 or (readable_number(r.raw.get("region_daily_volume_7d_avg")) or 0) > 0)
+        ]
+        with _ComputeStep(self, "reading the Jita buy books"):
+            books, unknown = self._get_buy_books(list(dict.fromkeys([*candidates, *(s.type_id for s in stock)])))
+        if books:
+            market_buy_book_snapshots_repo.save(
+                self._session_provider.app_session, books, depth=self._market_pricing.orderbook_depth(),
+            )
+        ledger = BuyBookLedger(books, unknown)
+        draw_sale_stock(ledger, stock, sales_tax_by_type,
+                        min_target_fraction=min_target_margin(getattr(self._market_pricing, "_state", None)))
+        return ledger, sales_tax_by_type
+
+    def _get_sale_stock(self) -> list[Any]:
+        """No error handler: without the sale stock the jobs would be handed its share of the buy books."""
+        session = self._session_provider.app_session()
+        try:
+            names = container_names(str(_adm(self._admin, "sale_stock_containers")))
+            return sale_stock(session, names, now=_now())
+        finally:
+            session.close()
+
+    def _get_buy_books(self, type_ids: list[int]) -> tuple[dict[int, list[tuple[float, int, int]]], dict[int, str]]:
+        """({type: Jita 4-4 buy levels best first, (price, volume, min_volume), our own buy orders left out;
+        [] = no buyers}, {type: why its book is unknown}). Buy orders elsewhere in Jita whose range reaches
+        4-4 are left out on purpose (conservative)."""
+        if not type_ids:
+            return {}, {}
+        if getattr(getattr(self._market_pricing, "_state", None), "esi_service", None) is None:
+            return {}, {t: "ESI unavailable" for t in type_ids}
+        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy")
+        failed = self._market_pricing._order_book_unavailable_reasons(
+            type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy", books=raw,
+        )
+        own = self._own_buy_order_ids()
+        books: dict[int, list[tuple[float, int, int]]] = {}
+        for type_id in type_ids:
+            if type_id in failed:
+                continue
+            levels = []
+            for order in reversed(raw.get(type_id) or []):  # ESI sorts ascending
+                price, volume = readable_number(order.get("price")), readable_int(order.get("volume_remain"))
+                if (readable_int(order.get("location_id")) != _JITA_4_4 or order.get("order_id") in own
+                        or price is None or price <= 0 or not volume or volume <= 0):
+                    continue
+                levels.append((price, volume, readable_int(order.get("min_volume")) or 1))
+            books[type_id] = levels
+        return books, {t: f"buy book unknown: {reason}" for t, reason in failed.items()}
+
+    def _own_buy_order_ids(self) -> set[int]:
+        from eve_online_industry_tracker.infrastructure.models import (
+            CharacterMarketOrdersModel,
+            CorporationMarketOrdersModel,
+        )
+        session = self._session_provider.app_session()
+        try:
+            return {
+                int(order_id)
+                for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel)
+                for (order_id,) in session.query(model.order_id).filter(model.is_buy_order == True)  # noqa: E712
+            }
+        finally:
+            session.close()
 
     def _build_input_rows(self, overview_rows: list[dict[str, Any]]) -> list[PlannerInputRow]:
         """Validate every overview row against the planner's input contract,
@@ -1890,6 +1983,16 @@ def _parse_isk(raw: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
+
+
+def _sales_tax_by_type(rows: Iterable[dict[str, Any]]) -> dict[int, float]:
+    """{type: the overview row's own sales tax fraction}; a row without a readable gross and tax has none."""
+    out: dict[int, float] = {}
+    for row in rows:
+        gross, tax = readable_number(row.get("gross_sale_value")), readable_number(row.get("sales_tax_amount"))
+        if gross and gross > 0 and tax is not None and tax >= 0:
+            out[int(row["type_id"])] = tax / gross
+    return out
 
 
 def _dropped_variants(

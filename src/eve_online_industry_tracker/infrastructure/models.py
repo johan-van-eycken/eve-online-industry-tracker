@@ -267,6 +267,22 @@ class MarketOrderSnapshotModel(BaseApp):
     duration: Mapped[int] = mapped_column(Integer, nullable=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
+class MarketBuyBookSnapshotModel(BaseApp):
+    """The Jita 4-4 buy book of one type per UTC day, our own buy orders left
+    out: its best levels ([price, volume, min_volume?], best first, cut to the
+    order-book depth), and the volume and best price of the levels read. The
+    day's last read wins (market_buy_book_snapshots_repo)."""
+    __tablename__ = "market_buy_book_snapshots"
+    __table_args__ = (UniqueConstraint("type_id", "snapshot_date", name="uq_market_buy_book_snapshot_day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    snapshot_date: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    type_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    levels: Mapped[Any] = mapped_column(JSON, nullable=False)
+    total_volume: Mapped[int] = mapped_column(Integer, nullable=False)
+    best_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
 class CharacterAssetsModel(BaseApp):
     __tablename__ = "character_assets"
 
