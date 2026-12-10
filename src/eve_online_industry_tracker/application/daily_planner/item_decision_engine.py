@@ -161,7 +161,7 @@ class ItemDecisionEngine:
         """
         type_id = scored.type_id
         type_name = str(overview_row.get("type_name") or "")
-        exit_fields = {name: getattr(scored, name, None) for name in ("exit_split", "exit_peek", "sell_unit_net")}
+        exit_fields = {name: getattr(scored, name, None) for name in ("exit_split", "exit_peek", "exit_take", "sell_unit_net")}
 
         # ── UNSCOREABLE check (must precede every threshold comparison and
         # every /1e6 arithmetic below) ─────────────────────────────────────────

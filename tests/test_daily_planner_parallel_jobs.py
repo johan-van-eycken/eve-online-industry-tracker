@@ -273,7 +273,8 @@ def on_book(book, *, runs=50, room_runs=None, unit_cost=1.0 * M, sell_net=1.35 *
     d.overview_row["quantity"] = runs
     d.overview_row["manufacturing_job"]["total_cost"] = unit_cost * runs
     ledger = BuyBookLedger({100: book}, {})
-    d.exit_peek = partial(ledger.peek, 100, unit_cost=unit_cost, sales_tax=TAX, keep=planner_margin_ok(10.0))
+    bound = {"unit_cost": unit_cost, "sales_tax": TAX, "keep": planner_margin_ok(10.0)}
+    d.exit_peek, d.exit_take = partial(ledger.peek, 100, **bound), partial(ledger.take, 100, **bound)
     d.exit_split, d.sell_unit_net = d.exit_peek(runs), sell_net
     proceeds = d.exit_split.buy_net + d.exit_split.sell_units * sell_net
     d.absolute_profit_per_batch = proceeds - unit_cost * runs
@@ -285,8 +286,8 @@ def test_a_parallel_job_gets_only_the_buy_units_left():
     d, ledger = on_book([(1.5 * M, 30, 1)], runs=20, room_runs=40)
     jobs = _jobs(_assign([d], [_char(1, 5)], _Blueprints({"item_id": 2, "owner_character_id": None})))
     assert [(j.runs, j.buy_exit_units, j.buy_exit_floor_price) for j in jobs] == [(20, 20, 1.5 * M), (20, 10, 1.5 * M)]
-    assert "; sell 20 to buy orders down to 1,500,000 ISK; list 0 at the advised price" in jobs[0].notes
-    assert "; sell 10 to buy orders down to 1,500,000 ISK; list 10 at the advised price" in jobs[1].notes
+    assert "; sell 20 to buy orders down to 1,500,000.00 ISK; list 0 at the advised price" in jobs[0].notes
+    assert "; sell 10 to buy orders down to 1,500,000.00 ISK; list 10 at the advised price" in jobs[1].notes
     assert jobs[0].estimated_profit_isk == pytest.approx(20 * 1.44 * M - 20 * M)
     assert jobs[1].estimated_profit_isk == pytest.approx(10 * 1.44 * M + 10 * 1.35 * M - 20 * M)
     assert ledger.books[100] == []
@@ -301,7 +302,7 @@ def test_a_parallel_job_without_buy_units_is_regated_on_its_own_margin():
     blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
     jobs = _jobs(_assign([d], [_char(1, 5)], blueprints))
     assert len(jobs) == 1 and (jobs[0].buy_exit_units, len(blueprints.free)) == (37, 1)
-    assert "; sell 37 to buy orders down to 149 ISK; list 13 at the advised price" in jobs[0].notes
+    assert "; sell 37 to buy orders down to 148.81 ISK; list 13 at the advised price" in jobs[0].notes
 
 
 def test_a_row_without_a_buy_part_gets_no_note_and_an_unknown_book_its_reason():
@@ -310,10 +311,30 @@ def test_a_row_without_a_buy_part_gets_no_note_and_an_unknown_book_its_reason():
     assert (job.buy_exit_units, job.buy_exit_floor_price) == (0, None)
     assert "buy orders" not in job.notes and "buy book" not in job.notes
     d, _ledger = on_book([], runs=10)
-    d.exit_peek = partial(BuyBookLedger({}, {100: "buy book unknown: HTTP 502"}).peek, 100, unit_cost=1.0 * M,
-                          sales_tax=TAX, keep=planner_margin_ok(10.0))
+    unknown = BuyBookLedger({}, {100: "buy book unknown: HTTP 502"})
+    d.exit_take = partial(unknown.take, 100, unit_cost=1.0 * M, sales_tax=TAX, keep=planner_margin_ok(10.0))
     [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert job.buy_exit_units is None   # unknown, not a known empty book
     assert "; buy book unknown: HTTP 502" in job.notes and "unknown: buy book" not in job.notes
+
+
+def test_a_variant_row_gates_the_buy_orders_on_its_own_unit_cost():
+    """A research-first variant builds from another row: 1.4M a unit leaves 1.5M buy orders (1.44M net)
+    under the 10% margin, though the scored row's 1M passes them."""
+    from eve_online_industry_tracker.application.daily_planner.character_assigner import _take_buy_exit
+    from eve_online_industry_tracker.application.daily_planner.models import AssignedAction
+
+    d, ledger = on_book([(1.5 * M, 30, 1)], runs=20)
+    variant = {**d.overview_row, "manufacturing_job": {**d.overview_row["manufacturing_job"], "total_cost": 28 * M}}
+    action = AssignedAction(type_id=100, type_name="P", action_type="manufacture", character_id=1, character_name="P",
+                            quantity=20, runs=20, estimated_cost_isk=None, estimated_profit_isk=1.0,
+                            estimated_completion=None, notes="Build")
+    _take_buy_exit(d, action, variant)
+    assert (action.buy_exit_units, action.buy_exit_floor_price, action.notes) == (0, None, "Build")
+    assert ledger.books[100] == [(1.5 * M, 30, 1)]
+    assert action.estimated_profit_isk == pytest.approx(20 * 1.35 * M - 28 * M)
+    _take_buy_exit(d, action, d.overview_row)
+    assert action.buy_exit_units == 20
 
 
 import pytest  # noqa: E402

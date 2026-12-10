@@ -240,10 +240,11 @@ def _split_over_exits(
     if sell_price is None or not gross or gross <= 0 or not net or net <= 0 or total_cost is None or row.quantity <= 0:
         return {"exit_split": ExitSplit(0, 0.0, 0.0, None, row.quantity, "sell price or batch cost unknown")}
     sell_unit_net = sell_price * net / gross
-    peek = partial(ledger.peek, row.type_id, unit_cost=total_cost / row.quantity, sales_tax=sales_tax,
-                   keep=planner_margin_ok(min_margin_pct))
+    bound = {"unit_cost": total_cost / row.quantity, "sales_tax": sales_tax, "keep": planner_margin_ok(min_margin_pct)}
+    peek = partial(ledger.peek, row.type_id, **bound)
     split = peek(row.quantity)
-    out: dict[str, Any] = {"exit_split": split, "exit_peek": peek, "sell_unit_net": sell_unit_net}
+    out: dict[str, Any] = {"exit_split": split, "exit_peek": peek, "exit_take": partial(ledger.take, row.type_id, **bound),
+                           "sell_unit_net": sell_unit_net}
     if split.buy_units:
         proceeds = split.buy_net + split.sell_units * sell_unit_net
         out["profit"] = proceeds - total_cost

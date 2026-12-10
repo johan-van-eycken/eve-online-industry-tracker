@@ -3307,23 +3307,28 @@ def _take_buy_exit(decision: ItemDecision, action: AssignedAction, row: dict[str
     """Take the job's units from the plan's buy ledger at its final runs (once
     per emitted manufacture, first jobs before parallel ones): the split goes
     on the action and its note, and a row priced on a buy part gets its profit
-    re-split at these runs (`row`: the batch the job builds from). The wallet
-    charge is left as it is."""
-    split, peek = getattr(decision, "exit_split", None), getattr(decision, "exit_peek", None)
+    re-split at these runs (`row`: the batch the job builds from; another row
+    than the decision's, e.g. a research-first variant, gates the buy levels
+    on its own unit cost). The wallet charge is left as it is."""
+    split, take = getattr(decision, "exit_split", None), getattr(decision, "exit_take", None)
     action.buy_exit_units = action.buy_exit_floor_price = None
-    if peek is None or action.quantity is None:
-        if split is not None and split.unknown_reason:
-            action.notes = f"{action.notes}; buy book unknown: {split.unknown_reason}"
-        return
-    ledger = peek.func.__self__   # exit_peek is partial(ledger.peek, type_id, ...): take with its arguments
-    took = ledger.take(*peek.args, int(action.quantity), **peek.keywords)
-    action.buy_exit_units, action.buy_exit_floor_price = took.buy_units, took.floor_price
-    if took.buy_units:
-        action.notes = (f"{action.notes}; sell {took.buy_units} to buy orders down to {took.floor_price:,.0f} ISK; "
-                        f"list {took.sell_units} at the advised price")
-    elif took.unknown_reason:
-        action.notes = f"{action.notes}; buy book unknown: {took.unknown_reason.removeprefix('buy book unknown: ')}"
     batch, cost = orow.get_manufacturing_job(row).get("runs"), orow.get_total_cost(row)
+    if take is None or action.quantity is None:
+        if split is not None and split.unknown_reason:
+            action.notes = f"{action.notes}; buy book unknown: {split.unknown_reason.removeprefix('buy book unknown: ')}"
+        return
+    if row is decision.overview_row:
+        took = take(int(action.quantity))
+    else:  # None: the unknown-cost path (no buy part, with its reason)
+        quantity = orow.get_product_quantity(row)
+        took = take(int(action.quantity), unit_cost=cost / quantity if cost is not None and quantity > 0 else None)
+    if took.unknown_reason:
+        action.notes = f"{action.notes}; buy book unknown: {took.unknown_reason.removeprefix('buy book unknown: ')}"
+    else:
+        action.buy_exit_units, action.buy_exit_floor_price = took.buy_units, took.floor_price
+    if took.buy_units:
+        action.notes = (f"{action.notes}; sell {took.buy_units} to buy orders down to {took.floor_price:,.2f} ISK; "
+                        f"list {took.sell_units} at the advised price")
     sell_unit_net = getattr(decision, "sell_unit_net", None)
     if ((took.buy_units or (split is not None and split.buy_units)) and action.estimated_profit_isk is not None
             and sell_unit_net is not None and cost is not None and isinstance(batch, int) and batch > 0):

@@ -323,7 +323,7 @@ def test_a_wallet_cut_job_keeps_the_buy_orders_first():
     d, ledger = on_book([(1.5 * M, 30, 1)], runs=50)
     [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints(), budget=WalletBudget(balance=20 * M, reserve_pct=0)))
     assert (job.runs, job.buy_exit_units, job.buy_exit_floor_price) == (20, 20, 1.5 * M)
-    assert "; sell 20 to buy orders down to 1,500,000 ISK; list 0 at the advised price" in job.notes
+    assert "; sell 20 to buy orders down to 1,500,000.00 ISK; list 0 at the advised price" in job.notes
     # Re-split at 20 runs, not the 50-run blend scaled: 20 x 1.44M net less 20M.
     assert job.estimated_profit_isk == pytest.approx(20 * 1.44 * M - 20 * M)
     assert ledger.books[100] == [(1.5 * M, 10, 1)]

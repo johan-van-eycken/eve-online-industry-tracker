@@ -55,6 +55,8 @@ class ScoredItem:
     exit_split: ExitSplit | None = None
     # units -> ExitSplit at that many units (BuyBookLedger.peek, cost, tax and margin bound); None: no split.
     exit_peek: Any = field(default=None, repr=False, compare=False)
+    # The same, BuyBookLedger.take: the job's units are gone for later jobs (CharacterAssigner, once per job).
+    exit_take: Any = field(default=None, repr=False, compare=False)
     # A unit's sell-order proceeds net of sales tax and broker fee.
     sell_unit_net: float | None = None
 
@@ -111,6 +113,7 @@ class ItemDecision:
     # Copied from ScoredItem (see there); profit_at() reads them.
     exit_split: ExitSplit | None = None
     exit_peek: Any = field(default=None, repr=False, compare=False)
+    exit_take: Any = field(default=None, repr=False, compare=False)
     sell_unit_net: float | None = None
     # Chain context flag — True for sub-components added in Phase 5 Pass 2
     is_sub_component: bool = False
@@ -180,7 +183,8 @@ class AssignedAction:
     short_type_ids: tuple[int, ...] = ()
     # manufacture only: the units this job sells into Jita buy orders (taken
     # from the plan's buy ledger at its final runs) and the lowest price it
-    # sells at; 0 / None: no buy part (None units: no split known).
+    # sells at. 0: a known book with no buy part; None: the split is unknown
+    # (its reason in the notes) or there is none (no buy ledger).
     buy_exit_units: int | None = None
     buy_exit_floor_price: float | None = None
 
