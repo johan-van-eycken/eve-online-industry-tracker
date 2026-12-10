@@ -51,9 +51,15 @@ class _Blueprints:
         self.free = list(blueprints)
         self.calls = []
 
-    def __call__(self, decision, runs, material_efficiency):
-        self.calls.append((decision.type_id, runs, material_efficiency))
-        return self.free.pop(0) if self.free else None
+    def __call__(self, decision, runs, material_efficiency, *, max_runs=None):
+        bound = runs if max_runs is None else max_runs
+        self.calls.append((decision.type_id, runs, material_efficiency, bound))
+        # Like the ledger hook: the fitting blueprint with the most runs.
+        fits = [i for i, b in enumerate(self.free) if b.get("runs", runs) <= bound]
+        if not fits:
+            return None
+        index = max(fits, key=lambda i: (self.free[i].get("runs", runs), -i))
+        return {"runs": runs, **self.free.pop(index)}
 
 
 def _assign(decisions, chars, blueprints, budget=None, sub_parents=frozenset()):
@@ -78,14 +84,29 @@ def test_room_for_three_more_batches_and_two_free_blueprints_gives_three_jobs():
     assert all(j.materials == {MAT: 10} for j in jobs)
     assert "parallel job 2 of" in jobs[1].notes
     # Each extra job asks for a blueprint of the batch's runs at the batch's ME.
-    assert blueprints.calls[0] == (100, 10, 10)
+    assert blueprints.calls[0] == (100, 10, 10, 10)
 
 
-def test_no_extra_job_without_room_for_a_whole_batch():
-    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
+def test_a_remnant_fills_the_room_left():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 9})
+    jobs = _jobs(_assign([_missiles(room_runs=19)], [_char(1, 5)], blueprints))
+    assert [j.runs for j in jobs] == [10, 9]
+    assert jobs[1].blueprint_item_id == 2 and jobs[1].materials == {MAT: 9}
+    assert blueprints.calls[0] == (100, 10, 10, 9)
+
+
+def test_no_extra_job_when_no_free_bpc_fits_the_room():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 10})
     jobs = _jobs(_assign([_missiles(room_runs=19)], [_char(1, 5)], blueprints))
     assert len(jobs) == 1
-    assert blueprints.calls == []
+
+
+def test_room_14_with_bpcs_of_10_and_4_gives_jobs_of_10_10_4():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 4},
+                             {"item_id": 3, "owner_character_id": None, "runs": 10})
+    jobs = _jobs(_assign([_missiles(room_runs=24)], [_char(1, 5)], blueprints))
+    assert [j.runs for j in jobs] == [10, 10, 4]
+    assert [j.blueprint_item_id for j in jobs[1:]] == [3, 2]
 
 
 def test_no_extra_job_without_a_free_blueprint():

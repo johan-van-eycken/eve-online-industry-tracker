@@ -507,10 +507,11 @@ class CharacterAssigner:
         if lane is None:
             return None
         runs = lane["runs"]
-        if lane["room"] < runs or not any(s["free_mfg"] > 0 for s in char_slots.values()):
+        if lane["room"] < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values()):
             lanes[key] = None
             return None
-        blueprint = claim_parallel(decision, runs, lane["me"])
+        # A BPC the job uses whole: the batch's runs, or a remnant that fits the room left.
+        blueprint = claim_parallel(decision, runs, lane["me"], max_runs=min(lane["room"], runs))
         if blueprint is None:
             lanes[key] = None
             return None
@@ -534,8 +535,11 @@ class CharacterAssigner:
             materials=dict(first.materials) if first.materials is not None else None,
             blueprint_item_id=item_id, notes=notes,
         )
+        bp_runs = int(blueprint.get("runs") or runs)
+        if bp_runs < runs:
+            cut_batch(action, bp_runs, runs)
         self._take_slot(char_slots, char_id, "manufacture")
-        if charger is not None and not charger.charge(decision, action, runs, extra=True):
+        if charger is not None and not charger.charge(decision, action, bp_runs, extra=True):
             self._release_slot(char_slots, char_id, "manufacture")
             lanes[key] = None
             return None
@@ -552,7 +556,7 @@ class CharacterAssigner:
             if isinstance(batch, int) and batch > 0:
                 parent = int(decision.type_id)
                 charger.scale[parent] = charger.scale.get(parent, 1.0) + int(action.runs or 0) / batch
-        if int(action.runs or 0) < runs:
+        if int(action.runs or 0) < bp_runs:
             lanes[key] = None   # cut to the wallet: nothing left for another
         return action
 
@@ -574,7 +578,7 @@ class CharacterAssigner:
             return None
         me = segments[0].get("blueprint_material_efficiency")
         room = int(decision.market_room_runs) - runs
-        if me is None or room < runs:
+        if me is None or room < 1:
             return None
         qualified, blocked = skill_gate.check(orow.get_blueprint_type_id(row), "manufacturing")
         if blocked is not None:
