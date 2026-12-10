@@ -60,11 +60,15 @@ class PricingSuggestionService:
             character_id=character_id, type_id=type_id, fallback_price=current_price,
             corporation_id=corporation_id,
         )
-        hub_price = self._get_hub_price(type_id=type_id, hub=hub)
-        hub_buy_price = self._get_hub_buy_price(type_id=type_id, hub=hub)
-        sales_tax, broker_fee, fees_assumed_reason = self._get_fees(character_id=character_id)
+        # The book without our own orders: they are no competition and no market price.
         raw_orderbook = self._get_orderbook_levels(type_id=type_id, region_id=region_id)
         orderbook_levels = self._filter_orderbook_outliers(raw_orderbook)
+        hub_price = self._get_hub_price(type_id=type_id, hub=hub, competitor_levels=raw_orderbook)
+        hub_buy_price = self._get_hub_buy_price(type_id=type_id, hub=hub)
+        sales_tax, broker_fee, fees_assumed_reason = self._get_fees(character_id=character_id)
+        recent_trade_price = self._market_history.get_recent_trade_price(
+            type_id=type_id, region_id=region_id, trading_days=self._vwap_days(),
+        )
         min_target_margin = self._get_min_target_margin()
 
         fill_rate = self._get_fill_rate_velocity(
@@ -83,6 +87,7 @@ class PricingSuggestionService:
             cost_basis=cost_basis,
             current_price=current_price,
             orderbook_levels=orderbook_levels,
+            recent_trade_price=recent_trade_price,
         )
 
         advised_price = breakdown["weighted_price"]
@@ -229,7 +234,14 @@ class PricingSuggestionService:
 
     # ── Data retrieval ────────────────────────────────────────────────────────
 
-    def _get_hub_price(self, *, type_id: int, hub: str = "jita") -> float | None:
+    def _get_hub_price(
+        self, *, type_id: int, hub: str = "jita", competitor_levels: list[list[float]] | None = None,
+    ) -> float | None:
+        """The hub sell price: smoothed like market pricing over the
+        competitors' levels (our own orders taken out) when the book is
+        known, else the market price map."""
+        if competitor_levels:
+            return self._market_pricing._summarize_levels([list(lv) for lv in competitor_levels]).get("unit_price")
         try:
             price_map = self._market_pricing.get_type_price_map(type_ids=[type_id], hub=hub, side="sell")
             if type_id in price_map:
@@ -460,13 +472,49 @@ class PricingSuggestionService:
                     side="sell", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
-                    return sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0])
+                    return self._without_own_orders(
+                        app_session, type_id, sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0]))
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
             # Without them there is no gap positioning, front-of-queue guard or seller concentration.
             logging.warning("Pricing suggestion: cached order book levels of type %s unavailable: %s", type_id, exc)
         return []
+
+    @staticmethod
+    def _without_own_orders(app_session: Any, type_id: int, levels: list[Any]) -> list[list[float]]:
+        """The Jita 4-4 sell levels minus our own open sell orders there (every
+        tracked corp and pilot; an order seen from both counted once): a level
+        holding only our units is dropped."""
+        from eve_online_industry_tracker.infrastructure.models import (
+            CharacterMarketOrdersModel,
+            CorporationMarketOrdersModel,
+        )
+        own: dict[int, tuple[float, int]] = {}
+        for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
+            for order in app_session.query(model).filter(
+                model.type_id == type_id, model.is_buy_order == False,  # noqa: E712
+                model.location_id == 60003760,
+            ):
+                if order.price and order.volume_remain:
+                    own[int(order.order_id)] = (float(order.price), int(order.volume_remain))
+        by_price: dict[float, int] = {}
+        for price, units in own.values():
+            by_price[price] = by_price.get(price, 0) + units
+        out = []
+        for price, volume in levels:
+            left = int(volume) - by_price.get(float(price), 0)
+            if left > 0:
+                out.append([float(price), left])
+        return out
+
+    def _vwap_days(self) -> int:
+        """daily_planner.planner_vwap_days, as the planner prices with it (schema default without settings)."""
+        from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
+        admin = getattr(self._state, "admin_settings", None)
+        if admin is not None:
+            return int(admin.get("daily_planner", "planner_vwap_days"))
+        return int(ADMIN_SETTINGS_SCHEMA["daily_planner"]["settings"]["planner_vwap_days"]["default"])
 
     def _get_min_target_margin(self) -> float:
         try:
@@ -649,13 +697,14 @@ class PricingSuggestionService:
         if total_qty <= 0:
             return None
 
-        # Infer actual date span (not just the lookback window)
+        # From the first sale in the window to today: the days between the
+        # first and last sale overstate the speed when the sales bunch up
+        # (two sales on one day read as their whole quantity a day).
         dates = [tx["date"] for tx in history if tx["date"]]
         try:
-            oldest = datetime.fromisoformat(str(dates[-1]).replace("Z", "+00:00"))
-            newest = datetime.fromisoformat(str(dates[0]).replace("Z", "+00:00"))
-            day_span = max(1.0, float((newest - oldest).days + 1))
-        except (IndexError, TypeError, ValueError):
+            oldest = min(datetime.fromisoformat(str(d).replace("Z", "+00:00")).replace(tzinfo=None) for d in dates)
+            day_span = min(float(lookback_days), max(1.0, float((datetime.utcnow() - oldest).days + 1)))
+        except (TypeError, ValueError):
             day_span = float(lookback_days)
 
         daily_velocity_raw = total_qty / day_span
@@ -697,17 +746,10 @@ class PricingSuggestionService:
         cost_basis: float | None,
         current_price: float,
         orderbook_levels: list[list[float]],
+        recent_trade_price: float | None = None,
     ) -> dict[str, Any]:
         components: dict[str, Any] = {}
         volatility_pct = float(market_data.get("volatility_pct") or 0) if market_data.get("has_data") else 0.0
-
-        if cost_basis and cost_basis > 0:
-            components["your_cost_basis"] = {
-                "value": float(cost_basis * 1.05),
-                "weight": 0.15,
-                "raw_cost": float(cost_basis),
-                "margin_pct": 5,
-            }
 
         my_sales_price = my_sales.get("suggested_price")
         if my_sales_price and my_sales_price > 0:
@@ -727,19 +769,12 @@ class PricingSuggestionService:
                 "volatility_dampened": volatility_pct > 10,
             }
 
-        if market_data.get("has_data"):
-            avg_42w = market_data.get("avg_42w") or 0
-            trend_pct = market_data.get("trend_pct") or 0
-            adjustment_factor = 1.0 + (trend_pct / 100.0 * 0.5)
-            trend_price = avg_42w * adjustment_factor if avg_42w > 0 else None
-            if trend_price:
-                components["market_trend"] = {
-                    "value": float(trend_price),
-                    "weight": 0.15,
-                    "trend_pct": trend_pct,
-                    "avg_42w": float(avg_42w),
-                    "avg_7d": float(market_data.get("avg_7d") or 0),
-                }
+        # What buyers paid lately (the planner's vwap_5d), not the 42-week average.
+        if recent_trade_price and recent_trade_price > 0:
+            components["recent_trades"] = {
+                "value": float(recent_trade_price),
+                "weight": 0.15,
+            }
 
         supply_signal = self._calc_supply_demand_signal(
             orderbook_levels=orderbook_levels,
@@ -1098,17 +1133,14 @@ class PricingSuggestionService:
     def _build_reasoning(self, breakdown: dict[str, Any], confidence: str) -> str:
         components = breakdown.get("components", {})
         parts = []
-        if "your_cost_basis" in components:
-            parts.append("Your cost basis (floor)")
         if "your_recent_sales" in components:
             n = components["your_recent_sales"].get("sample_size", 0)
             parts.append(f"Your recent sales ({n} samples)")
         if "market_hub_price" in components:
             dampened = components["market_hub_price"].get("volatility_dampened", False)
             parts.append(f"Hub price{'  (volatility-dampened)' if dampened else ''}")
-        if "market_trend" in components:
-            t = components["market_trend"].get("trend_pct", 0)
-            parts.append(f"Market {'rising' if t > 0 else 'falling'} ({t:+.1f}%)")
+        if "recent_trades" in components:
+            parts.append("Recent trades (volume-weighted)")
         if "supply_demand" in components:
             parts.append(components["supply_demand"].get("label", "supply/demand signal"))
         if "buy_sell_spread" in components:

@@ -671,15 +671,8 @@ def _render_pricing_analysis(selected_order: dict) -> None:
         weight = comp_data.get("weight", 0) * 100
         friendly_name = comp_name.replace("_", " ").title()
         st.write(f"• {friendly_name}: {format_isk_short(value)} ({weight:.0f}% weight)", unsafe_allow_html=True)
-        if comp_name == "your_cost_basis" and comp_data.get("raw_cost"):
-            source = selected_order.get("acquisition_source", "unknown")
-            source_label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
-            margin = comp_data.get("margin_pct", 5)
-            st.caption(f"  Raw cost: {format_isk_short(comp_data['raw_cost'])}, with {margin}% margin ({source_label})")
-        elif comp_name == "your_recent_sales" and comp_data.get("sample_size"):
+        if comp_name == "your_recent_sales" and comp_data.get("sample_size"):
             st.caption(f"  Based on {comp_data['sample_size']} recent sales ({comp_data.get('confidence', 'N/A')} confidence)")
-        elif comp_name == "market_trend" and comp_data.get("trend_pct"):
-            st.caption(f"  42w avg: {format_isk_short(comp_data.get('avg_42w', 0))}, 7d avg: {format_isk_short(comp_data.get('avg_7d', 0))}, trend: {comp_data['trend_pct']:+.1f}%")
         elif comp_name == "market_hub_price" and comp_data.get("volatility_dampened"):
             st.caption(f"  Volatility-dampened (vol={comp_data.get('volatility_pct', 0):.1f}%) — hub weight reduced to {weight:.0f}%")
         elif comp_name == "supply_demand" and comp_data.get("days_of_supply") is not None:
