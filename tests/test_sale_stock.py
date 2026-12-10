@@ -314,3 +314,11 @@ def test_one_buy_book_read_cannot_turn_unknown_into_no_buyers(app_engine, sde_en
     _Pricing.expire_after_first_read = True  # a second read would find the cache expired
     (row,) = _rows(client)["rows"]
     assert len(_Pricing.reads) == 1 and row["buy"]["units"] == 3 and row["buy"]["unknown_reason"] is None
+
+
+def test_the_planners_naive_utc_now_is_accepted(app_engine):
+    """2026-12-10 live: the planner passes utc_now() (naive UTC); comparing it with
+    the jobs' aware end dates raised "can't compare offset-naive and offset-aware"."""
+    session = _db(app_engine, _job(1, "active"))
+    naive_now = NOW.replace(tzinfo=None)
+    assert [l.status for l in sale_stock(session, ["Market"], now=naive_now)] == ["to deliver"]

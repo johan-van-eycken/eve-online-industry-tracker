@@ -62,6 +62,8 @@ def sale_stock(
 ) -> list[StockLine]:
     """Newest first. units_per_run(product_type_id) is the SDE fallback for a job without output_quantity;
     without it such a job is skipped (logged)."""
+    # The planner's utc_now() is naive UTC; every stamp below is parsed aware.
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     lines: list[StockLine] = []
     for kind, owner_col, assets, history, jobs in _OWNERS:
         owner_of = lambda model, col=owner_col: getattr(model, col)  # noqa: E731
