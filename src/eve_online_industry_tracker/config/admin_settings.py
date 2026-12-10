@@ -577,6 +577,13 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Plan history depth (days)",
                 "help": "Rolling window of archived plans shown in the Tab 4 history timeline.",
             },
+            "sale_stock_containers": {
+                "type": "str",
+                "default": "Market",
+                "label": "Sale stock containers",
+                "help": "Comma-separated names of the containers (corp and pilot) whose contents are stock ready "
+                        "to sell. The planner sells it into buy orders before building more.",
+            },
             "planner_market_hub": {
                 "type": "select",
                 "strict": True,
@@ -1094,6 +1101,10 @@ class AdminSettingsManager:
                 if text in _TRUE_STRINGS:
                     return True
             raise ValueError(f"not a boolean: {value!r}")
+        if typ == "str":
+            if not isinstance(value, str):
+                raise ValueError(f"not a string: {value!r}")
+            return value.strip()
         if typ == "select":
             allowed_values = [opt["value"] for opt in spec.get("options", [])]
             if (None in allowed_values and not spec.get("strict")
