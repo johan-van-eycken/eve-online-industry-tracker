@@ -114,3 +114,75 @@ def test_the_str_setting_round_trips(tmp_path):
         assert "daily_planner/sale_stock_containers" in str(exc)
     else:
         raise AssertionError("a non-string must be refused")
+
+
+# ---- Ready to sell route ----
+
+class _Pricing:
+    """Stub of PricingSuggestionService: a known Jita buy book of 3 units at 150, then 2 at 90."""
+    suggested: list = []
+
+    def __init__(self, *, state):
+        pass
+
+    def _buy_levels_unknown_reason(self, type_id):
+        return None
+
+    def _get_buy_levels(self, *, type_id):
+        return [[150.0, 3], [90.0, 2]]
+
+    def _get_orderbook_levels(self, *, type_id):
+        return [[200.0, 10]]
+
+    def _get_hub_price(self, *, type_id, competitor_levels=None):
+        return 200.0
+
+    def _get_cost_basis(self, *, character_id, type_id, fallback_price=None, corporation_id=None):
+        return 100.0, "manufactured", "ledger_fifo", "fifo: industry job 1"
+
+    def _get_fees(self, *, character_id):
+        return 0.05, 0.03, None
+
+    def suggest_price(self, **kwargs):
+        _Pricing.suggested.append(kwargs)
+        return {"advised_price": 210.0, "estimated_sell_days_advised": 2.5, "isk_per_day_advised": 400.0,
+                "net_margin_pct_advised": 12.0}
+
+
+def _route_client(app_engine, sde_engine, monkeypatch, *rows):
+    from types import SimpleNamespace
+    from flask_app.app import create_app
+    import flask_app.routes.daily_planner as routes
+
+    _db(app_engine, *rows).close()
+    _Pricing.suggested = []
+    monkeypatch.setattr(routes, "require_ready", lambda s: None)
+    monkeypatch.setattr(routes, "PricingSuggestionService", _Pricing)
+    app = create_app()
+    app.extensions["app_state"] = SimpleNamespace(
+        admin_settings=None, db_app=SimpleNamespace(Session=sessionmaker(bind=app_engine, future=True)),
+        db_sde=SimpleNamespace(Session=sessionmaker(bind=sde_engine, future=True)),
+        db_oauth=None,
+        char_manager=SimpleNamespace(get_corp_director=lambda: SimpleNamespace(character_id=42),
+                                     get_main_character=lambda: None),
+        cfg_manager=None)
+    return app.test_client()
+
+
+def test_the_route_splits_each_line_into_buy_orders_and_a_sell_order(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _asset(1, 34, qty=5))
+    (row,) = client.get("/planner/ready_to_sell").get_json()["data"]["rows"]
+    # cost 100, tax 5%: 150 and 90 both clear the 8% target? 90 * 0.95 = 85.5 < 100: only the 3 units at 150.
+    assert row["status"] == "in Market" and row["unit_cost"] == 100.0
+    assert row["buy"] == {"units": 3, "floor_price": 150.0, "profit": 3 * (150 * 0.95 - 100), "unknown_reason": None}
+    assert row["sell"]["units"] == 2 and row["sell"]["advised_price"] == 210.0
+    (call,) = _Pricing.suggested
+    assert call["quantity"] == 2 and call["current_price"] == 200.0 and call["corporation_id"] == CORP
+    assert call["character_id"] == 42
+
+
+def test_a_to_deliver_line_uses_the_jobs_build_cost(app_engine, sde_engine, monkeypatch):
+    client = _route_client(app_engine, sde_engine, monkeypatch, _job(1, "active", unit_cost=60.0, qty=4))
+    (row,) = client.get("/planner/ready_to_sell").get_json()["data"]["rows"]
+    assert row["status"] == "to deliver" and row["unit_cost"] == 60.0 and row["type_name"] == "type 77"
+    assert row["buy"]["units"] == 4 and row["sell"]["units"] == 0
