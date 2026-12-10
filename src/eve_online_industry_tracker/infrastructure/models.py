@@ -1158,6 +1158,8 @@ class BuildPlanItemModel(BaseApp):
     projected_annual_savings: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     effective_velocity: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     snapshot_sell_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # The best Jita 4-4 buy price the planner read (own orders left out); NULL = no book.
+    snapshot_buy_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     bpo_analysis_skip_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # isk_per_hour is an upper bound (job fees unknown):
     # FeedbackProcessor learns no accuracy from it. NULL on older rows.
@@ -1209,6 +1211,10 @@ class DailyActionLogModel(BaseApp):
     # Job actions: comma-separated type_ids of the buy lines this job waits on
     # ("" = none). NULL = a plan from before the link (the UI then waits on all lines).
     short_type_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # manufacture only: units to sell into Jita buy orders and the lowest
+    # price of those; feedback learns nothing from a job with a buy part.
+    buy_exit_units: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    buy_exit_floor_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
 
 class PlanItemOutcomeModel(BaseApp):

@@ -11,6 +11,7 @@ import logging
 from datetime import date, datetime, timezone
 from typing import Any, Callable
 
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -58,3 +59,17 @@ def save(open_session: Callable[[], Any], books: dict[int, list[Any]], *, depth:
         logger.warning("Buy book snapshot of %d type(s) not written", len(books), exc_info=True)
     finally:
         session.close()
+
+
+def latest_best_prices(session: Any, type_ids: list[int]) -> dict[int, float]:
+    """{type_id: best price of its latest snapshot day}; a type without a row, or whose latest book had no
+    buyers, is left out (unknown)."""
+    if not type_ids:
+        return {}
+    m = MarketBuyBookSnapshotModel
+    latest = (select(m.type_id, func.max(m.snapshot_date).label("day"))
+              .where(m.type_id.in_([int(t) for t in type_ids])).group_by(m.type_id).subquery())
+    rows = session.execute(
+        select(m.type_id, m.best_price).join(latest, (m.type_id == latest.c.type_id) & (m.snapshot_date == latest.c.day))
+    ).all()
+    return {int(t): float(p) for t, p in rows if p is not None}

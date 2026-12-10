@@ -233,7 +233,7 @@ class ItemDecisionEngine:
         velocity = pipeline.effective_velocity
         pipeline_units = pipeline_days * velocity
         declining = price_trend_7d < -8.0 or momentum_signal < momentum_pause_threshold
-        computed: dict[str, Any] = {}
+        computed: dict[str, Any] = {"pipeline_units": pipeline_units}
 
         def _result(decision: str, reason: str) -> ItemDecision:
             return ItemDecision(
@@ -308,6 +308,7 @@ class ItemDecisionEngine:
         seconds = orow.get_elapsed_time_seconds(overview_row)
         job_days = seconds / DAY_SECONDS if seconds and seconds > 0 else 0.0
         time_note = "" if job_days else "; build time unknown"
+        build_days = f" + {job_days * fraction:.0f} days to build" if job_days else ""
         crpd = (profit / (capital * fraction)) / max(job_days * fraction + expected_days, 1.0)
         computed["expected_days_to_sell"] = expected_days
         computed["capital_return_per_day"] = crpd
@@ -316,6 +317,6 @@ class ItemDecisionEngine:
                                    f"({100 * crpd:.2f}%/day){time_note}")
         return _result(
             "build",
-            f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell, "
+            f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell{build_days}, "
             f"{100 * crpd:.2f}%/day on capital{time_note}",
         )

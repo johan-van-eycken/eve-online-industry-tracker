@@ -195,6 +195,9 @@ class CharacterAssigner:
         max_sell_days = float(_adm(admin_settings, "planner_max_days_to_sell") or schema_default(
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
+        min_margin = _adm(admin_settings, "planner_min_margin_pct")
+        self._min_margin_pct = float(
+            schema_default("daily_planner", "planner_min_margin_pct") if min_margin is None else min_margin)
 
         def value(d: ItemDecision, prior_jobs: int = 0) -> float:
             runs = self._job_runs(d)
@@ -520,7 +523,8 @@ class CharacterAssigner:
             wallet_runs = charger.runs_within_budget(decision, lane["first"], runs)
             if wallet_runs is not None:
                 bound = min(bound, wallet_runs)
-        if bound < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values()):
+        if (bound < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values())
+                or _regated_out(decision, bound, getattr(self, "_min_margin_pct", 0.0))):
             lanes[key] = None
             return None
         blueprint = claim_parallel(decision, runs, lane["me"], max_runs=bound, bpo_ok=lane["room"] >= runs)
@@ -556,6 +560,7 @@ class CharacterAssigner:
             self._release_slot(char_slots, char_id, "manufacture")
             lanes[key] = None
             return None
+        _take_buy_exit(decision, action, decision.overview_row)
         # One job per blueprint: no copy or invention on it today.
         if item_id is not None:
             bpc_pool.setdefault("bpos" if blueprint.get("kind") == "bpo" else "bpcs", set()).add(int(item_id))
@@ -1491,6 +1496,7 @@ class CharacterAssigner:
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1])
         elif char_id is not None:
             # Both live under manufacturing_job. A top-level runs_per_batch /
@@ -1559,6 +1565,7 @@ class CharacterAssigner:
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1])
         else:
             logger.debug("CharacterAssigner: no free mfg slot for type_id=%s", type_id)
@@ -3244,18 +3251,24 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
     return 0.0 if fraction is None or cost is None else cost * fraction
 
 
-def _sell_days(decision: ItemDecision, runs: int | None) -> float:
+def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0) -> float:
     """Days until a job of `runs` is sold to its sell order: the decision's
     expected days for its market-capped batch, plus the extra sell-order units
-    (exit_at) over the sell rate; at least 1."""
+    (exit_at) over the sell rate; at least 1. A row the buy orders take part
+    of: the sell-order units of this job's slice (after `prior_runs` runs of
+    earlier jobs) behind the pipeline, 0 when the buy orders take it all."""
     days = float(getattr(decision, "expected_days_to_sell", None) or 0.0)
     velocity = float(getattr(decision, "effective_velocity", None) or 0.0)
-    batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
+    row = decision.overview_row
+    batch = orow.get_manufacturing_job(row).get("runs")
     cap = getattr(decision, "market_cap_runs", None) or batch
+    split, pipeline = getattr(decision, "exit_split", None), getattr(decision, "pipeline_units", None)
+    if (runs and split is not None and split.buy_units and pipeline is not None and velocity > 0
+            and (after := exit_at(decision, row, prior_runs + runs)) is not None):
+        sell = after[1] - exit_at(decision, row, prior_runs)[1]
+        return max(1.0, (pipeline + sell) / velocity if sell > 0 else 0.0)
     if runs and isinstance(batch, int) and batch > 0 and cap and velocity > 0:
-        # shortcut: a capped batch the buy orders take whole has 0 expected days, so a larger job's
-        # sell units are counted without the pipeline's days; store pipeline_units if that matters.
-        at, at_cap = exit_at(decision, decision.overview_row, runs), exit_at(decision, decision.overview_row, cap)
+        at, at_cap = exit_at(decision, row, runs), exit_at(decision, row, cap)
         days += (at[1] - at_cap[1]) / velocity
     return max(1.0, days)
 
@@ -3285,8 +3298,51 @@ def _resource_value(
     slot_share = max(1, math.ceil(seconds * fraction / DAY_SECONDS)) / max(1, slots)
     capital_share = 0.0
     if budget and budget > 0 and max_sell_days > 0:
-        capital_share = _job_capital(decision, runs) * _sell_days(decision, runs) / (budget * max_sell_days)
+        capital_share = _job_capital(decision, runs) * _sell_days(decision, runs, prior_runs=prior_runs) / (
+            budget * max_sell_days)
     return profit / (slot_share + capital_share)
+
+
+def _take_buy_exit(decision: ItemDecision, action: AssignedAction, row: dict[str, Any]) -> None:
+    """Take the job's units from the plan's buy ledger at its final runs (once
+    per emitted manufacture, first jobs before parallel ones): the split goes
+    on the action and its note, and a row priced on a buy part gets its profit
+    re-split at these runs (`row`: the batch the job builds from). The wallet
+    charge is left as it is."""
+    split, peek = getattr(decision, "exit_split", None), getattr(decision, "exit_peek", None)
+    action.buy_exit_units = action.buy_exit_floor_price = None
+    if peek is None or action.quantity is None:
+        if split is not None and split.unknown_reason:
+            action.notes = f"{action.notes}; buy book unknown: {split.unknown_reason}"
+        return
+    ledger = peek.func.__self__   # exit_peek is partial(ledger.peek, type_id, ...): take with its arguments
+    took = ledger.take(*peek.args, int(action.quantity), **peek.keywords)
+    action.buy_exit_units, action.buy_exit_floor_price = took.buy_units, took.floor_price
+    if took.buy_units:
+        action.notes = (f"{action.notes}; sell {took.buy_units} to buy orders down to {took.floor_price:,.0f} ISK; "
+                        f"list {took.sell_units} at the advised price")
+    elif took.unknown_reason:
+        action.notes = f"{action.notes}; buy book unknown: {took.unknown_reason.removeprefix('buy book unknown: ')}"
+    batch, cost = orow.get_manufacturing_job(row).get("runs"), orow.get_total_cost(row)
+    sell_unit_net = getattr(decision, "sell_unit_net", None)
+    if ((took.buy_units or (split is not None and split.buy_units)) and action.estimated_profit_isk is not None
+            and sell_unit_net is not None and cost is not None and isinstance(batch, int) and batch > 0):
+        action.estimated_profit_isk = (took.buy_net + took.sell_units * sell_unit_net
+                                       - cost * int(action.runs or 0) / batch)
+
+
+def _regated_out(decision: ItemDecision, runs: int, min_margin_pct: float) -> bool:
+    """A parallel job of `runs` on what the buy book has left: True when its own
+    blended margin is under the minimum or it earns nothing. A row with no buy
+    part is linear (an extra job is the first one again): never."""
+    split = getattr(decision, "exit_split", None)
+    cost = orow.get_total_cost(decision.overview_row)
+    fraction = _batch_fraction(decision, runs)
+    at = exit_at(decision, decision.overview_row, runs)
+    if split is None or not split.buy_units or at is None or cost is None or fraction is None:
+        return False
+    proceeds = at[0] + cost * fraction
+    return at[0] <= 0 or proceeds <= 0 or at[0] / proceeds * 100 < min_margin_pct
 
 
 def cut_batch(action: AssignedAction, runs: int, batch_runs: int) -> None:

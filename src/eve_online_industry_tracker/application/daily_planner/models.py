@@ -103,6 +103,8 @@ class ItemDecision:
     # The runs the market absorbs within max days, not capped at one batch:
     # room for parallel jobs of the same product (CharacterAssigner).
     market_room_runs: int | None = None
+    # Units already on the market ahead of this batch (pipeline days x velocity).
+    pipeline_units: float | None = None
     # PipelineState.momentum_signal, persisted for the Build Plan table.
     # None: not analysed (a sub-component).
     momentum_signal: float | None = None
@@ -176,6 +178,11 @@ class AssignedAction:
     # Job actions: the materials this job is short of after corp stock
     # (ShoppingListBuilder), i.e. the buy lines it waits on. () = none.
     short_type_ids: tuple[int, ...] = ()
+    # manufacture only: the units this job sells into Jita buy orders (taken
+    # from the plan's buy ledger at its final runs) and the lowest price it
+    # sells at; 0 / None: no buy part (None units: no split known).
+    buy_exit_units: int | None = None
+    buy_exit_floor_price: float | None = None
 
 
 @dataclass

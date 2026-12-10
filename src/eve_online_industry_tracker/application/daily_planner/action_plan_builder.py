@@ -235,6 +235,8 @@ class ActionPlanBuilder:
                 estimated_job_fee_unknown_reason=action.estimated_job_fee_unknown_reason,
                 queued_after_me=action.queued_after_me,
                 short_type_ids=",".join(str(t) for t in action.short_type_ids),
+                buy_exit_units=action.buy_exit_units,
+                buy_exit_floor_price=action.buy_exit_floor_price,
             ))
         return rows
 

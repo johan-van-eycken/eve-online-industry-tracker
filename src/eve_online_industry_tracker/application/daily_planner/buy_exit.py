@@ -81,6 +81,8 @@ class BuyBookLedger:
     def __init__(self, books: dict[int, list[tuple]], unknown: dict[int, str]) -> None:
         self.books = {int(t): [tuple(lv) for lv in levels] for t, levels in books.items()}
         self.unknown = dict(unknown)
+        #: {type_id: best buy price as read}, before any take; a type with no buyers is left out.
+        self.best_price = {t: levels[0][0] for t, levels in self.books.items() if levels}
 
     def peek(self, type_id: int, units: int, unit_cost: float | None, *, sales_tax: float | None,
              keep: Callable[[float, float], bool]) -> ExitSplit:

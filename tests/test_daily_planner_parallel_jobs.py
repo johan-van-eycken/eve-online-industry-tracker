@@ -253,3 +253,67 @@ def test_an_extra_job_grows_the_parents_components_for_the_sub_pass():
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=1e12, reserve_pct=0),
     )
     assert seen["scale"] == {100: 2.0}
+
+
+# --- the buy book at each job's final runs ------------------------------------------------
+
+from functools import partial  # noqa: E402
+
+from eve_online_industry_tracker.application.daily_planner.buy_exit import (  # noqa: E402
+    BuyBookLedger,
+    planner_margin_ok,
+)
+
+TAX = 0.04
+
+
+def on_book(book, *, runs=50, room_runs=None, unit_cost=1.0 * M, sell_net=1.35 * M):
+    """_missiles of one unit a run, split over `book` (a plan ledger) and a sell order at sell_net."""
+    d = _missiles(room_runs=room_runs or runs, runs=runs)
+    d.overview_row["quantity"] = runs
+    d.overview_row["manufacturing_job"]["total_cost"] = unit_cost * runs
+    ledger = BuyBookLedger({100: book}, {})
+    d.exit_peek = partial(ledger.peek, 100, unit_cost=unit_cost, sales_tax=TAX, keep=planner_margin_ok(10.0))
+    d.exit_split, d.sell_unit_net = d.exit_peek(runs), sell_net
+    proceeds = d.exit_split.buy_net + d.exit_split.sell_units * sell_net
+    d.absolute_profit_per_batch = proceeds - unit_cost * runs
+    d.margin_pct = d.absolute_profit_per_batch / proceeds * 100
+    return d, ledger
+
+
+def test_a_parallel_job_gets_only_the_buy_units_left():
+    d, ledger = on_book([(1.5 * M, 30, 1)], runs=20, room_runs=40)
+    jobs = _jobs(_assign([d], [_char(1, 5)], _Blueprints({"item_id": 2, "owner_character_id": None})))
+    assert [(j.runs, j.buy_exit_units, j.buy_exit_floor_price) for j in jobs] == [(20, 20, 1.5 * M), (20, 10, 1.5 * M)]
+    assert "; sell 20 to buy orders down to 1,500,000 ISK; list 0 at the advised price" in jobs[0].notes
+    assert "; sell 10 to buy orders down to 1,500,000 ISK; list 10 at the advised price" in jobs[1].notes
+    assert jobs[0].estimated_profit_isk == pytest.approx(20 * 1.44 * M - 20 * M)
+    assert jobs[1].estimated_profit_isk == pytest.approx(10 * 1.44 * M + 10 * 1.35 * M - 20 * M)
+    assert ledger.books[100] == []
+
+
+def test_a_parallel_job_without_buy_units_is_regated_on_its_own_margin():
+    # 37 units to buy orders at a 30% margin, 13 to a sell order at 2%: the first job's blend passes,
+    # an extra job of 50 would sell all at 2%.
+    buy_net, sell_net = 100 / 0.7, 100 / 0.98
+    d, ledger = on_book([(buy_net / (1 - TAX), 37, 1), (100.0, 100, 1)], runs=50, room_runs=100,
+                        unit_cost=100.0, sell_net=sell_net)
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
+    jobs = _jobs(_assign([d], [_char(1, 5)], blueprints))
+    assert len(jobs) == 1 and (jobs[0].buy_exit_units, len(blueprints.free)) == (37, 1)
+    assert "; sell 37 to buy orders down to 149 ISK; list 13 at the advised price" in jobs[0].notes
+
+
+def test_a_row_without_a_buy_part_gets_no_note_and_an_unknown_book_its_reason():
+    d, _ledger = on_book([], runs=10)
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert (job.buy_exit_units, job.buy_exit_floor_price) == (0, None)
+    assert "buy orders" not in job.notes and "buy book" not in job.notes
+    d, _ledger = on_book([], runs=10)
+    d.exit_peek = partial(BuyBookLedger({}, {100: "buy book unknown: HTTP 502"}).peek, 100, unit_cost=1.0 * M,
+                          sales_tax=TAX, keep=planner_margin_ok(10.0))
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert "; buy book unknown: HTTP 502" in job.notes and "unknown: buy book" not in job.notes
+
+
+import pytest  # noqa: E402

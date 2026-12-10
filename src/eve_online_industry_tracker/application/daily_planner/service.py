@@ -168,10 +168,19 @@ def _spot_sell_price(entry: Any) -> float | None:
         return None
 
 
+def _snapshot_price(value: Any) -> float | None:
+    try:
+        price = None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if price is not None and price > 0 else None
+
+
 def compute_freshness_stats(
     plan_items: list[Any],
     market_depth: dict[int, Any],
     drift_threshold_pct: float,
+    buy_prices: dict[int, float] | None = None,
 ) -> tuple[float, int, int]:
     """Compute freshness plus the counts behind it: (score, comparable, total).
 
@@ -186,32 +195,30 @@ def compute_freshness_stats(
     checkable at all" (e.g. every item's snapshot write silently broke).
     `comparable` is what tells those two apart — callers that care should
     surface it next to the score rather than trusting 1.0 alone.
+
+    `buy_prices` ({type_id: latest best Jita buy price}) also compares each
+    item's `snapshot_buy_price`, with the same threshold: an item is
+    comparable when either price is known on both sides, and stale when
+    either drifted.
     """
     threshold = abs(float(drift_threshold_pct)) / 100.0
     total = len(plan_items)
     comparable = 0
     drifted = 0
+    buy_prices = buy_prices or {}
 
     for item in plan_items:
-        snapshot = _get_attr(item, "snapshot_sell_price")
-        if snapshot is None:
+        type_id = int(_get_attr(item, "type_id") or 0)
+        entry = market_depth.get(type_id)
+        pairs = [
+            (_snapshot_price(_get_attr(item, "snapshot_sell_price")), None if entry is None else _spot_sell_price(entry)),
+            (_snapshot_price(_get_attr(item, "snapshot_buy_price")), buy_prices.get(type_id)),
+        ]
+        known = [(then, now) for then, now in pairs if then is not None and now is not None]
+        if not known:
             continue
-        try:
-            snapshot_price = float(snapshot)
-        except (TypeError, ValueError):
-            continue
-        if snapshot_price <= 0:
-            continue
-
-        entry = market_depth.get(int(_get_attr(item, "type_id") or 0))
-        if entry is None:
-            continue
-        current_price = _spot_sell_price(entry)
-        if current_price is None:
-            continue
-
         comparable += 1
-        if abs(current_price - snapshot_price) / snapshot_price > threshold:
+        if any(abs(now - then) / then > threshold for then, now in known):
             drifted += 1
 
     if comparable == 0:
@@ -1252,7 +1259,9 @@ class DailyPlannerService:
         # against, from the same market_depth_cache as the hash above), built
         # before the write: freshness is computed from these in-memory
         # objects, as a committed and closed ORM object is detached.
-        plan_items = self._build_plan_items(0, chain_plan.decisions, market_depth_cache)
+        ledger = phase1_data.get("buy_ledger")
+        plan_items = self._build_plan_items(
+            0, chain_plan.decisions, market_depth_cache, ledger.best_price if ledger is not None else None)
         drift_threshold_pct = float(_adm(self._admin, "planner_price_drift_threshold_pct"))
         # The only place freshness_score is written: a plain GET of the
         # active plan (get_active_plan) must never have a write side effect.
@@ -1698,14 +1707,18 @@ class DailyPlannerService:
         plan_id: int,
         decisions: list[Any],
         market_depth_cache: dict[int, Any] | None = None,
+        buy_best_prices: dict[int, float] | None = None,
     ) -> list[BuildPlanItemModel]:
         """Convert ItemDecision list to BuildPlanItemModel list.
 
         `snapshot_sell_price` is taken from the same market-depth entry that
         `_compute_snapshot_hash` reads (`spot_sell_price`), so the whole-plan
         hash and each item's per-item price describe the same observation.
+        `snapshot_buy_price` is the best buy price the plan read
+        (BuyBookLedger.best_price), None without a book or buyers.
         """
         market_depth_cache = market_depth_cache or {}
+        buy_best_prices = buy_best_prices or {}
         items = []
         for d in decisions:
             items.append(BuildPlanItemModel(
@@ -1733,6 +1746,7 @@ class DailyPlannerService:
                     None if d.velocity_unknown_reason is not None else d.effective_velocity
                 ),
                 snapshot_sell_price=_spot_sell_price(market_depth_cache.get(d.type_id)),
+                snapshot_buy_price=buy_best_prices.get(d.type_id),
                 isk_per_hour_is_upper_bound=bool(getattr(d, "profit_is_upper_bound", False)),
                 momentum_signal=d.momentum_signal,
             ))
@@ -1768,11 +1782,26 @@ class DailyPlannerService:
             type_ids = [int(i.type_id) for i in plan_items]
             market_depth = self._repo.get_market_depth(type_ids, hub)
             drift_threshold_pct = float(_adm(self._admin, "planner_price_drift_threshold_pct"))
+            buy_prices = self._latest_buy_prices(
+                [int(i.type_id) for i in plan_items if _get_attr(i, "snapshot_buy_price") is not None])
 
-            return compute_freshness_stats(plan_items, market_depth, drift_threshold_pct)
+            return compute_freshness_stats(plan_items, market_depth, drift_threshold_pct, buy_prices)
         except (KeyError, TypeError, ValueError, AttributeError):
             logger.exception("DailyPlannerService: failed to compute freshness score")
             return 1.0, 0, len(plan_items) if plan_items is not None else 0
+
+    def _latest_buy_prices(self, type_ids: list[int]) -> dict[int, float]:
+        """The latest buy-book snapshot's best price per type; {} (not comparable) when the read fails."""
+        if not type_ids:
+            return {}
+        session = self._session_provider.app_session()
+        try:
+            return market_buy_book_snapshots_repo.latest_best_prices(session, type_ids)
+        except SQLAlchemyError as exc:
+            _warn_read_failed("freshness/buy_book_snapshots", exc)
+            return {}
+        finally:
+            session.close()
 
     def _compute_snapshot_hash(
         self,

@@ -296,3 +296,125 @@ def test_phase_3_scores_on_the_plan_buy_ledger_and_the_row_sales_tax():
     [scored] = svc._phase_3_score([_make_pipeline(type_id=PRODUCT)], phase1)
     assert scored.exit_split.buy_units == 50
     assert scored.absolute_profit_per_batch == pytest.approx(50 * 144.0 - 5000)
+
+
+def test_an_extra_job_after_one_sold_to_buy_orders_ties_capital_for_its_sell_days():
+    # 20 buy units: the first 20 runs go to buy orders (1 day); the next 20 are a sell order of 20 units at
+    # 10 a day behind 5 days of pipeline (50 units): (50 + 20) / 10 = 7 days.
+    d = _decision([(150.0, 20, 1)], pipeline_days=5.0, velocity=10.0)
+    assert ca._sell_days(d, 20) == 1.0
+    assert ca._sell_days(d, 20, prior_runs=20) == pytest.approx(7.0)
+    profit = 20 * 135.0 - 2000
+    slot_share = 4 / 3   # 20 runs of a 10-day batch: 4 slot-days of 3 slots
+    capital_share = 2000 * 7.0 / (1e6 * 45)
+    assert ca._resource_value(d, 20, 3, 1e6, 45, prior_runs=20) == pytest.approx(profit / (slot_share + capital_share))
+
+
+def test_the_build_reason_shows_build_days_next_to_the_sell_days():
+    d = _decision([(150.0, 100, 1)], job_days=10.0)
+    assert "margin " in d.decision_reason and ", 0 days to sell + 10 days to build, " in d.decision_reason
+
+
+def test_a_wallet_cut_job_keeps_the_buy_orders_first():
+    from test_daily_planner_parallel_jobs import M, _assign, _Blueprints, _char, _jobs, on_book
+
+    from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
+
+    d, ledger = on_book([(1.5 * M, 30, 1)], runs=50)
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints(), budget=WalletBudget(balance=20 * M, reserve_pct=0)))
+    assert (job.runs, job.buy_exit_units, job.buy_exit_floor_price) == (20, 20, 1.5 * M)
+    assert "; sell 20 to buy orders down to 1,500,000 ISK; list 0 at the advised price" in job.notes
+    # Re-split at 20 runs, not the 50-run blend scaled: 20 x 1.44M net less 20M.
+    assert job.estimated_profit_isk == pytest.approx(20 * 1.44 * M - 20 * M)
+    assert ledger.books[100] == [(1.5 * M, 10, 1)]
+
+
+def test_the_split_is_stored_on_the_action_log():
+    from datetime import datetime
+
+    from eve_online_industry_tracker.application.daily_planner.action_plan_builder import ActionPlanBuilder
+    from eve_online_industry_tracker.application.daily_planner.models import AssignedAction
+    from eve_online_industry_tracker.infrastructure.models import BuildPlanItemModel, DailyActionLogModel
+
+    action = AssignedAction(type_id=PRODUCT, type_name="Thing", action_type="manufacture", character_id=1,
+                            character_name="P", quantity=20, runs=20, estimated_cost_isk=1.0,
+                            estimated_profit_isk=1.0, estimated_completion=None, notes="n",
+                            buy_exit_units=20, buy_exit_floor_price=1.5e6)
+    [row] = ActionPlanBuilder()._build_job_actions(1, [action], datetime(2026, 12, 10))
+    assert (row.buy_exit_units, row.buy_exit_floor_price) == (20, 1.5e6)
+    assert {"buy_exit_units", "buy_exit_floor_price"} <= set(DailyActionLogModel.__table__.columns.keys())
+    assert "snapshot_buy_price" in BuildPlanItemModel.__table__.columns
+
+
+def test_the_schema_migration_adds_the_split_and_buy_price_columns():
+    import sqlite3
+
+    from fakes import _FakeDb
+
+    from eve_online_industry_tracker.infrastructure.schema_migrations import ensure_app_schema
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE market_history (id INTEGER PRIMARY KEY, type_id INTEGER, region_id INTEGER, "
+                 "date TEXT)")
+    conn.execute("CREATE TABLE daily_action_log (id INTEGER PRIMARY KEY, plan_id INTEGER)")  # an older table
+    conn.execute("CREATE TABLE build_plan_item (id INTEGER PRIMARY KEY, plan_id INTEGER)")
+    ensure_app_schema(_FakeDb(conn))
+    cols = {t: {r[1] for r in conn.execute(f"PRAGMA table_info({t})")} for t in ("daily_action_log", "build_plan_item")}
+    assert {"buy_exit_units", "buy_exit_floor_price"} <= cols["daily_action_log"]
+    assert "snapshot_buy_price" in cols["build_plan_item"]
+
+
+def test_feedback_skips_and_marks_an_action_with_a_buy_part(caplog):
+    from unittest.mock import MagicMock
+
+    from eve_online_industry_tracker.application.daily_planner.feedback_processor import FeedbackProcessor
+
+    repo = MagicMock()
+    split = SimpleNamespace(id=5, type_id=PRODUCT, action_type="manufacture", buy_exit_units=20)
+    repo.get_unprocessed_done_actions.return_value = [split]
+    processor = FeedbackProcessor(repo=repo, admin_settings=None)
+    processor._process_single_action = MagicMock()
+    with caplog.at_level("INFO"):
+        assert processor.process_pending_feedback() == 0
+    processor._process_single_action.assert_not_called()
+    repo.record_feedback.assert_not_called()
+    repo.mark_action_feedback_processed.assert_called_once_with(5)
+    assert len([r for r in caplog.records if "buy orders" in r.getMessage()]) == 1
+
+
+def test_a_moved_best_buy_price_lowers_the_freshness_score():
+    from eve_online_industry_tracker.application.daily_planner.service import compute_freshness_stats
+
+    def item(t, sell, buy):
+        return SimpleNamespace(type_id=t, snapshot_sell_price=sell, snapshot_buy_price=buy)
+
+    depth = {1: {"spot_sell_price": 100.0}, 2: {"spot_sell_price": 100.0}, 3: {"spot_sell_price": 100.0}}
+    items = [item(1, 100.0, 90.0), item(2, 100.0, 90.0), item(3, 100.0, None)]
+    # 1: its buy price moved 90 -> 80; 2: no current buy price, 3: no snapshot one (not comparable, not stale).
+    assert compute_freshness_stats(items, depth, 5.0, {1: 80.0, 3: 50.0}) == (pytest.approx(2 / 3), 3, 3)
+    # A buy price alone makes an item comparable.
+    assert compute_freshness_stats([item(1, None, 90.0)], {}, 5.0, {1: 80.0}) == (0.0, 1, 1)
+    assert compute_freshness_stats(items, depth, 5.0) == (1.0, 3, 3)
+
+
+def test_the_plan_item_keeps_the_best_buy_price_read_at_plan_time_and_freshness_reads_the_latest(app_engine):
+    from datetime import date
+
+    from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo as repo
+
+    ledger = BuyBookLedger({PRODUCT: [(150.0, 30, 1)], 8: []}, {})
+    ledger.take(PRODUCT, 30, 100.0, sales_tax=TAX, keep=planner_margin_ok(10))
+    assert ledger.best_price == {PRODUCT: 150.0}   # as read, not what the takes left
+    svc = DailyPlannerService.__new__(DailyPlannerService)
+    d = _decision(None)
+    [plan_item] = svc._build_plan_items(1, [d], {}, ledger.best_price)
+    assert plan_item.snapshot_buy_price == 150.0
+
+    session = sessionmaker(bind=app_engine, future=True)()
+    repo.record(session, {PRODUCT: [(150.0, 3, 1)], 8: []}, depth=5, today=date(2026, 12, 9))
+    repo.record(session, {PRODUCT: [(140.0, 3, 1)]}, depth=5, today=date(2026, 12, 10))
+    session.commit()
+    try:
+        assert repo.latest_best_prices(session, [PRODUCT, 8, 9]) == {PRODUCT: 140.0}
+    finally:
+        session.close()
