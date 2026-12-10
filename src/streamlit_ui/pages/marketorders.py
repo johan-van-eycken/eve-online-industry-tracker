@@ -1,3 +1,5 @@
+from datetime import date, datetime, timedelta, timezone
+
 import streamlit as st # pyright: ignore[reportMissingImports]
 import pandas as pd # pyright: ignore[reportMissingModuleSource, reportMissingImports]
 
@@ -13,6 +15,7 @@ from streamlit_ui.api.market_orders import (
     fetch_corp_market_orders_enriched,
 )
 from streamlit_ui.api.client import api_get
+from streamlit_ui.api.realized_profit import fetch_realized_profit
 from streamlit_ui.components.batch_errors import show_batch_errors, show_errors
 from streamlit_ui.components.webpage_ui import AgGridRuntime, aggrid_height, require_aggrid
 
@@ -160,6 +163,27 @@ def _pricing_issues_warning(orders: list[dict]) -> str | None:
 
 # ── Summary stats computation ─────────────────────────────────────────────────
 
+def _realized_isk_per_day(rows: list[dict], *, today: date | None = None, days: int = 30) -> float:
+    """The ledger's realized profit per day over the last `days` days: what
+    the estimates on this page are measured against."""
+    cutoff = ((today or datetime.now(timezone.utc).date()) - timedelta(days=days)).isoformat()
+    total = sum(float(r["realized_profit"]) for r in rows
+                if r.get("realized_profit") is not None and str(r.get("date") or "")[:10] > cutoff)
+    return total / days
+
+
+def _realized_isk_per_day_or_reason() -> tuple[float | None, str | None]:
+    """Realized ISK/day over pilots and corporations, or (None, why) when the ledger cannot be read."""
+    try:
+        rows: list[dict] = []
+        for scope in ("character", "corporation"):
+            payload = fetch_realized_profit(owner_scope=scope, owner_id=None).get("data") or {}
+            rows += [r for r in (payload.get("rows") or []) if isinstance(r, dict)]
+    except RuntimeError as exc:
+        return None, str(exc)
+    return _realized_isk_per_day(rows), None
+
+
 def _compute_sell_stats(orders: list[dict]) -> dict:
     count = len(orders)
     # An order whose price is unknown (price_unknown_reason) has total_price
@@ -243,10 +267,15 @@ def _compute_sell_stats(orders: list[dict]) -> dict:
         "below_breakeven": below_breakeven,
         "below_cost_count": below_cost_count,
         "below_cost_isk": below_cost_isk,
+        # Slower than the planner's maximum days to sell, and those a buy order takes at a profit now.
+        "slow_count": sum(1 for o in orders if o.get("slow_mover")),
+        "slow_listed": sum(float(o.get("total_price") or 0) for o in orders if o.get("slow_mover")),
+        "sell_now_count": sum(1 for o in orders if o.get("sell_now")),
+        "sell_now_profit": sum(float(o.get("instant_sell_profit") or 0) for o in orders if o.get("sell_now")),
     }
 
 
-def _render_sell_stats_box(stats: dict) -> None:
+def _render_sell_stats_box(stats: dict, realized: tuple[float | None, str | None] = (None, None)) -> None:
     profit_color_cur = "#27ae60" if (stats["est_profit_current"] or 0) >= 0 else "#c0392b"
     profit_color_adv = "#27ae60" if (stats["est_profit_advised"] or 0) >= 0 else "#c0392b"
     margin_color = (
@@ -279,6 +308,15 @@ def _render_sell_stats_box(stats: dict) -> None:
                 f"{stats['below_cost_count']} ({format_isk_short(stats['below_cost_isk'])})",
                 color=below_cost_color,
             ) if stats["below_cost_count"] > 0 else _colored("0", color="#27ae60"),
+        ),
+        (
+            "Slow Movers",
+            f"{stats['slow_count']} ({format_isk_short(stats['slow_listed'])})" if stats["slow_count"] else "0",
+        ),
+        (
+            "Sell Now to Buy Orders",
+            f"{stats['sell_now_count']} (+{format_isk_short(stats['sell_now_profit'])})"
+            if stats["sell_now_count"] else "0",
         ),
     ]
     right_cards = [
@@ -313,6 +351,10 @@ def _render_sell_stats_box(stats: dict) -> None:
                 if stats["total_isk_day_advised"] is not None else None,
                 stats.get("total_isk_day_advised_unknown", 0),
             ),
+        ),
+        (
+            "Realized ISK/day (30d, all owners)",
+            format_isk_short(realized[0]) if realized[0] is not None else f"unknown ({realized[1]})",
         ),
     ]
 
@@ -386,6 +428,10 @@ def _build_order_rows(all_orders: list[dict], *, priority_map: dict | None = Non
                 sell_order["Margin % (Current)"] = round(float(order["net_margin_pct_current"]), 1)
             if order.get("net_margin_pct_advised") is not None and _has_real_cost(order):
                 sell_order["Margin % (Advised)"] = round(float(order["net_margin_pct_advised"]), 1)
+            if order.get("instant_sell_profit") is not None:
+                sell_order["Instant Sell Profit"] = order["instant_sell_profit"]
+            if order.get("slow_mover"):
+                sell_order["Sell Now"] = "Yes" if order.get("sell_now") else "Slow"
             # Cost Status: market price vs build cost
             hub_price = order.get("hub_price")
             cost_basis = order.get("cost_basis")
@@ -820,7 +866,12 @@ def _render_market_orders(runtime: object, img_renderer: object) -> None:
             if not o.get("is_buy_order") and (selected_owner == "All" or o.get("owner") == selected_owner)
         ]
         stats = _compute_sell_stats(sell_raw_filtered)
-        _render_sell_stats_box(stats)
+        _render_sell_stats_box(stats, _realized_isk_per_day_or_reason())
+        st.caption(
+            "Est. ISK/day adds every order's profit over its own estimated days to sell; Realized ISK/day is "
+            "the profit ledger's last 30 days. Slow Movers sell in more than the planner's maximum days to sell; "
+            "Sell Now: a Jita 4-4 buy order takes their units at a profit (after sales tax) today."
+        )
         st.write("")  # spacing below stat box
 
         isk_cols = ["Price", "Total Price", "Price Difference"]
@@ -828,6 +879,8 @@ def _render_market_orders(runtime: object, img_renderer: object) -> None:
             isk_cols.append("Advised Price")
         if "ISK/day (Adv.)" in df.columns:
             isk_cols.append("ISK/day (Adv.)")
+        if "Instant Sell Profit" in df.columns:
+            isk_cols.append("Instant Sell Profit")
 
         _render_orders_grid(df, runtime=runtime, img_renderer=img_renderer, isk_cols=isk_cols, min_volume=False, key="market_orders_sell")
     else:

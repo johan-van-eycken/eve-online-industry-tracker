@@ -149,6 +149,14 @@ class PricingSuggestionService:
         est_days_current = self._estimate_sell_days(target_price=current_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
         isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_advised)
         isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_current)
+        instant = self._instant_sell(
+            self._get_buy_levels(type_id=type_id, region_id=region_id), quantity=quantity,
+            cost_basis=cost_basis if cost_source != "market_order_fallback" else None, sales_tax=sales_tax,
+        )
+        slow_mover, sell_now = self._sell_now_signal(
+            est_days_current=est_days_current, max_days=float(self._planner_setting("planner_max_days_to_sell")),
+            instant=instant,
+        )
         hold_signal = self._calc_hold_signal(market_data=market_data, hub_price=hub_price, quantity=quantity, isk_per_day_advised=isk_per_day_advised)
         relist_risk = self._calc_relist_risk(est_days=est_days_advised, order_duration_days=order_duration_days, broker_fee=broker_fee, price=advised_price, quantity=quantity)
 
@@ -230,6 +238,10 @@ class PricingSuggestionService:
             "expiry_urgency": expiry_urgency,
             "expiry_urgency_detail": expiry_urgency_detail if expiry_urgency else None,
             "outlier_levels_removed": len(raw_orderbook) - len(orderbook_levels),
+            "instant_sell": instant,
+            "instant_sell_profit": (instant or {}).get("net_profit"),
+            "slow_mover": slow_mover,
+            "sell_now": sell_now,
         }
 
     # ── Data retrieval ────────────────────────────────────────────────────────
@@ -482,10 +494,11 @@ class PricingSuggestionService:
         return []
 
     @staticmethod
-    def _without_own_orders(app_session: Any, type_id: int, levels: list[Any]) -> list[list[float]]:
-        """The Jita 4-4 sell levels minus our own open sell orders there (every
-        tracked corp and pilot; an order seen from both counted once): a level
-        holding only our units is dropped."""
+    def _without_own_orders(app_session: Any, type_id: int, levels: list[Any], *,
+                            is_buy: bool = False) -> list[list[float]]:
+        """The Jita 4-4 levels of one side minus our own open orders of that
+        side there (every tracked corp and pilot; an order seen from both
+        counted once): a level holding only our units is dropped."""
         from eve_online_industry_tracker.infrastructure.models import (
             CharacterMarketOrdersModel,
             CorporationMarketOrdersModel,
@@ -493,7 +506,7 @@ class PricingSuggestionService:
         own: dict[int, tuple[float, int]] = {}
         for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
             for order in app_session.query(model).filter(
-                model.type_id == type_id, model.is_buy_order == False,  # noqa: E712
+                model.type_id == type_id, model.is_buy_order == bool(is_buy),
                 model.location_id == 60003760,
             ):
                 if order.price and order.volume_remain:
@@ -508,13 +521,66 @@ class PricingSuggestionService:
                 out.append([float(price), left])
         return out
 
-    def _vwap_days(self) -> int:
-        """daily_planner.planner_vwap_days, as the planner prices with it (schema default without settings)."""
+    def _planner_setting(self, key: str) -> Any:
+        """A daily_planner admin setting, as the planner reads it (schema default without settings)."""
         from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
         admin = getattr(self._state, "admin_settings", None)
         if admin is not None:
-            return int(admin.get("daily_planner", "planner_vwap_days"))
-        return int(ADMIN_SETTINGS_SCHEMA["daily_planner"]["settings"]["planner_vwap_days"]["default"])
+            return admin.get("daily_planner", key)
+        return ADMIN_SETTINGS_SCHEMA["daily_planner"]["settings"][key]["default"]
+
+    def _vwap_days(self) -> int:
+        """daily_planner.planner_vwap_days, as the planner prices with it."""
+        return int(self._planner_setting("planner_vwap_days"))
+
+    def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+        """The cached Jita 4-4 buy levels, best price first, minus our own buy
+        orders (selling into our own order is no sale); [] when not cached."""
+        try:
+            from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo
+            app_session = self._sessions.app_session()
+            try:
+                views = market_orderbook_view_cache_repo.get_views(
+                    app_session, hub="jita", region_id=region_id, station_id=60003760,
+                    side="buy", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
+                )
+                if int(type_id) in views:
+                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])
+                    return self._without_own_orders(app_session, type_id, levels, is_buy=True)
+            finally:
+                app_session.close()
+        except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
+            logging.warning("Pricing suggestion: cached buy levels of type %s unavailable: %s", type_id, exc)
+        return []
+
+    @staticmethod
+    def _instant_sell(buy_levels: list[list[float]], *, quantity: int, cost_basis: float | None,
+                      sales_tax: float) -> dict[str, Any] | None:
+        """Selling the order's units into the buy orders now, best price first:
+        the units they take, the gross, and the profit after sales tax (no
+        broker fee on a sale to a buy order); None without buy orders. The
+        profit is None without a real cost basis."""
+        units, gross = 0, 0.0
+        for price, volume in buy_levels:
+            take = min(int(volume), int(quantity) - units)
+            if take <= 0:
+                break
+            units += take
+            gross += take * float(price)
+        if units <= 0:
+            return None
+        net = gross * (1.0 - sales_tax) - units * cost_basis if cost_basis and cost_basis > 0 else None
+        return {"units": units, "gross": gross, "net_profit": net,
+                "net_margin_pct": net / gross * 100 if net is not None and gross > 0 else None}
+
+    @staticmethod
+    def _sell_now_signal(*, est_days_current: float | None, max_days: float,
+                         instant: dict[str, Any] | None) -> tuple[bool, bool]:
+        """(slow mover, sell-now candidate): slower than the planner's maximum
+        days to sell, and a buy order that takes units at a profit."""
+        slow = est_days_current is not None and est_days_current > max_days
+        profitable = bool(instant) and instant.get("units", 0) > 0 and (instant.get("net_profit") or 0) > 0
+        return slow, slow and profitable
 
     def _get_min_target_margin(self) -> float:
         try:

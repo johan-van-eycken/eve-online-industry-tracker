@@ -53,6 +53,10 @@ _ADVISED_FIELDS = (
     ("seller_concentration", "seller_concentration"),
     ("expiry_urgency", "expiry_urgency"),
     ("expiry_urgency_detail", "expiry_urgency_detail"),
+    ("instant_sell", "instant_sell"),
+    ("instant_sell_profit", "instant_sell_profit"),
+    ("slow_mover", "slow_mover"),
+    ("sell_now", "sell_now"),
 )
 
 
