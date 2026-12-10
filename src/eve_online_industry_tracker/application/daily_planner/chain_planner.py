@@ -718,7 +718,7 @@ class ChainPlanner:
             )
 
         def _fitting(
-            decision: ItemDecision, material_efficiency: int, max_runs: int, owner_ok: Any,
+            decision: ItemDecision, material_efficiency: int, max_runs: int, owner_ok: Any, min_runs: int = 1,
         ) -> list[tuple[str, Any, int]]:
             # Free blueprints of the row's type at the batch's ME (its materials
             # stay exact), named items only: BPCs a job uses whole (runs within
@@ -735,21 +735,23 @@ class ChainPlanner:
                     continue
                 if kind == "bpo":
                     bpos.append((kind, key, 0))
-                elif 0 < _blueprint_runs(asset) <= int(max_runs):
+                elif max(1, int(min_runs)) <= _blueprint_runs(asset) <= int(max_runs):
                     bpcs.append((_blueprint_runs(asset), ledger.owner_of(key) is not None, key))
             bpcs.sort(key=lambda e: (-e[0], e[1], e[2]))
             return [("bpc", key, runs) for runs, _, key in bpcs] + bpos
 
         def _claim_parallel(
             decision: ItemDecision, runs: int, material_efficiency: int, *, max_runs: int | None = None,
+            bpo_ok: bool | None = None,
         ) -> dict[str, Any] | None:
             # A free blueprint for one more job of the batch: a BPC it uses
             # whole within max_runs (default the batch's runs), else a BPO
-            # when the room holds the whole batch.
+            # when bpo_ok (default: the bound holds the whole batch).
             bound = int(runs) if max_runs is None else int(max_runs)
+            allow_bpo = bound >= int(runs) if bpo_ok is None else bool(bpo_ok)
             label = f"manufacture of {decision.type_name} ({decision.type_id}), parallel job"
             for kind, key, bp_runs in _fitting(decision, material_efficiency, bound, lambda owner: True):
-                if kind == "bpo" and bound < int(runs):
+                if kind == "bpo" and not allow_bpo:
                     continue
                 if ledger.claim(key, decision.type_id, label):
                     return {"item_id": key, "owner_character_id": ledger.owner_of(key), "kind": kind,
@@ -757,12 +759,13 @@ class ChainPlanner:
             return None
 
         def _swap(decision: ItemDecision, max_runs: int, material_efficiency: int,
-                  character_id: int) -> dict[str, Any] | None:
+                  character_id: int, *, min_runs: int = 1) -> dict[str, Any] | None:
             # The batch must be cut to max_runs: the free BPC it uses whole
             # instead (corp or the pilot's own), and the batch's own BPC goes back.
             label = f"manufacture of {decision.type_name} ({decision.type_id}), whole BPC"
             for kind, key, bp_runs in _fitting(decision, material_efficiency, max_runs,
-                                      lambda owner: owner is None or owner == int(character_id)):
+                                               lambda owner: owner is None or owner == int(character_id),
+                                               min_runs):
                 if kind != "bpc" or not ledger.claim(key, decision.type_id, label):
                     continue
                 bp_type_id = orow.get_blueprint_type_id(decision.overview_row) or 0

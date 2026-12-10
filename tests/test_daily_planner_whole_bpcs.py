@@ -50,6 +50,15 @@ def test_swap_without_a_fitting_bpc_changes_nothing():
     assert plan.claim_parallel_blueprint(decision, 10, 10) is None
 
 
+def test_swap_needs_a_bpc_of_at_least_min_runs():
+    """Ice Harvester I, plan 60: 50 of 80 runs fit, and a 14-run BPC is too small a trade."""
+    plan, decision = _plan(_bpc(502, runs=14))
+    assert plan.swap_to_fitting_bpc(decision, 50, 10, 1, min_runs=38) is None
+    assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=14)["item_id"] == 502   # 501 still the batch's
+    plan, decision = _plan(_bpc(502, runs=14), _bpc(503, runs=40))
+    assert plan.swap_to_fitting_bpc(decision, 50, 10, 1, min_runs=38)["item_id"] == 503
+
+
 def test_parallel_claim_takes_a_remnant_within_the_bound():
     plan, decision = _plan(_bpc(502, runs=10), _bpc(504, runs=4))
     assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=4) == {
@@ -72,10 +81,10 @@ class _Swap:
     def __init__(self, bpc=None):
         self.bpc, self.calls = bpc, []
 
-    def __call__(self, decision, max_runs, material_efficiency, character_id):
-        self.calls.append((decision.type_id, max_runs, material_efficiency, character_id))
+    def __call__(self, decision, max_runs, material_efficiency, character_id, *, min_runs=1):
+        self.calls.append((decision.type_id, max_runs, material_efficiency, character_id, min_runs))
         bpc, self.bpc = self.bpc, None
-        return bpc
+        return bpc if bpc is None or bpc["runs"] >= min_runs else None
 
 
 def _charged(decision, swap, balance):
@@ -95,7 +104,7 @@ def test_a_cut_job_moves_to_a_bpc_it_uses_whole():
     assert job.materials == {MAT: 5}
     assert budget.spent == 5 * M
     assert "built on BPC item 9 with 5 runs (uses it whole) instead of cutting from 10 to 6 runs" in job.notes
-    assert swap.calls == [(100, 6, 10, 1)]
+    assert swap.calls == [(100, 6, 10, 1, 5)]   # at least 75% of the 6 runs that fit
 
 
 def test_without_a_fitting_bpc_the_job_is_cut_as_before():
@@ -150,3 +159,23 @@ def test_a_research_first_fallback_to_the_bpo_is_never_swapped():
     jobs, _ = _charged(decision, swap, 6 * M)
     assert swap.calls == []
     assert [j.runs for j in jobs] == [6]
+
+
+def test_a_bpc_under_75_percent_of_the_runs_that_fit_is_no_swap():
+    swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
+    (job,), _ = _charged(_missiles(room_runs=100), swap, 8 * M)   # 8 runs fit: at least 6 wanted
+    assert job.runs == 8 and job.blueprint_item_id is None
+    assert "cut from 10 to 8 runs (wallet / market)" in job.notes
+
+
+def test_a_parallel_bpo_job_only_needs_the_market_room():
+    """A BPO leaves no remnant: a wallet bound under the batch keeps it (bpo_ok), the room decides."""
+    from test_chain_planner_keying import _bpo
+    _, decision = _plan()
+    # Two BPOs: the row's research or copy plan may book one of them.
+    bpos = [SimpleNamespace(**{**vars(_bpo(999, me=10, te=20)), "item_id": i}) for i in (601, 602)]
+    phase1 = {**_SUB_PHASE1, "bpc_assets_by_type_id": {999: [_bpc(501, runs=10)]},
+              "bpo_assets_by_type_id": {**_SUB_PHASE1["bpo_assets_by_type_id"], 999: bpos}}
+    plan_bpo = _planner(own_parent_blueprints=False).plan_chain([decision], phase1)
+    assert plan_bpo.claim_parallel_blueprint(decision, 10, 10, max_runs=4, bpo_ok=False) is None
+    assert plan_bpo.claim_parallel_blueprint(decision, 10, 10, max_runs=4, bpo_ok=True)["kind"] == "bpo"

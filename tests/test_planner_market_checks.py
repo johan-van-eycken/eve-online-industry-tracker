@@ -48,8 +48,9 @@ def test_one_product_takes_at_most_its_capital_share():
     actions = CharacterAssigner().assign(plan, [], _Chars([_char(1, 9)]), _Admin(), {34: {"vwap_5d": 1.0 * M}},
                                          blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget)
     jobs = _jobs(actions)
-    assert [j.runs for j in jobs] == [10, 10, 5]
-    assert budget.spent == 25 * M
+    # The 5M of cap left would cut a third job on a 10-run BPC (a remnant): none.
+    assert [j.runs for j in jobs] == [10, 10]
+    assert budget.spent == 20 * M
 
 
 def test_the_order_weighs_capital_tied_up_until_sold_when_money_is_short():

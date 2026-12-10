@@ -51,7 +51,7 @@ class _Blueprints:
         self.free = list(blueprints)
         self.calls = []
 
-    def __call__(self, decision, runs, material_efficiency, *, max_runs=None):
+    def __call__(self, decision, runs, material_efficiency, *, max_runs=None, bpo_ok=None):
         bound = runs if max_runs is None else max_runs
         self.calls.append((decision.type_id, runs, material_efficiency, bound))
         # Like the ledger hook: the fitting blueprint with the most runs.
@@ -153,8 +153,8 @@ def test_an_extra_job_cut_by_the_wallet_does_not_resize_the_first_jobs_component
         return ok
     _BuildCharger.charge = spy
     try:
-        blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
-        budget = WalletBudget(balance=15 * M, reserve_pct=0)   # 10M a batch: the extra job is cut to 5 runs
+        blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 5})
+        budget = WalletBudget(balance=15 * M, reserve_pct=0)   # 10M a batch: the extra job takes a 5-run BPC
         jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 5)], blueprints, budget=budget,
                              sub_parents={100}))
     finally:
@@ -167,9 +167,20 @@ def test_extra_jobs_are_charged_to_the_wallet():
     blueprints = _Blueprints(*({"item_id": i, "owner_character_id": None} for i in range(2, 9)))
     budget = WalletBudget(balance=25 * M, reserve_pct=0)   # 10M a batch
     jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 9)], blueprints, budget=budget))
-    # The last one cut to what is left, like any batch.
-    assert [j.runs for j in jobs] == [10, 10, 5]
-    assert budget.spent == 25 * M
+    # No third job cut to the 5M left: it would leave a 5-run remnant.
+    assert [j.runs for j in jobs] == [10, 10]
+    assert budget.spent == 20 * M
+
+
+def test_the_wallet_left_picks_a_remnant_the_extra_job_uses_whole():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 10},
+                             {"item_id": 3, "owner_character_id": None, "runs": 10},
+                             {"item_id": 4, "owner_character_id": None, "runs": 5})
+    budget = WalletBudget(balance=25 * M, reserve_pct=0)
+    jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 9)], blueprints, budget=budget))
+    assert [(j.runs, j.blueprint_item_id) for j in jobs] == [(10, None), (10, 2), (5, 4)]
+    assert "cut from" not in jobs[2].notes
+    assert blueprints.calls[-1] == (100, 10, 10, 5)
 
 
 def test_an_owner_bound_blueprint_is_installed_by_its_owner():

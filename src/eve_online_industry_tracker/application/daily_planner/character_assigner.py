@@ -105,6 +105,9 @@ from eve_online_industry_tracker.domain.industry_activities import (  # noqa: E4
 SCIENCE_SKILLS = ("Science", "Advanced Industry", "Metallurgy", "Research")
 
 
+#: A swap needs a whole BPC of at least this share of the runs that fit (user ruling 2026-12-10).
+WHOLE_BPC_MIN_SHARE = 0.75
+
 class CharacterAssigner:
     """Phase 6: skill-aware job-to-character assignment."""
 
@@ -507,11 +510,17 @@ class CharacterAssigner:
         if lane is None:
             return None
         runs = lane["runs"]
-        if lane["room"] < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values()):
+        # A BPC the job uses whole: the batch's runs, or a remnant that fits
+        # the room and the money left (the batch's build cost a run, an upper bound).
+        bound = min(lane["room"], runs)
+        if charger is not None:
+            wallet_runs = charger.runs_within_budget(decision, lane["first"], runs)
+            if wallet_runs is not None:
+                bound = min(bound, wallet_runs)
+        if bound < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values()):
             lanes[key] = None
             return None
-        # A BPC the job uses whole: the batch's runs, or a remnant that fits the room left.
-        blueprint = claim_parallel(decision, runs, lane["me"], max_runs=min(lane["room"], runs))
+        blueprint = claim_parallel(decision, runs, lane["me"], max_runs=bound, bpo_ok=lane["room"] >= runs)
         if blueprint is None:
             lanes[key] = None
             return None
@@ -539,7 +548,8 @@ class CharacterAssigner:
         if bp_runs < runs:
             cut_batch(action, bp_runs, runs)
         self._take_slot(char_slots, char_id, "manufacture")
-        if charger is not None and not charger.charge(decision, action, bp_runs, extra=True):
+        if charger is not None and not charger.charge(decision, action, bp_runs, extra=True,
+                                                      require_whole=blueprint.get("kind") == "bpc"):
             self._release_slot(char_slots, char_id, "manufacture")
             lanes[key] = None
             return None
@@ -3393,7 +3403,7 @@ class _BuildCharger:
 
     def charge(
         self, decision: ItemDecision, action: AssignedAction, batch_runs: int, *, extra: bool = False,
-        whole_bpc: bool = True,
+        whole_bpc: bool = True, require_whole: bool = False,
     ) -> bool:
         """Cut `action` to the runs the wallet allows and charge it; False
         (nothing charged, reason on the decision) when not even 1 run fits.
@@ -3476,12 +3486,16 @@ class _BuildCharger:
         # A sliver of its batch (under a quarter of its runs) holds a slot for
         # little: dropped. A 1-run batch (a 1-run BPC) and a whole BPC are never a sliver.
         sliver = whole is None and 0 < runs and runs * 4 < target
-        if runs == 0 or sliver:
+        # A parallel job on a BPC: used whole or not at all (a cut leaves a remnant).
+        partial = require_whole and 0 < runs < batch_runs
+        if runs == 0 or sliver or partial:
             # Priced before the release: cost_of reads the reservations it frees (KeyError otherwise).
             one_run = cost_of(1)
             self._release(fresh)
             if budget.blocked_reason:
                 why = budget.blocked_reason
+            elif partial:
+                why = f"only {runs} of the BPC's {batch_runs} runs fit: a parallel job uses its BPC whole"
             elif sliver:
                 why = (f"only {runs} of {target} runs fit ({'product capital cap' if capped else 'wallet'}): "
                        f"under a quarter of the batch, not worth a slot")
@@ -3516,6 +3530,17 @@ class _BuildCharger:
             build_per_run * runs if build_per_run else (cost or 0.0))
         return True
 
+    def runs_within_budget(self, decision: ItemDecision, first: AssignedAction, first_runs: int) -> int | None:
+        """Runs of one more job the wallet and the product cap still pay at
+        the first job's build cost a run (it counts stock materials too, so
+        never more than the charge allows), or None when that cost is unknown."""
+        if not first.estimated_build_cost_isk or not first_runs:
+            return None
+        limit = self._budget.available
+        if self.product_cap is not None:
+            limit = min(limit, max(self.product_cap - self.product_spent.get(int(decision.type_id), 0.0), 0.0))
+        return max(0, math.floor(limit / (first.estimated_build_cost_isk / first_runs)))
+
     def _whole_bpc(self, decision: ItemDecision, action: AssignedAction, runs: int,
                    batch_runs: int) -> dict[str, Any] | None:
         """The free BPC a batch cut to `runs` uses whole instead (swap_bpc), or
@@ -3530,7 +3555,9 @@ class _BuildCharger:
         if (segment.get("source") != research_first.OWNED_BPC_SOURCE or me is None
                 or int(segment.get("runs") or 0) != batch_runs):
             return None
-        return self.swap_bpc(decision, runs, int(me), int(action.character_id))
+        # A whole BPC well under the runs that fit gives up output: cut instead (Ice Harvester I: 14 of 50).
+        return self.swap_bpc(decision, runs, int(me), int(action.character_id),
+                             min_runs=math.ceil(runs * WHOLE_BPC_MIN_SHARE))
 
     def charge_science(self, decision: ItemDecision, action: AssignedAction) -> bool:
         """Charge a research / copy / invent action (science_cost) to the
