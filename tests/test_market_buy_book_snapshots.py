@@ -22,7 +22,7 @@ def test_the_snapshot_keeps_the_days_last_read_truncated_to_depth(app_engine):
     repo.record(session, {34: [(10.0, 5, 1)], 35: []}, depth=2, today=day)
     repo.record(session, {34: [(12.0, 3, 1), (11.0, 4, 1), (9.0, 10, 4)]}, depth=2, today=day)
     session.commit()
-    assert _rows(session) == [("2026-12-10", 34, [[12.0, 3, 1], [11.0, 4, 1]], 17, 12.0),
+    assert _rows(session) == [("2026-12-10", 34, [[12.0, 3, 1], [11.0, 4, 1]], 7, 12.0),   # volume of the kept levels
                               ("2026-12-10", 35, [], 0, None)]
 
 
@@ -54,3 +54,39 @@ def test_market_orders_buy_levels_record_a_snapshot_and_tell_unknown_apart(app_e
     assert svc._buy_levels_unknown_reason(35) is None          # cached, no buyers
     assert svc._buy_levels_unknown_reason(36) == "not cached"
     assert [(r[1], r[4]) for r in _rows(factory())] == [(34, 10.0)]
+
+
+def _market_orders(app_engine, views):
+    from types import SimpleNamespace
+
+    from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import (
+        PricingSuggestionService,
+    )
+    from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as view_repo
+
+    factory = sessionmaker(bind=app_engine, future=True)
+    session = factory()
+    view_repo.upsert_views(session, hub="jita", region_id=10000002, station_id=60003760, side="buy",
+                           at_hub=True, views_by_type_id=views, depth=10)
+    session.commit()
+    session.close()
+    svc = PricingSuggestionService.__new__(PricingSuggestionService)
+    svc._sessions = SimpleNamespace(app_session=factory)
+    return svc, factory
+
+
+def test_a_market_orders_read_never_overwrites_the_plans_row(app_engine):
+    svc, factory = _market_orders(app_engine, {34: [(9.0, 10)]})
+    session = factory()
+    repo.record(session, {34: [(12.0, 3, 1), (11.0, 4, 1)]}, depth=5)   # the plan's read, today
+    session.commit()
+    before = _rows(factory())
+    svc._get_buy_levels(type_id=34)
+    svc._get_buy_levels(type_id=34)
+    assert _rows(factory()) == before == [(before[0][0], 34, [[12.0, 3, 1], [11.0, 4, 1]], 7, 12.0)]
+
+
+def test_a_market_orders_read_fills_a_day_without_a_row(app_engine):
+    svc, factory = _market_orders(app_engine, {34: [(9.0, 10), (10.0, 5)]})
+    svc._get_buy_levels(type_id=34)
+    assert [r[1:] for r in _rows(factory())] == [(34, [[10.0, 5], [9.0, 10]], 15, 10.0)]

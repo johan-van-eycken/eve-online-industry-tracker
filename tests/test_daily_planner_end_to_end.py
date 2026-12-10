@@ -253,6 +253,16 @@ def test_phase_1_prices_datacores_and_the_chosen_decryptor(session_provider, pla
     assert items[34201].shopping_category == "invention_input"
 
 
+def test_phase_1_returns_the_buy_ledger_and_the_sales_taxes(session_provider, planner_repo, tmp_path):
+    from eve_online_industry_tracker.application.daily_planner.buy_exit import BuyBookLedger
+
+    svc, _, _ = _invention_planner(session_provider, planner_repo, tmp_path, prices={204: 100.0})
+    phase1 = svc._phase_1_collect()
+    assert isinstance(phase1["buy_ledger"], BuyBookLedger)
+    assert isinstance(phase1["sales_tax_by_type"], dict)
+    assert phase1["buy_ledger"].books == {}   # no ESI service on the stub: no book is known
+
+
 def test_an_unpriced_invention_input_still_warns(session_provider, planner_repo, tmp_path, caplog):
     svc, invent, _ = _invention_planner(session_provider, planner_repo, tmp_path, prices={204: 100.0})
     phase1 = svc._phase_1_collect()

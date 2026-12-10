@@ -270,8 +270,9 @@ class MarketOrderSnapshotModel(BaseApp):
 class MarketBuyBookSnapshotModel(BaseApp):
     """The Jita 4-4 buy book of one type per UTC day, our own buy orders left
     out: its best levels ([price, volume, min_volume?], best first, cut to the
-    order-book depth), and the volume and best price of the levels read. The
-    day's last read wins (market_buy_book_snapshots_repo)."""
+    order-book depth), and the volume and best price of those levels. The
+    plan's read wins, Market Orders' only fills a day without a row
+    (market_buy_book_snapshots_repo)."""
     __tablename__ = "market_buy_book_snapshots"
     __table_args__ = (UniqueConstraint("type_id", "snapshot_date", name="uq_market_buy_book_snapshot_day"),)
 

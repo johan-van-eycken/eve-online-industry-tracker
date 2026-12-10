@@ -65,8 +65,9 @@ JITA_4_4 = 60003760
 
 
 class _FakePricing:
-    def __init__(self, books=None, failed=None, *, esi=True):
+    def __init__(self, books=None, failed=None, *, esi=True, depth=5):
         self._state = SimpleNamespace(esi_service=object() if esi else None)
+        self._depth = depth
         self._books, self._failed, self.calls = books or {}, failed or {}, []
 
     def _fetch_order_book(self, *, type_ids, region_id, side):
@@ -77,7 +78,7 @@ class _FakePricing:
         return {t: r for t, r in self._failed.items() if t in type_ids}
 
     def orderbook_depth(self):
-        return 5
+        return self._depth
 
 
 def _order(order_id, price, volume, *, location=JITA_4_4, min_volume=1):
@@ -108,14 +109,15 @@ def test_phase1_buy_books_are_jita_station_best_first_without_own_orders(app_eng
     session.commit()
     ascending = [_order(1, 9.0, 10, min_volume=4), _order(5, 9.5, 8, location=60008494),
                  _order(3, 10.5, 5), _order(2, 11.0, 5), _order(4, 12.0, 3)]
-    pricing = _FakePricing({34: ascending})
+    pricing = _FakePricing({34: ascending}, depth=1)
     rows = [_row(34), _row(35, margin=None), _row(36, region_volume=None)]  # 35, 36: not buildable candidates
     ledger, taxes = _planner(app_engine, pricing)._collect_buy_exit(rows, sell_velocities={})
     assert pricing.calls == [([34], 10000002, "buy")]
-    assert ledger.books[34] == [(12.0, 3, 1), (9.0, 10, 4)]
+    assert ledger.books[34] == [(12.0, 3, 1), (9.0, 10, 4)]   # the plan keeps the whole station book
     assert taxes == {34: 0.04, 35: 0.04, 36: 0.04}
     snap = session.query(MarketBuyBookSnapshotModel).one()
-    assert (snap.type_id, snap.best_price, snap.total_volume) == (34, 12.0, 13)
+    # the snapshot is cut to depth (1) after our own orders are left out
+    assert (snap.type_id, snap.levels, snap.best_price, snap.total_volume) == (34, [[12.0, 3, 1]], 12.0, 3)
 
 
 def test_a_failed_fetch_and_no_esi_are_unknowns_not_empty_books(app_engine):

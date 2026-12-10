@@ -587,14 +587,16 @@ class PricingSuggestionService:
     def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
         """The cached Jita 4-4 buy levels, best price first, minus our own buy
         orders (selling into our own order is no sale); [] when not cached
-        (_buy_levels_unknown_reason tells that apart). A read book is also the
-        day's buy-book snapshot of the type."""
+        (_buy_levels_unknown_reason tells that apart). A read book is the
+        day's buy-book snapshot of the type when the day has none yet (the
+        plan's fresh read is never overwritten by this cached one)."""
         levels, _ = self._read_buy_levels(type_id=type_id, region_id=region_id)
         if levels is None:
             return []
         from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
         # The cached view was already cut to orderbook_depth when it was written.
-        market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels))
+        market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels),
+                                            only_if_new=True)
         return levels
 
     def _buy_levels_unknown_reason(self, type_id: int, region_id: int = 10000002) -> str | None:
