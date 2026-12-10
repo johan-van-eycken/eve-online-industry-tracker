@@ -117,3 +117,36 @@ def test_no_swap_for_a_bpo_batch_or_an_uncut_job():
     _charged(bpo, swap, 6 * M)
     _charged(_missiles(room_runs=100), swap, 100 * M)
     assert swap.calls == []
+
+
+def test_a_market_cut_swap_is_not_blamed_on_the_wallet():
+    from eve_online_industry_tracker.application.daily_planner.character_assigner import _BuildCharger
+    seen = {}
+    real = _BuildCharger.charge
+
+    def spy(self, decision, action, batch_runs, **kw):
+        ok = real(self, decision, action, batch_runs, **kw)
+        seen["wallet_limited"] = self.wallet_limited
+        return ok
+    _BuildCharger.charge = spy
+    try:
+        swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
+        (job,), _ = _charged(_missiles(room_runs=6), swap, 1000 * M)   # the market takes 6 of 10
+    finally:
+        _BuildCharger.charge = real
+    assert job.runs == 5
+    assert seen["wallet_limited"] is False
+
+
+def test_a_research_first_fallback_to_the_bpo_is_never_swapped():
+    """No research slot: the job builds from the kept BPO row, while the
+    decision's row is the BPC variant. The BPO batch keeps today's cut."""
+    import copy
+    decision = _missiles(room_runs=100)
+    bpo_row = copy.deepcopy(decision.overview_row)
+    bpo_row["manufacturing_job"]["job_segments"][0]["source"] = "owned_blueprint_original"
+    decision.overview_row["research_first"] = {"mode": "variant", "kept_row": bpo_row, "note": "test"}
+    swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
+    jobs, _ = _charged(decision, swap, 6 * M)
+    assert swap.calls == []
+    assert [j.runs for j in jobs] == [6]

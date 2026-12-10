@@ -147,8 +147,8 @@ def test_an_extra_job_cut_by_the_wallet_does_not_resize_the_first_jobs_component
     seen = {}
     real = _BuildCharger.charge
 
-    def spy(self, decision, action, batch_runs, *, extra=False):
-        ok = real(self, decision, action, batch_runs, extra=extra)
+    def spy(self, decision, action, batch_runs, *, extra=False, **kw):
+        ok = real(self, decision, action, batch_runs, extra=extra, **kw)
         seen[extra] = dict(self.scale)
         return ok
     _BuildCharger.charge = spy

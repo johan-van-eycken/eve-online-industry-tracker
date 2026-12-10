@@ -1541,7 +1541,8 @@ class CharacterAssigner:
                 # The charger cuts to market_cap_runs: the sized batch is the cap now.
                 decision.market_cap_runs = runs = day_runs
             self._take_slot(char_slots, char_id, "manufacture")
-            if charger is not None and not charger.charge(decision, actions[-1], runs):
+            if charger is not None and not charger.charge(
+                    decision, actions[-1], runs, whole_bpc=row is decision.overview_row):
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
@@ -3390,7 +3391,10 @@ class _BuildCharger:
             if int(sub.type_id) in self.reserved:
                 sub.overview_row["reserved_sub_pilots"] = list(self.reserved[int(sub.type_id)])
 
-    def charge(self, decision: ItemDecision, action: AssignedAction, batch_runs: int, *, extra: bool = False) -> bool:
+    def charge(
+        self, decision: ItemDecision, action: AssignedAction, batch_runs: int, *, extra: bool = False,
+        whole_bpc: bool = True,
+    ) -> bool:
         """Cut `action` to the runs the wallet allows and charge it; False
         (nothing charged, reason on the decision) when not even 1 run fits.
         `extra`: a parallel job; its cut never re-sizes the parent's
@@ -3464,7 +3468,8 @@ class _BuildCharger:
             limit = min(limit, cap_left)
         runs = 0 if budget.blocked_reason or runs_cap <= 0 else max_affordable_runs(cost_of, runs_cap, limit)
         cut_to = runs
-        whole = self._whole_bpc(decision, action, runs, batch_runs) if not extra else None
+        # whole_bpc False: the job builds from another row than the decision's (research-first fallback to the BPO).
+        whole = self._whole_bpc(decision, action, runs, batch_runs) if whole_bpc and not extra else None
         if whole is not None:   # cut on its own BPC it would leave a remnant: one that fits, used whole
             runs = int(whole["runs"])
             action.blueprint_item_id = whole["item_id"]
@@ -3493,7 +3498,7 @@ class _BuildCharger:
             _append_reason(decision, f"not built today: {why}")
             return False
         # Cut for money, not because one more run's charge is unknown.
-        if runs < target and cost_of(runs + 1) is not None and not capped:
+        if cut_to < target and cost_of(cut_to + 1) is not None and not capped:
             self.wallet_limited = True
         cost = cost_of(runs, commit=True)
         if runs < batch_runs:
