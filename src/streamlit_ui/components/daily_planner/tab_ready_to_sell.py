@@ -64,7 +64,7 @@ def render_tab_ready_to_sell(state: DailyPlannerPageState) -> None:
         return
     import pandas as pd
 
-    isk = st.column_config.NumberColumn(format="%,.2f")
+    isk = st.column_config.NumberColumn(format="localized")
     st.dataframe(
         pd.DataFrame(rows), hide_index=True, width="stretch",
         column_config={
