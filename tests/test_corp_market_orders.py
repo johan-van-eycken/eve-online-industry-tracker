@@ -149,3 +149,7 @@ def test_refresh_names_location_and_region_from_the_order_with_one_lookup_each()
         ("Jita IV - Moon 4", 10000002, "The Forge")
     ] * 2
     assert sorted(looked_up) == [10000002, 60003760]
+    # The refresh also keeps today's snapshot of each order (market_order_snapshots_repo).
+    from eve_online_industry_tracker.infrastructure.models import MarketOrderSnapshotModel
+    snaps = app_session.query(MarketOrderSnapshotModel).order_by(MarketOrderSnapshotModel.order_id).all()
+    assert [(s.order_id, s.owner_kind, s.owner_id) for s in snaps] == [(1, "corporation", 98765), (2, "corporation", 98765)]
