@@ -90,3 +90,17 @@ def test_order_rows_show_the_instant_sell_profit_and_the_sell_now_flag():
     ])
     assert sells[0]["Instant Sell Profit"] == 7.0 and sells[0]["Sell Now"] == "Yes"
     assert "Instant Sell Profit" not in sells[1] and "Sell Now" not in sells[1]
+
+
+def test_below_market_cost_counts_the_listed_value():
+    """The enriched order has total_price and "volume" as "remain/total", no volume_remain."""
+    from streamlit_ui.pages import marketorders as page
+    order = {"total_price": 300.0, "price": 10.0, "volume": "30/40", "hub_price": 5.0, "cost_basis": 8.0,
+             "cost_basis_source": "ledger_fifo"}
+    assert page._compute_sell_stats([order])["below_cost_isk"] == 300.0
+
+
+def test_the_hub_buy_price_is_the_best_real_buy_order_not_a_smoothed_lowball():
+    """Radio XL, 2026-12-10: buy orders at 0.02 ISK for 10M units made the smoothed buy price ~0."""
+    svc = Service.__new__(Service)
+    assert svc._get_hub_buy_price(type_id=34, buy_levels=[[422300.0, 100], [0.02, 10_000_000]]) == 422300.0

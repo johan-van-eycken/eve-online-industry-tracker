@@ -240,10 +240,11 @@ def _compute_sell_stats(orders: list[dict]) -> dict:
         and float(o["hub_price"]) < float(o["cost_basis"])
     )
     below_cost_isk = sum(
-        float(o["price"]) * float(o.get("volume_remain") or 0)
+        # The order's listed value (price x remaining units); an enriched order carries no volume_remain.
+        float(o["total_price"])
         for o in orders
         # An order with an unknown price (price_unknown_reason) has no listed value to count.
-        if o.get("price") is not None
+        if o.get("total_price") is not None
         and _has_real_cost(o) and o.get("hub_price") and o.get("cost_basis")
         and float(o["hub_price"]) < float(o["cost_basis"])
     )

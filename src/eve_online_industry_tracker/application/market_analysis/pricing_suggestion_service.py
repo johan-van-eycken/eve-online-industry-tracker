@@ -64,7 +64,8 @@ class PricingSuggestionService:
         raw_orderbook = self._get_orderbook_levels(type_id=type_id, region_id=region_id)
         orderbook_levels = self._filter_orderbook_outliers(raw_orderbook)
         hub_price = self._get_hub_price(type_id=type_id, hub=hub, competitor_levels=raw_orderbook)
-        hub_buy_price = self._get_hub_buy_price(type_id=type_id, hub=hub)
+        buy_levels = self._get_buy_levels(type_id=type_id, region_id=region_id)
+        hub_buy_price = self._get_hub_buy_price(type_id=type_id, hub=hub, buy_levels=buy_levels)
         sales_tax, broker_fee, fees_assumed_reason = self._get_fees(character_id=character_id)
         recent_trade_price = self._market_history.get_recent_trade_price(
             type_id=type_id, region_id=region_id, trading_days=self._vwap_days(),
@@ -150,7 +151,7 @@ class PricingSuggestionService:
         isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_advised)
         isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_current)
         instant = self._instant_sell(
-            self._get_buy_levels(type_id=type_id, region_id=region_id), quantity=quantity,
+            buy_levels, quantity=quantity,
             cost_basis=cost_basis if cost_source != "market_order_fallback" else None, sales_tax=sales_tax,
         )
         slow_mover, sell_now = self._sell_now_signal(
@@ -265,8 +266,15 @@ class PricingSuggestionService:
             logging.warning("Pricing suggestion: hub sell price of type %s unavailable: %s", type_id, exc)
         return None
 
-    def _get_hub_buy_price(self, *, type_id: int, hub: str = "jita") -> float | None:
-        """Best Jita buy order price — used to compute the buy-sell spread."""
+    def _get_hub_buy_price(
+        self, *, type_id: int, hub: str = "jita", buy_levels: list[list[float]] | None = None,
+    ) -> float | None:
+        """Best Jita buy order price — used to compute the buy-sell spread: the
+        highest of our competitors' buy levels when the book is known (a
+        smoothed price sank to ~0 under 0.02 ISK lowball orders), else the
+        market price map."""
+        if buy_levels:
+            return float(max(float(lv[0]) for lv in buy_levels))
         try:
             price_map = self._market_pricing.get_type_price_map(type_ids=[type_id], hub=hub, side="buy")
             if type_id in price_map:
