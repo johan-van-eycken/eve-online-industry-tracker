@@ -81,6 +81,32 @@ def batch_fraction(decision: ItemDecision, runs: int | None) -> float | None:
     return runs / batch
 
 
+def exit_at(source: Any, overview_row: dict[str, Any], runs: int | None) -> tuple[float, float] | None:
+    """(profit, sell-order units) of a job of `runs` runs of the row's batch:
+    the buy orders' net (ledger peek at its units, no consumption) plus the
+    rest at the sell order's net price, less the cost x runs / batch. A
+    source (ScoredItem or ItemDecision) whose batch the buy orders take
+    nothing of scales linearly as before (fewer units never get more buy
+    units). None when the batch runs are unknown."""
+    batch = orow.get_manufacturing_job(overview_row).get("runs")
+    if runs is None or not isinstance(batch, int) or isinstance(batch, bool) or batch <= 0:
+        return None
+    fraction = runs / batch
+    units = orow.get_product_quantity(overview_row) * fraction
+    split, peek = getattr(source, "exit_split", None), getattr(source, "exit_peek", None)
+    sell_unit_net, cost = getattr(source, "sell_unit_net", None), orow.get_total_cost(overview_row)
+    if split is None or not split.buy_units or peek is None or sell_unit_net is None or cost is None:
+        return (getattr(source, "absolute_profit_per_batch", None) or 0.0) * fraction, units
+    at = peek(round(units))
+    return at.buy_net + at.sell_units * sell_unit_net - cost * fraction, at.sell_units
+
+
+def profit_at(decision: ItemDecision, runs: int | None) -> float | None:
+    """The job's profit at `runs` runs (exit_at); None when unknown."""
+    at = exit_at(decision, decision.overview_row, runs)
+    return None if at is None else at[0]
+
+
 def slot_day_profit(decision: ItemDecision, runs: int | None) -> float:
     """The job's profit per day it holds a slot: jobs are checked once a day,
     so a job holds its slot for whole days, at least one. 0 when unknown."""
@@ -89,7 +115,7 @@ def slot_day_profit(decision: ItemDecision, runs: int | None) -> float:
     if fraction is None or not seconds or seconds <= 0:
         return 0.0
     days = max(1, math.ceil(seconds * fraction / DAY_SECONDS))
-    return (getattr(decision, "absolute_profit_per_batch", None) or 0.0) * fraction / days
+    return (profit_at(decision, runs) or 0.0) / days
 
 
 class ItemDecisionEngine:
@@ -135,6 +161,7 @@ class ItemDecisionEngine:
         """
         type_id = scored.type_id
         type_name = str(overview_row.get("type_name") or "")
+        exit_fields = {name: getattr(scored, name, None) for name in ("exit_split", "exit_peek", "exit_take", "sell_unit_net")}
 
         # ── UNSCOREABLE check (must precede every threshold comparison and
         # every /1e6 arithmetic below) ─────────────────────────────────────────
@@ -162,6 +189,7 @@ class ItemDecisionEngine:
                 meta_group_id=meta_group_id,
                 pipeline_stage="unscoreable",
                 overview_row=overview_row,
+                **exit_fields,
             )
 
         momentum_pause_threshold = float(_adm(admin_settings, "planner_momentum_pause_threshold"))
@@ -196,6 +224,7 @@ class ItemDecisionEngine:
                 meta_group_id=meta_group_id,
                 pipeline_stage="manufacturing",
                 overview_row=overview_row,
+                **exit_fields,
             )
 
         # ── Build rules: margin, sell time, market cap, capital return ────────
@@ -204,7 +233,7 @@ class ItemDecisionEngine:
         velocity = pipeline.effective_velocity
         pipeline_units = pipeline_days * velocity
         declining = price_trend_7d < -8.0 or momentum_signal < momentum_pause_threshold
-        computed: dict[str, Any] = {}
+        computed: dict[str, Any] = {"pipeline_units": pipeline_units}
 
         def _result(decision: str, reason: str) -> ItemDecision:
             return ItemDecision(
@@ -225,6 +254,7 @@ class ItemDecisionEngine:
                 # (no producer writes them), so a non-build is always "watching".
                 pipeline_stage="manufacturing" if decision == "build" else "watching",
                 overview_row=overview_row,
+                **exit_fields,
                 **computed,
             )
 
@@ -268,14 +298,25 @@ class ItemDecisionEngine:
             return _result("watch", f"market full: {pipeline_days:.0f} days of supply already, max {max_days:g}")
 
         # ── BUILD ─────────────────────────────────────────────────────────────
-        expected_days = (pipeline_units + cap * units_per_run) / velocity
-        # Runs cancel out: the full batch's profit and cost give the capped batch's ratio.
-        crpd = (scored.absolute_profit_per_batch / capital) / max(expected_days, 1.0)
+        # The capped batch: what the buy orders take is sold the day the job
+        # ends, the sell order's units over the pipeline's days to sell. The
+        # capital is tied from the material purchase, so the job time counts
+        # for both parts (Johan, 2026-12-10).
+        fraction = cap / batch_runs
+        profit, sell_units = exit_at(scored, overview_row, cap)
+        expected_days = (pipeline_units + sell_units) / velocity if sell_units else 0.0
+        seconds = orow.get_elapsed_time_seconds(overview_row)
+        job_days = seconds / DAY_SECONDS if seconds and seconds > 0 else 0.0
+        time_note = "" if job_days else "; build time unknown"
+        build_days = f" + {job_days * fraction:.0f} days to build" if job_days else ""
+        crpd = (profit / (capital * fraction)) / max(job_days * fraction + expected_days, 1.0)
         computed["expected_days_to_sell"] = expected_days
         computed["capital_return_per_day"] = crpd
         if crpd <= 0:
-            return _result("skip", f"not built: no return on capital at the recent sale price ({100 * crpd:.2f}%/day)")
+            return _result("skip", "not built: no return on capital at the recent sale price "
+                                   f"({100 * crpd:.2f}%/day){time_note}")
         return _result(
             "build",
-            f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell, {100 * crpd:.2f}%/day on capital",
+            f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell{build_days}, "
+            f"{100 * crpd:.2f}%/day on capital{time_note}",
         )

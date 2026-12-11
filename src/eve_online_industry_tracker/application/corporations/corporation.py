@@ -13,6 +13,7 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
+from eve_online_industry_tracker.infrastructure.persistence import market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationStructuresModel \
     , CorporationMemberModel, CorporationAssetsModel
 from eve_online_industry_tracker.infrastructure.models import Types, Groups, Categories, Factions, Races, NpcCorporations
@@ -316,7 +317,8 @@ class Corporation:
                             setattr(existing_member, column, value)
                     existing_member.updated_at = datetime.utcnow()
                 else:
-                    self._db_app.session.add(member)
+                    # merge stores a copy: the member in self.members must not expire with the session.
+                    self._db_app.session.merge(member)
             self._db_app.session.commit()
             logging.debug(f"Corporation members ({len(corporation_members)}) saved to database.")
         except Exception as e:
@@ -1301,6 +1303,8 @@ class Corporation:
                 self._db_app.session.bulk_save_objects(
                     [CorporationMarketOrdersModel(**o) for o in orders]
                 )
+            market_order_snapshots_repo.record(
+                self._db_app.session, orders, owner_kind="corporation", owner_id=self.corporation_id)
             self._db_app.session.commit()
 
             logging.debug(

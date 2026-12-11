@@ -162,6 +162,8 @@ class ChainPlanner:
         # None (no settings store): research is never weighed, as before.
         _payback = _adm(self._admin, "planner_research_payback_days")
         research_payback_days = None if _payback is None else float(_payback)
+        _idle = _adm(self._admin, "planner_idle_research_payback_days")
+        idle_payback_days = None if _idle is None else float(_idle)
 
         bpo_assets_by_type_id: dict[int, list] = phase1_data.get("bpo_assets_by_type_id", {})
         bpc_assets_by_type_id: dict[int, list] = phase1_data.get("bpc_assets_by_type_id", {})
@@ -277,6 +279,7 @@ class ChainPlanner:
                 bpo_opportunities=bpo_opportunities,
                 te_research_target=te_research_target,
                 research_payback_days=research_payback_days,
+                idle_payback_days=idle_payback_days,
                 busy_item_ids=busy_item_ids,
                 bpo_strong_buy_days=bpo_strong_buy_days,
                 bpo_consider_days=bpo_consider_days,
@@ -717,21 +720,65 @@ class ChainPlanner:
                 unknown_rig,
             )
 
-        def _claim_parallel(decision: ItemDecision, runs: int, material_efficiency: int) -> dict[str, Any] | None:
-            # A free blueprint of the row's type for one more job of the same
-            # batch: a BPC with enough runs first (most runs first), then a BPO,
-            # at the batch's ME so its materials stay exact. Named items only.
+        def _fitting(
+            decision: ItemDecision, material_efficiency: int, max_runs: int, owner_ok: Any, min_runs: int = 1,
+        ) -> list[tuple[str, Any, int]]:
+            # Free blueprints of the row's type at the batch's ME (its materials
+            # stay exact), named items only: BPCs a job uses whole (runs within
+            # max_runs), most runs first, corp before a pilot's, lowest item;
+            # then the BPOs in asset order.
             bp_type_id = orow.get_blueprint_type_id(decision.overview_row) or 0
-            label = f"manufacture of {decision.type_name} ({decision.type_id}), parallel job"
+            bpcs, bpos = [], []
             for kind, key, asset in ledger.free_blueprints(bp_type_id):
                 if not isinstance(key, int) or isinstance(key, bool):
                     continue
                 if _blueprint_efficiency(asset, "material") != int(material_efficiency):
                     continue
-                if kind == "bpc" and _blueprint_runs(asset) < int(runs):
+                if not owner_ok(ledger.owner_of(key)):
+                    continue
+                if kind == "bpo":
+                    bpos.append((kind, key, 0))
+                elif max(1, int(min_runs)) <= _blueprint_runs(asset) <= int(max_runs):
+                    bpcs.append((_blueprint_runs(asset), ledger.owner_of(key) is not None, key))
+            bpcs.sort(key=lambda e: (-e[0], e[1], e[2]))
+            return [("bpc", key, runs) for runs, _, key in bpcs] + bpos
+
+        def _claim_parallel(
+            decision: ItemDecision, runs: int, material_efficiency: int, *, max_runs: int | None = None,
+            bpo_ok: bool | None = None,
+        ) -> dict[str, Any] | None:
+            # A free blueprint for one more job of the batch: a BPC it uses
+            # whole within max_runs (default the batch's runs), else a BPO
+            # when bpo_ok (default: the bound holds the whole batch).
+            bound = int(runs) if max_runs is None else int(max_runs)
+            allow_bpo = bound >= int(runs) if bpo_ok is None else bool(bpo_ok)
+            label = f"manufacture of {decision.type_name} ({decision.type_id}), parallel job"
+            for kind, key, bp_runs in _fitting(decision, material_efficiency, bound, lambda owner: True):
+                if kind == "bpo" and not allow_bpo:
                     continue
                 if ledger.claim(key, decision.type_id, label):
-                    return {"item_id": key, "owner_character_id": ledger.owner_of(key), "kind": kind}
+                    return {"item_id": key, "owner_character_id": ledger.owner_of(key), "kind": kind,
+                            "runs": bp_runs if kind == "bpc" else int(runs)}
+            return None
+
+        def _swap(decision: ItemDecision, max_runs: int, material_efficiency: int,
+                  character_id: int, *, min_runs: int = 1) -> dict[str, Any] | None:
+            # The batch must be cut to max_runs: the free BPC it uses whole
+            # instead (corp or the pilot's own), and the batch's own BPC goes back.
+            label = f"manufacture of {decision.type_name} ({decision.type_id}), whole BPC"
+            for kind, key, bp_runs in _fitting(decision, material_efficiency, max_runs,
+                                               lambda owner: owner is None or owner == int(character_id),
+                                               min_runs):
+                if kind != "bpc" or not ledger.claim(key, decision.type_id, label):
+                    continue
+                bp_type_id = orow.get_blueprint_type_id(decision.overview_row) or 0
+                for segment in research_first.job_segments(decision.overview_row) or []:
+                    item = research_first.segment_bpc_item_id(segment)
+                    own = ledger.bpc_key(bp_type_id, item) if item is not None else None
+                    if own is not None and own != key:
+                        ledger.release(own, decision.type_id)
+                return {"item_id": key, "owner_character_id": ledger.owner_of(key),
+                        "runs": bp_runs}
             return None
 
         return ChainPlan(
@@ -746,6 +793,7 @@ class ChainPlanner:
             replan_released=_replan,
             undo_replan=_undo_replan,
             claim_parallel_blueprint=_claim_parallel,
+            swap_to_fitting_bpc=_swap,
             plan_ahead_sub_builds=_ahead,
         )
 
@@ -1078,6 +1126,7 @@ class ChainPlanner:
         busy_item_ids: set[int] = frozenset(),
         busy_blueprint_type_ids: set[int] | frozenset[int] = frozenset(),
         research_payback_days: float | None = None,
+        idle_payback_days: float | None = None,
     ) -> dict[str, Any] | None:
         """Plan T1 chain: BPO path, ME/TE research, or BPC/shopping fallback.
 
@@ -1172,6 +1221,8 @@ class ChainPlanner:
                     if payback is not None and payback[0] > research_payback_days:
                         _append_reason(decision, f"no ME research: pays back in {payback[0]:.0f} days "
                                                  f"(max {research_payback_days:g})")
+                        _flag_idle_research(decision.overview_row, "me", current_me, optimal_me, payback[0],
+                                            idle_payback_days, subject)
                         current_me = None
                     elif payback is not None:
                         lost_days = payback[1]
@@ -1181,6 +1232,8 @@ class ChainPlanner:
                     if payback is not None and payback[0] > research_payback_days:
                         _append_reason(decision, f"no TE research: pays back in {payback[0]:.0f} days "
                                                  f"(max {research_payback_days:g})")
+                        _flag_idle_research(decision.overview_row, "te", current_te, optimal_te, payback[0],
+                                            idle_payback_days, subject)
                         current_te = None
             if current_me is not None and optimal_me is not None and current_me < optimal_me:
                 decision.overview_row["needs_me_research"] = True
@@ -2604,6 +2657,21 @@ def _research_label(row: dict[str, Any]) -> str | None:
     if me and te:
         return "ME and TE research"
     return "ME research" if me else ("TE research" if te else None)
+
+
+def _flag_idle_research(
+    row: dict[str, Any], kind: str, current: int, target: int, payback_days: float,
+    idle_payback_days: float | None, subject: Any,
+) -> None:
+    """Research too slow for today's payback rule but within the idle limit:
+    flagged `idle_<kind>_research` with the same targets, for research slots
+    that stay free (CharacterAssigner's idle research fill)."""
+    if idle_payback_days is None or payback_days > idle_payback_days:
+        return
+    row[f"idle_{kind}_research"] = True
+    row[f"{kind}_research_target"], row[f"{kind}_current"] = target, current
+    row["idle_research_payback_days"] = min(payback_days, row.get("idle_research_payback_days", math.inf))
+    row["idle_research_item_id"] = research_first.item_id(subject)
 
 
 def _research_payback(

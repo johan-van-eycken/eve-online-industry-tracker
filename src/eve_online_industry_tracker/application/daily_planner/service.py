@@ -23,6 +23,8 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr, utc_now as _now
 from eve_online_industry_tracker.application.daily_planner.admin_setting import planner_setting as _adm
 from eve_online_industry_tracker.application.daily_planner.action_plan_builder import ActionPlanBuilder
+from eve_online_industry_tracker.application.daily_planner.buy_exit import BuyBookLedger, draw_sale_stock
+from eve_online_industry_tracker.application.daily_planner.sale_stock import container_names, sale_stock
 from eve_online_industry_tracker.application.daily_planner.chain_planner import NOT_BUILT_STAGE, ChainPlanner
 from eve_online_industry_tracker.application.daily_planner.character_assigner import (
     CharacterAssigner,
@@ -48,7 +50,10 @@ from eve_online_industry_tracker.application.daily_planner.shopping_list_builder
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.type_metadata import TypeMetadataResolver
+from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
+from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
+from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import (
     BuildPlanItemModel,
     BuildPlanModel,
@@ -59,6 +64,10 @@ logger = logging.getLogger(__name__)
 
 #: The effect of a failed modifier read on the score, in its reason text.
 _SCORED_WITHOUT_IT = "scored without it"
+
+#: The Forge and Jita IV - Moon 4 - Caldari Navy Assembly Plant: the buy books the plan sells into.
+_JITA_REGION_ID = 10000002
+_JITA_4_4 = 60003760
 
 
 def _db_read_unavailable(label: str, exc: BaseException, effect: str) -> str:
@@ -159,10 +168,19 @@ def _spot_sell_price(entry: Any) -> float | None:
         return None
 
 
+def _snapshot_price(value: Any) -> float | None:
+    try:
+        price = None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if price is not None and price > 0 else None
+
+
 def compute_freshness_stats(
     plan_items: list[Any],
     market_depth: dict[int, Any],
     drift_threshold_pct: float,
+    buy_prices: dict[int, float] | None = None,
 ) -> tuple[float, int, int]:
     """Compute freshness plus the counts behind it: (score, comparable, total).
 
@@ -177,32 +195,35 @@ def compute_freshness_stats(
     checkable at all" (e.g. every item's snapshot write silently broke).
     `comparable` is what tells those two apart — callers that care should
     surface it next to the score rather than trusting 1.0 alone.
+
+    `buy_prices` ({type_id: latest best Jita buy price}) also compares each
+    item's `snapshot_buy_price`, with the same threshold: an item is
+    comparable when either price is known on both sides, and stale when
+    either drifted.
+
+    A move of the best buy price marks a plan stale from the next UTC day's
+    first buy-book read or a recompute, not within the plan's own day: the
+    Market Orders reads are insert-or-ignore, so the day's snapshot row is the
+    plan's own read.
     """
     threshold = abs(float(drift_threshold_pct)) / 100.0
     total = len(plan_items)
     comparable = 0
     drifted = 0
+    buy_prices = buy_prices or {}
 
     for item in plan_items:
-        snapshot = _get_attr(item, "snapshot_sell_price")
-        if snapshot is None:
+        type_id = int(_get_attr(item, "type_id") or 0)
+        entry = market_depth.get(type_id)
+        pairs = [
+            (_snapshot_price(_get_attr(item, "snapshot_sell_price")), None if entry is None else _spot_sell_price(entry)),
+            (_snapshot_price(_get_attr(item, "snapshot_buy_price")), buy_prices.get(type_id)),
+        ]
+        known = [(then, now) for then, now in pairs if then is not None and now is not None]
+        if not known:
             continue
-        try:
-            snapshot_price = float(snapshot)
-        except (TypeError, ValueError):
-            continue
-        if snapshot_price <= 0:
-            continue
-
-        entry = market_depth.get(int(_get_attr(item, "type_id") or 0))
-        if entry is None:
-            continue
-        current_price = _spot_sell_price(entry)
-        if current_price is None:
-            continue
-
         comparable += 1
-        if abs(current_price - snapshot_price) / snapshot_price > threshold:
+        if any(abs(now - then) / then > threshold for then, now in known):
             drifted += 1
 
     if comparable == 0:
@@ -820,6 +841,8 @@ class DailyPlannerService:
         # freshness, which read its other fields.
         price_map = _merge_price_sources(market_depth, material_prices)
 
+        buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
+
         return {
             "corp_wallet": corp_wallet,
             "corp_wallet_refreshed_at": corp_wallet_refreshed_at,
@@ -850,7 +873,89 @@ class DailyPlannerService:
             "bpo_assets_by_type_id": bpo_assets_by_type_id,
             "bpc_assets_by_type_id": bpc_assets_by_type_id,
             "hub": hub,
+            # The Jita 4-4 buy books, the sale stock's claim already drawn.
+            "buy_ledger": buy_ledger,
+            "sales_tax_by_type": sales_tax_by_type,
         }
+
+    def _collect_buy_exit(
+        self, input_rows: list[Any], sell_velocities: dict[int, float],
+    ) -> tuple[BuyBookLedger, dict[int, float]]:
+        """(the plan's buy-book ledger with the sale stock's claim drawn, sales tax per product type).
+
+        Books are fetched for the products the plan can price (a known margin and a known sell rate: own
+        sales or region volume, PipelineAnalyzer's velocity signals) and the sale-stock types, in one call;
+        the day's snapshot of them is written on the side."""
+        sales_tax_by_type = _sales_tax_by_type(r.raw for r in input_rows)
+        with _ComputeStep(self, "reading sale stock"):
+            stock = self._get_sale_stock()
+        candidates = [
+            r.type_id for r in input_rows
+            if r.profit_margin_fraction is not None
+            and (sell_velocities.get(r.type_id, 0.0) > 0
+                 or (readable_number(r.raw.get("region_daily_volume_7d_avg")) or 0) > 0)
+        ]
+        with _ComputeStep(self, "reading the Jita buy books"):
+            books, unknown = self._get_buy_books(list(dict.fromkeys([*candidates, *(s.type_id for s in stock)])))
+        if books:
+            market_buy_book_snapshots_repo.save(
+                self._session_provider.app_session, books, depth=self._market_pricing.orderbook_depth(),
+            )
+        ledger = BuyBookLedger(books, unknown)
+        draw_sale_stock(ledger, stock, sales_tax_by_type,
+                        min_target_fraction=min_target_margin(getattr(self._market_pricing, "_state", None)))
+        return ledger, sales_tax_by_type
+
+    def _get_sale_stock(self) -> list[Any]:
+        """No error handler: without the sale stock the jobs would be handed its share of the buy books."""
+        session = self._session_provider.app_session()
+        try:
+            names = container_names(str(_adm(self._admin, "sale_stock_containers")))
+            return sale_stock(session, names, now=_now())
+        finally:
+            session.close()
+
+    def _get_buy_books(self, type_ids: list[int]) -> tuple[dict[int, list[tuple[float, int, int]]], dict[int, str]]:
+        """({type: Jita 4-4 buy levels best first, (price, volume, min_volume), our own buy orders left out;
+        [] = no buyers}, {type: why its book is unknown}). Buy orders elsewhere in Jita whose range reaches
+        4-4 are left out on purpose (conservative)."""
+        if not type_ids:
+            return {}, {}
+        if getattr(getattr(self._market_pricing, "_state", None), "esi_service", None) is None:
+            return {}, {t: "ESI unavailable" for t in type_ids}
+        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy")
+        failed = self._market_pricing._order_book_unavailable_reasons(
+            type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy", books=raw,
+        )
+        own = self._own_buy_order_ids()
+        books: dict[int, list[tuple[float, int, int]]] = {}
+        for type_id in type_ids:
+            if type_id in failed:
+                continue
+            levels = []
+            for order in reversed(raw.get(type_id) or []):  # ESI sorts ascending
+                price, volume = readable_number(order.get("price")), readable_int(order.get("volume_remain"))
+                if (readable_int(order.get("location_id")) != _JITA_4_4 or order.get("order_id") in own
+                        or price is None or price <= 0 or not volume or volume <= 0):
+                    continue
+                levels.append((price, volume, readable_int(order.get("min_volume")) or 1))
+            books[type_id] = levels
+        return books, {t: f"buy book unknown: {reason}" for t, reason in failed.items()}
+
+    def _own_buy_order_ids(self) -> set[int]:
+        from eve_online_industry_tracker.infrastructure.models import (
+            CharacterMarketOrdersModel,
+            CorporationMarketOrdersModel,
+        )
+        session = self._session_provider.app_session()
+        try:
+            return {
+                int(order_id)
+                for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel)
+                for (order_id,) in session.query(model.order_id).filter(model.is_buy_order == True)  # noqa: E712
+            }
+        finally:
+            session.close()
 
     def _build_input_rows(self, overview_rows: list[dict[str, Any]]) -> list[PlannerInputRow]:
         """Validate every overview row against the planner's input contract,
@@ -894,6 +999,9 @@ class DailyPlannerService:
         trit_trend_7d: float | None = phase1.get("trit_trend_7d")
         squeeze_factor = self._mineral_squeeze_factor()
         saturation = self._saturation_settings()
+        buy_ledger = phase1.get("buy_ledger")
+        sales_tax_by_type: dict[int, float] = phase1.get("sales_tax_by_type") or {}
+        min_margin_pct = float(_adm(self._admin, "planner_min_margin_pct"))
         scored = []
         for ps in pipeline_states:
             row = input_by_type.get(ps.type_id)
@@ -917,6 +1025,9 @@ class DailyPlannerService:
                     trit_trend_7d=trit_trend_7d,
                     mineral_squeeze_factor=squeeze_factor,
                     **saturation,
+                    buy_ledger=buy_ledger,
+                    sales_tax=sales_tax_by_type.get(ps.type_id),
+                    min_margin_pct=min_margin_pct,
                 )
                 scored.append(scored_item)
             except (TypeError, ValueError):
@@ -1018,6 +1129,8 @@ class DailyPlannerService:
         order_key = self._character_assigner.plan_order_key(
             characters_service=self._characters, industry_jobs=phase1["industry_jobs"],
             budget=phase1["wallet_budget"], admin_settings=self._admin,
+            corp_material_stock=phase1["corp_material_stock"],
+            price_map=phase1.get("price_map", phase1["market_depth_cache"]),
         )
         return self._chain_planner.plan_chain(
             top_level_decisions=top_level_decisions,
@@ -1050,6 +1163,7 @@ class DailyPlannerService:
                 "busy_blueprint_item_ids": phase1.get("busy_blueprint_item_ids") or set(),
                 "min_bpc": int(_adm(self._admin, "planner_min_bpc_stock")),
                 "min_invented": int(_adm(self._admin, "planner_min_invented_bpc_stock")),
+                "idle_copy_target": int(_adm(self._admin, "planner_idle_copy_target")),
             },
         )
 
@@ -1153,7 +1267,9 @@ class DailyPlannerService:
         # against, from the same market_depth_cache as the hash above), built
         # before the write: freshness is computed from these in-memory
         # objects, as a committed and closed ORM object is detached.
-        plan_items = self._build_plan_items(0, chain_plan.decisions, market_depth_cache)
+        ledger = phase1_data.get("buy_ledger")
+        plan_items = self._build_plan_items(
+            0, chain_plan.decisions, market_depth_cache, ledger.best_price if ledger is not None else None)
         drift_threshold_pct = float(_adm(self._admin, "planner_price_drift_threshold_pct"))
         # The only place freshness_score is written: a plain GET of the
         # active plan (get_active_plan) must never have a write side effect.
@@ -1599,14 +1715,18 @@ class DailyPlannerService:
         plan_id: int,
         decisions: list[Any],
         market_depth_cache: dict[int, Any] | None = None,
+        buy_best_prices: dict[int, float] | None = None,
     ) -> list[BuildPlanItemModel]:
         """Convert ItemDecision list to BuildPlanItemModel list.
 
         `snapshot_sell_price` is taken from the same market-depth entry that
         `_compute_snapshot_hash` reads (`spot_sell_price`), so the whole-plan
         hash and each item's per-item price describe the same observation.
+        `snapshot_buy_price` is the best buy price the plan read
+        (BuyBookLedger.best_price), None without a book or buyers.
         """
         market_depth_cache = market_depth_cache or {}
+        buy_best_prices = buy_best_prices or {}
         items = []
         for d in decisions:
             items.append(BuildPlanItemModel(
@@ -1634,6 +1754,7 @@ class DailyPlannerService:
                     None if d.velocity_unknown_reason is not None else d.effective_velocity
                 ),
                 snapshot_sell_price=_spot_sell_price(market_depth_cache.get(d.type_id)),
+                snapshot_buy_price=buy_best_prices.get(d.type_id),
                 isk_per_hour_is_upper_bound=bool(getattr(d, "profit_is_upper_bound", False)),
                 momentum_signal=d.momentum_signal,
             ))
@@ -1669,11 +1790,26 @@ class DailyPlannerService:
             type_ids = [int(i.type_id) for i in plan_items]
             market_depth = self._repo.get_market_depth(type_ids, hub)
             drift_threshold_pct = float(_adm(self._admin, "planner_price_drift_threshold_pct"))
+            buy_prices = self._latest_buy_prices(
+                [int(i.type_id) for i in plan_items if _get_attr(i, "snapshot_buy_price") is not None])
 
-            return compute_freshness_stats(plan_items, market_depth, drift_threshold_pct)
+            return compute_freshness_stats(plan_items, market_depth, drift_threshold_pct, buy_prices)
         except (KeyError, TypeError, ValueError, AttributeError):
             logger.exception("DailyPlannerService: failed to compute freshness score")
             return 1.0, 0, len(plan_items) if plan_items is not None else 0
+
+    def _latest_buy_prices(self, type_ids: list[int]) -> dict[int, float]:
+        """The latest buy-book snapshot's best price per type; {} (not comparable) when the read fails."""
+        if not type_ids:
+            return {}
+        session = self._session_provider.app_session()
+        try:
+            return market_buy_book_snapshots_repo.latest_best_prices(session, type_ids)
+        except SQLAlchemyError as exc:
+            _warn_read_failed("freshness/buy_book_snapshots", exc)
+            return {}
+        finally:
+            session.close()
 
     def _compute_snapshot_hash(
         self,
@@ -1890,6 +2026,16 @@ def _parse_isk(raw: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
+
+
+def _sales_tax_by_type(rows: Iterable[dict[str, Any]]) -> dict[int, float]:
+    """{type: the overview row's own sales tax fraction}; a row without a readable gross and tax has none."""
+    out: dict[int, float] = {}
+    for row in rows:
+        gross, tax = readable_number(row.get("gross_sale_value")), readable_number(row.get("sales_tax_amount"))
+        if gross and gross > 0 and tax is not None and tax >= 0:
+            out[int(row["type_id"])] = tax / gross
+    return out
 
 
 def _dropped_variants(

@@ -423,6 +423,15 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "help": "Leftover research slots copy an owned BPO that is an invention source and has fewer BPCs "
                         "than this (jobs in progress count).",
             },
+            "planner_idle_copy_target": {
+                "type": "int",
+                "default": 6,
+                "min": 1,
+                "max": 50,
+                "label": "Idle science: BPCs per BPO of today's builds",
+                "help": "Research slots still free after science and the minimum stock copy the BPOs of products "
+                        "built today up to this many BPCs (jobs in progress count).",
+            },
             "planner_min_invented_bpc_stock": {
                 "type": "int",
                 "default": 3,
@@ -506,6 +515,17 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "help": "ME/TE research on a product's only blueprint stops its production while in the lab; "
                         "it is planned only when the material/time saving pays that back within this many days.",
             },
+            "planner_idle_research_payback_days": {
+                "type": "float",
+                "default": 90.0,
+                "min": 1.0,
+                "max": 365.0,
+                "step": 1.0,
+                "format": "%.0f",
+                "label": "Idle science: research payback (days)",
+                "help": "Research slots still free after science, the minimum stock and idle copies take ME/TE "
+                        "research on a BPO not built from today that pays back within this many days.",
+            },
             "planner_daily_check_hour": {
                 "type": "int",
                 "default": 11,
@@ -576,6 +596,13 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "max": 365,
                 "label": "Plan history depth (days)",
                 "help": "Rolling window of archived plans shown in the Tab 4 history timeline.",
+            },
+            "sale_stock_containers": {
+                "type": "str",
+                "default": "Market",
+                "label": "Sale stock containers",
+                "help": "Comma-separated names of the containers (corp and pilot) whose contents are stock ready "
+                        "to sell. The planner sells it into buy orders before building more.",
             },
             "planner_market_hub": {
                 "type": "select",
@@ -1094,6 +1121,10 @@ class AdminSettingsManager:
                 if text in _TRUE_STRINGS:
                     return True
             raise ValueError(f"not a boolean: {value!r}")
+        if typ == "str":
+            if not isinstance(value, str):
+                raise ValueError(f"not a string: {value!r}")
+            return value.strip()
         if typ == "select":
             allowed_values = [opt["value"] for opt in spec.get("options", [])]
             if (None in allowed_values and not spec.get("strict")

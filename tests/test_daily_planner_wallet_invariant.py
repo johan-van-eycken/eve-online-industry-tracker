@@ -26,10 +26,10 @@ import test_daily_planner_release_replan as R
 
 
 class _StockAdmin(_AdminStub):
-    """_AdminStub, with the blueprint stock minimums at their schema defaults."""
+    """_AdminStub, with the blueprint stock minimums and the idle copy target at their schema defaults."""
 
     def get(self, section, key, default=None):
-        if key in ("planner_min_bpc_stock", "planner_min_invented_bpc_stock"):
+        if key in ("planner_min_bpc_stock", "planner_min_invented_bpc_stock", "planner_idle_copy_target"):
             return schema_default(section, key)
         return super().get(section, key, default)
 

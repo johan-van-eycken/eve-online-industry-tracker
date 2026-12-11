@@ -136,3 +136,12 @@ def get_analytics() -> dict[str, Any]:
         raise RuntimeError(response.get("message") or "Failed to load planner analytics")
     data = response.get("data") or {}
     return data if isinstance(data, dict) else {}
+
+
+def fetch_ready_to_sell() -> dict[str, Any]:
+    """GET /planner/ready_to_sell — {"rows": [...], "notes": [...]}; raises with the API's reason."""
+    body, error = api_get_or_error("/planner/ready_to_sell")
+    if error is not None or not isinstance(body, dict) or body.get("status") != "success":
+        raise RuntimeError(str(error or (body or {}).get("message") or "Failed to load ready to sell"))
+    data = body.get("data")
+    return data if isinstance(data, dict) else {}

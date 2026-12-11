@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from eve_online_industry_tracker.application.daily_planner.buy_exit import ExitSplit
+
 
 @dataclass
 class PipelineState:
@@ -48,6 +50,15 @@ class ScoredItem:
     # (missing cost basis or job time)". Additive field with a safe default
     # so existing construction sites keep working.
     unscoreable_reason: str | None = None
+    # The batch over buy orders and a sell order (ledger peek; None: no buy book was passed).
+    # absolute_profit_per_batch and margin_pct are the blend of both parts when it has buy units.
+    exit_split: ExitSplit | None = None
+    # units -> ExitSplit at that many units (BuyBookLedger.peek, cost, tax and margin bound); None: no split.
+    exit_peek: Any = field(default=None, repr=False, compare=False)
+    # The same, BuyBookLedger.take: the job's units are gone for later jobs (CharacterAssigner, once per job).
+    exit_take: Any = field(default=None, repr=False, compare=False)
+    # A unit's sell-order proceeds net of sales tax and broker fee.
+    sell_unit_net: float | None = None
 
 
 @dataclass
@@ -85,17 +96,25 @@ class ItemDecision:
     # clamped; weighs the profit in the slot order. 1.0 = no history.
     accuracy_ema: float = 1.0
     # Phase 4 build rules (set on a build; on a skip/watch only what was computed
-    # before the rule fired): days to sell the capped batch plus the pipeline,
-    # its profit/cost per day, and how many runs the market absorbs.
+    # before the rule fired): days to sell the capped batch's sell-order units plus
+    # the pipeline (0 when the buy orders take it all), its profit/cost per day of
+    # build and sell time, and how many runs the market absorbs.
     expected_days_to_sell: float | None = None
     capital_return_per_day: float | None = None
     market_cap_runs: int | None = None
     # The runs the market absorbs within max days, not capped at one batch:
     # room for parallel jobs of the same product (CharacterAssigner).
     market_room_runs: int | None = None
+    # Units already on the market ahead of this batch (pipeline days x velocity).
+    pipeline_units: float | None = None
     # PipelineState.momentum_signal, persisted for the Build Plan table.
     # None: not analysed (a sub-component).
     momentum_signal: float | None = None
+    # Copied from ScoredItem (see there); profit_at() reads them.
+    exit_split: ExitSplit | None = None
+    exit_peek: Any = field(default=None, repr=False, compare=False)
+    exit_take: Any = field(default=None, repr=False, compare=False)
+    sell_unit_net: float | None = None
     # Chain context flag — True for sub-components added in Phase 5 Pass 2
     is_sub_component: bool = False
     # overview row snapshot for downstream phases
@@ -162,6 +181,12 @@ class AssignedAction:
     # Job actions: the materials this job is short of after corp stock
     # (ShoppingListBuilder), i.e. the buy lines it waits on. () = none.
     short_type_ids: tuple[int, ...] = ()
+    # manufacture only: the units this job sells into Jita buy orders (taken
+    # from the plan's buy ledger at its final runs) and the lowest price it
+    # sells at. 0: a known book with no buy part; None: the split is unknown
+    # (its reason in the notes) or there is none (no buy ledger).
+    buy_exit_units: int | None = None
+    buy_exit_floor_price: float | None = None
 
 
 @dataclass
@@ -206,6 +231,9 @@ class ChainPlan:
     #: of a blueprint of the row's type with that ME and at least those runs,
     #: or None. None for a hand-built plan: no parallel jobs.
     claim_parallel_blueprint: Any = field(default=None, repr=False, compare=False)
+    #: (decision, max_runs, ME, pilot id) -> the free BPC a cut batch uses
+    #: whole instead ({item_id, owner_character_id, runs}), or None.
+    swap_to_fitting_bpc: Any = field(default=None, repr=False, compare=False)
     #: (parents built today, component types sub-built today) -> sub-component
     #: decisions for the parents' next batch, net of the stock today leaves.
     #: None for a hand-built plan: nothing is built ahead.

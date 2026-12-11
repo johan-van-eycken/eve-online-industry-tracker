@@ -244,6 +244,46 @@ class CorporationMarketOrdersModel(BaseApp):
     range: Mapped[str] = mapped_column(String, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
+class MarketOrderSnapshotModel(BaseApp):
+    """One row per open market order per UTC day: the day's last price and
+    remaining volume (market_order_snapshots_repo). The stored orders tables
+    hold only today's open orders; this keeps how each order sold over time."""
+    __tablename__ = "market_order_snapshots"
+    __table_args__ = (UniqueConstraint("order_id", "snapshot_date", name="uq_market_order_snapshot_day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    snapshot_date: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    order_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    owner_kind: Mapped[str] = mapped_column(String, nullable=False)   # "corporation" | "character"
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    type_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    location_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    region_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    is_buy_order: Mapped[bool] = mapped_column(Boolean, nullable=True)
+    price: Mapped[float] = mapped_column(Float, nullable=True)
+    volume_total: Mapped[int] = mapped_column(Integer, nullable=True)
+    volume_remain: Mapped[int] = mapped_column(Integer, nullable=True)
+    issued: Mapped[str] = mapped_column(String, nullable=True)
+    duration: Mapped[int] = mapped_column(Integer, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+class MarketBuyBookSnapshotModel(BaseApp):
+    """The Jita 4-4 buy book of one type per UTC day, our own buy orders left
+    out: its best levels ([price, volume, min_volume?], best first, cut to the
+    order-book depth), and the volume and best price of those levels. The
+    plan's read wins, Market Orders' only fills a day without a row
+    (market_buy_book_snapshots_repo)."""
+    __tablename__ = "market_buy_book_snapshots"
+    __table_args__ = (UniqueConstraint("type_id", "snapshot_date", name="uq_market_buy_book_snapshot_day"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    snapshot_date: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    type_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    levels: Mapped[Any] = mapped_column(JSON, nullable=False)
+    total_volume: Mapped[int] = mapped_column(Integer, nullable=False)
+    best_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
 class CharacterAssetsModel(BaseApp):
     __tablename__ = "character_assets"
 
@@ -1118,6 +1158,8 @@ class BuildPlanItemModel(BaseApp):
     projected_annual_savings: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     effective_velocity: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     snapshot_sell_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # The best Jita 4-4 buy price the planner read (own orders left out); NULL = no book.
+    snapshot_buy_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     bpo_analysis_skip_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # isk_per_hour is an upper bound (job fees unknown):
     # FeedbackProcessor learns no accuracy from it. NULL on older rows.
@@ -1169,6 +1211,10 @@ class DailyActionLogModel(BaseApp):
     # Job actions: comma-separated type_ids of the buy lines this job waits on
     # ("" = none). NULL = a plan from before the link (the UI then waits on all lines).
     short_type_ids: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # manufacture only: units to sell into Jita buy orders and the lowest
+    # price of those; feedback learns nothing from a job with a buy part.
+    buy_exit_units: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    buy_exit_floor_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
 
 class PlanItemOutcomeModel(BaseApp):

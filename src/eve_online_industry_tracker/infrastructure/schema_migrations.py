@@ -1103,6 +1103,10 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
     _ensure_column(db_app, table="daily_action_log", column="short_type_ids", ddl_type="TEXT")
     _ensure_column(db_app, table="build_plan_item", column="momentum_signal", ddl_type="REAL")
     _ensure_column(db_app, table="build_plan_item", column="snapshot_sell_price", ddl_type="REAL")
+    # The buy-order part of a job, and the buy price a plan item was planned against.
+    _ensure_column(db_app, table="daily_action_log", column="buy_exit_units", ddl_type="INTEGER")
+    _ensure_column(db_app, table="daily_action_log", column="buy_exit_floor_price", ddl_type="REAL")
+    _ensure_column(db_app, table="build_plan_item", column="snapshot_buy_price", ddl_type="REAL")
     _ensure_column(db_app, table="build_plan_item", column="bpo_analysis_skip_reason", ddl_type="TEXT")
     _ensure_column(db_app, table="corporations", column="wallets_refreshed_at", ddl_type="DATETIME")
 

@@ -155,6 +155,19 @@ class FeedbackProcessor:
         processed_count = 0
 
         for action in manufacture_actions:
+            buy_units = getattr(action, "buy_exit_units", None)
+            if isinstance(buy_units, int) and buy_units > 0:
+                # Sold partly into buy orders: its realized sales say nothing about the sell-order
+                # velocity, accuracy or cost the weights learn.
+                logger.info(
+                    "FeedbackProcessor: action_id=%s type_id=%s sold %d unit(s) into buy orders: "
+                    "no feedback learned", action.id, action.type_id, buy_units,
+                )
+                try:
+                    self._repo.mark_action_feedback_processed(action.id)
+                except SQLAlchemyError:
+                    logger.exception("FeedbackProcessor: failed to mark action_id=%s as processed", action.id)
+                continue
             try:
                 feedback = self._process_single_action(action, alpha=alpha, slow_mover_timeout=slow_mover_timeout)
             except (SQLAlchemyError, TypeError, ValueError):
