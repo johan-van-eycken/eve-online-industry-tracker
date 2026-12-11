@@ -317,7 +317,8 @@ class Corporation:
                             setattr(existing_member, column, value)
                     existing_member.updated_at = datetime.utcnow()
                 else:
-                    self._db_app.session.add(member)
+                    # merge stores a copy: the member in self.members must not expire with the session.
+                    self._db_app.session.merge(member)
             self._db_app.session.commit()
             logging.debug(f"Corporation members ({len(corporation_members)}) saved to database.")
         except Exception as e:
