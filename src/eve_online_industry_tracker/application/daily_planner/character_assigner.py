@@ -235,6 +235,7 @@ class CharacterAssigner:
             charger.product_cap = budget.spendable * float(pct) / 100
         if charger is not None:
             charger.swap_bpc = getattr(chain_plan, "swap_to_fitting_bpc", None)
+            charger.max_sell_days = max_sell_days
 
         resize = getattr(chain_plan, "resize_sub_components", None)
         # Research-first parents that got no research slot and build from
@@ -3453,6 +3454,8 @@ class _BuildCharger:
         self.product_cap: float | None = None
         #: ChainPlan.swap_to_fitting_bpc, or None (a hand-built plan): no swap.
         self.swap_bpc: Any = None
+        #: planner_max_days_to_sell, for the market cut note.
+        self.max_sell_days: float = float(schema_default("daily_planner", "planner_max_days_to_sell"))
         #: {parent type_id: ISK its jobs took so far}.
         self.product_spent: dict[int, float] = {}
 
@@ -3630,8 +3633,9 @@ class _BuildCharger:
             logger.info("CharacterAssigner: type_id=%s not built today: %s", decision.type_id, why)
             _append_reason(decision, f"not built today: {why}")
             return False
+        next_cost = cost_of(cut_to + 1) if cut_to < target else None
         # Cut for money, not because one more run's charge is unknown.
-        if cut_to < target and cost_of(cut_to + 1) is not None and not capped:
+        if next_cost is not None and not capped:
             self.wallet_limited = True
         cost = cost_of(runs, commit=True)
         if runs < batch_runs:
@@ -3643,7 +3647,18 @@ class _BuildCharger:
                                 f"{_count(runs, 'run', 'runs')} (uses it whole) instead of cutting from "
                                 f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
             else:
-                action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')} (wallet / market)"
+                # The limit that set the final runs.
+                if cut_to == target:
+                    why = f"market ({target} runs sell within {self.max_sell_days:g} days)"
+                elif capped and (cut_to == runs_cap if build_per_run
+                                 else next_cost is not None and next_cost <= budget.available):
+                    why = f"product capital cap ({self.product_cap:,.0f} ISK a product)"
+                elif next_cost is None:
+                    why = f"wallet charge unknown ({self._unknown_input(base, fee, action)})"
+                else:
+                    why = (f"wallet ({budget.available - cost:,.0f} ISK left, "
+                           f"the next run needs {next_cost - cost:,.0f})")
+                action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')}: {why}"
         budget.charge(cost)
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
             build_per_run * runs if build_per_run else (cost or 0.0))

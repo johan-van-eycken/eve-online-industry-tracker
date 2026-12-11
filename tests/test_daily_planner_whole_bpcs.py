@@ -110,7 +110,7 @@ def test_a_cut_job_moves_to_a_bpc_it_uses_whole():
 def test_without_a_fitting_bpc_the_job_is_cut_as_before():
     (job,), _ = _charged(_missiles(room_runs=100), _Swap(None), 6 * M)
     assert job.runs == 6
-    assert "cut from 10 to 6 runs (wallet / market)" in job.notes
+    assert "cut from 10 to 6 runs: wallet (0 ISK left, the next run needs 1,000,000)" in job.notes
 
 
 def test_a_whole_small_bpc_is_no_sliver():
@@ -165,7 +165,7 @@ def test_a_bpc_under_75_percent_of_the_runs_that_fit_is_no_swap():
     swap = _Swap({"item_id": 9, "owner_character_id": None, "runs": 5})
     (job,), _ = _charged(_missiles(room_runs=100), swap, 8 * M)   # 8 runs fit: at least 6 wanted
     assert job.runs == 8 and job.blueprint_item_id is None
-    assert "cut from 10 to 8 runs (wallet / market)" in job.notes
+    assert "cut from 10 to 8 runs: wallet (0 ISK left, the next run needs 1,000,000)" in job.notes
 
 
 def test_a_parallel_bpo_job_only_needs_the_market_room():

@@ -63,3 +63,48 @@ def test_an_unpriced_stock_material_keeps_the_whole_build_cost():
     assert ca._job_cash(on_stock, 10, {STOCKED: 10}, lambda _t: None) == ca._job_capital(on_stock, 10) == 11.0 * M
     # Half the batch: half the cash, the stock covers its 5 units.
     assert ca._job_cash(on_stock, 5, {STOCKED: 10}, _price) == 0.5 * M
+
+
+# --- Task 2: the cut note names the limit that cut the job --------------------
+
+def _cut_job(*, balance, room_runs=100, cap_pct=None):
+    from test_daily_planner_parallel_jobs import MAT, _jobs, _missiles
+
+    class _Admin:
+        def get(self, section, key, default=None):
+            return cap_pct if key == "planner_max_product_capital_pct" and cap_pct is not None else default
+
+    actions = CharacterAssigner().assign(
+        ChainPlan(decisions=[_missiles(room_runs=room_runs)]), [], _Chars([_char(1, 5)]), _Admin(),
+        {MAT: {"vwap_5d": 1.0 * M}}, blueprint_data=NO_SKILL_REQUIREMENTS,
+        budget=WalletBudget(balance=balance, reserve_pct=0))
+    (job,) = _jobs(actions)
+    return job
+
+
+def test_a_wallet_cut_names_the_wallet_left_and_the_next_run():
+    job = _cut_job(balance=6.5 * M)                                       # 1M a run: 6 of 10 fit
+    assert job.runs == 6
+    assert "cut from 10 to 6 runs: wallet (500,000 ISK left, the next run needs 1,000,000)" in job.notes
+    assert "wallet / market" not in job.notes
+
+
+def test_a_product_cap_cut_names_the_cap():
+    job = _cut_job(balance=20 * M, cap_pct=25.0)                          # 5M cap: 5 of 10 runs
+    assert job.runs == 5
+    assert "cut from 10 to 5 runs: product capital cap (5,000,000 ISK a product)" in job.notes
+
+
+def test_a_market_cut_names_the_runs_that_sell_in_time():
+    job = _cut_job(balance=1000 * M, room_runs=6)
+    assert job.runs == 6
+    assert "cut from 10 to 6 runs: market (6 runs sell within 45 days)" in job.notes
+
+
+def test_the_limit_that_set_the_final_runs_is_named():
+    # The market allows 8, the wallet only 6: the wallet cut.
+    job = _cut_job(balance=6 * M, room_runs=8)
+    assert "cut from 10 to 6 runs: wallet (0 ISK left, the next run needs 1,000,000)" in job.notes
+    # The market allows 4 of a 5-run cap: the market cut.
+    job = _cut_job(balance=20 * M, room_runs=4, cap_pct=25.0)
+    assert "cut from 10 to 4 runs: market (4 runs sell within 45 days)" in job.notes
