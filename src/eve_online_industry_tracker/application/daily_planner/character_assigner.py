@@ -21,6 +21,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
+from collections.abc import Callable
 from typing import Any
 
 from eve_online_industry_tracker.application.daily_planner.values import attr as _job_attr, utc_now as _now
@@ -199,9 +200,12 @@ class CharacterAssigner:
         self._min_margin_pct = float(
             schema_default("daily_planner", "planner_min_margin_pct") if min_margin is None else min_margin)
 
+        cash = _cash_of(budget, corp_material_stock, price_map)
+
         def value(d: ItemDecision, prior_jobs: int = 0) -> float:
             runs = self._job_runs(d)
-            return _resource_value(d, runs, slots, money, max_sell_days, prior_runs=(runs or 0) * prior_jobs)
+            return _resource_value(d, runs, slots, money, max_sell_days, prior_runs=(runs or 0) * prior_jobs,
+                                   cash=cash)
         self._job_value = value
         top_level.sort(key=lambda d: (-value(d), -(d.capital_return_per_day or 0), -d.adjusted_score))
         need = sum(_job_capital(d, self._job_runs(d)) for d in top_level[:slots])
@@ -457,6 +461,7 @@ class CharacterAssigner:
 
     def plan_order_key(
         self, *, characters_service: Any, industry_jobs: list[Any], budget: WalletBudget | None, admin_settings: Any,
+        corp_material_stock: dict[int, int] | None = None, price_map: dict[int, Any] | None = None,
     ) -> Any:
         """The slot order's value (_resource_value) for ChainPlanner to book
         blueprints in, so the plan reserves them in the order assign() fills
@@ -470,11 +475,12 @@ class CharacterAssigner:
         max_sell_days = float(_adm(admin_settings, "planner_max_days_to_sell") or schema_default(
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
+        cash = _cash_of(budget, corp_material_stock, price_map)
 
         def key(decision: ItemDecision) -> float:
             batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
             runs = min(batch, getattr(decision, "market_cap_runs", None) or batch) if isinstance(batch, int) else None
-            return _resource_value(decision, runs, slots, money, max_sell_days)
+            return _resource_value(decision, runs, slots, money, max_sell_days, cash=cash)
         return key
 
     def _job_runs(self, decision: ItemDecision) -> int | None:
@@ -3251,6 +3257,40 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
     return 0.0 if fraction is None or cost is None else cost * fraction
 
 
+def _job_cash(
+    decision: ItemDecision, runs: int | None, stock: dict[int, int], unit_price: Callable[[int], float | None],
+) -> float:
+    """What the job takes from the wallet: its build cost less the market value
+    of the batch materials the corp stock covers (a static snapshot: the charge
+    still draws stock in order), at least its job fees. A covered material
+    without a price, or unknown materials: the whole build cost (_job_capital)."""
+    capital = _job_capital(decision, runs)
+    row = decision.overview_row
+    fraction, materials = _batch_fraction(decision, runs), orow.get_batch_materials(row)
+    cost, material_cost = orow.get_total_cost(row), orow.get_material_cost_total(row)
+    if fraction is None or materials is None or cost is None or material_cost is None:
+        return capital
+    covered = 0.0
+    for type_id, quantity in materials.items():
+        held = min(stock.get(type_id, 0), quantity * fraction)
+        if held <= 0:
+            continue
+        price = unit_price(type_id)
+        if price is None:
+            return capital
+        covered += held * price
+    return max(capital - covered, max(cost - material_cost, 0.0) * fraction)
+
+
+def _cash_of(budget: WalletBudget | None, stock: dict[int, int] | None, price_map: dict[int, Any] | None):
+    """The ranking's cash share (_job_cash) on the corp stock, or None without a
+    budget (then the capital share is 0 anyway)."""
+    if budget is None:
+        return None
+    return lambda decision, runs: _job_cash(decision, runs, stock or {},
+                                            lambda t: price_map_unit_price((price_map or {}).get(t))[0])
+
+
 def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0) -> float:
     """Days until a job of `runs` is sold to its sell order: the decision's
     expected days for its market-capped batch, plus the extra sell-order units
@@ -3275,14 +3315,15 @@ def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0)
 
 def _resource_value(
     decision: ItemDecision, runs: int | None, slots: int, budget: float | None, max_sell_days: float,
-    *, prior_runs: int = 0,
+    *, prior_runs: int = 0, cash: Callable[[ItemDecision, int | None], float] | None = None,
 ) -> float:
     """The job's profit (profit_at, weighed by its learned accuracy) per share
     of the two limits it uses: its slot-days of the free slots, plus its
     capital x days to sell of budget x max days to sell (0 without a budget:
     then only the slots count, profit per slot-day). A parallel job after
     `prior_runs` runs of earlier jobs gets the profit those runs leave it
-    (the buy orders fill the earlier jobs first). 0 when unknown."""
+    (the buy orders fill the earlier jobs first). `cash`: the capital it takes
+    from the wallet (_job_cash), else its whole build cost. 0 when unknown."""
     fraction = _batch_fraction(decision, runs)
     seconds = orow.get_elapsed_time_seconds(decision.overview_row)
     if fraction is None or not seconds or seconds <= 0:
@@ -3298,7 +3339,8 @@ def _resource_value(
     slot_share = max(1, math.ceil(seconds * fraction / DAY_SECONDS)) / max(1, slots)
     capital_share = 0.0
     if budget and budget > 0 and max_sell_days > 0:
-        capital_share = _job_capital(decision, runs) * _sell_days(decision, runs, prior_runs=prior_runs) / (
+        capital = cash(decision, runs) if cash is not None else _job_capital(decision, runs)
+        capital_share = capital * _sell_days(decision, runs, prior_runs=prior_runs) / (
             budget * max_sell_days)
     return profit / (slot_share + capital_share)
 

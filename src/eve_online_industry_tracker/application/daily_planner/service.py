@@ -1129,6 +1129,8 @@ class DailyPlannerService:
         order_key = self._character_assigner.plan_order_key(
             characters_service=self._characters, industry_jobs=phase1["industry_jobs"],
             budget=phase1["wallet_budget"], admin_settings=self._admin,
+            corp_material_stock=phase1["corp_material_stock"],
+            price_map=phase1.get("price_map", phase1["market_depth_cache"]),
         )
         return self._chain_planner.plan_chain(
             top_level_decisions=top_level_decisions,
