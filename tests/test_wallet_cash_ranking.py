@@ -108,3 +108,37 @@ def test_the_limit_that_set_the_final_runs_is_named():
     # The market allows 4 of a 5-run cap: the market cut.
     job = _cut_job(balance=20 * M, room_runs=4, cap_pct=25.0)
     assert "cut from 10 to 4 runs: market (4 runs sell within 45 days)" in job.notes
+
+
+# --- Final review: extra jobs and the wallet flag ------------------------------
+
+def test_an_extra_job_ranks_on_the_stock_the_earlier_jobs_leave():
+    """Stock for one batch: the second job of that product buys everything."""
+    on_stock, buying = _row(100, STOCKED), _row(200, BOUGHT)
+    stock = {STOCKED: 10}
+    assert ca._job_cash(on_stock, 10, stock, _price, prior_runs=10) == 11.0 * M
+    assert ca._job_cash(on_stock, 10, {STOCKED: 15}, _price, prior_runs=10) == 6.0 * M
+    assigner = _value_order([buying, on_stock], WalletBudget(balance=20 * M, reserve_pct=0), stock)
+    assert assigner._job_value(on_stock) > assigner._job_value(buying)
+    assert assigner._job_value(on_stock, 1) == assigner._job_value(buying, 1)
+
+
+def test_a_wallet_cut_under_an_unknown_build_cost_cap_flags_the_wallet():
+    """Build cost unknown: the cap (5.2M) limits the charge, but the 6th run
+    (6M) does not fit the 5.5M wallet either: a wallet cut, and the slots say so."""
+    from test_daily_planner_parallel_jobs import MAT, _jobs, _missiles
+
+    class _Admin:
+        def get(self, section, key, default=None):
+            return {"planner_max_product_capital_pct": 26.0, "planner_science_budget_pct": 72.5}.get(key, default)
+
+    product = _missiles(room_runs=100)
+    product.overview_row["manufacturing_job"]["total_cost"] = None
+    assigner = CharacterAssigner()
+    budget = WalletBudget(balance=20 * M, reserve_pct=0)
+    actions = assigner.assign(ChainPlan(decisions=[product]), [], _Chars([_char(1, 5)]), _Admin(),
+                              {MAT: {"vwap_5d": 1.0 * M}}, blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget)
+    (job,) = _jobs(actions)
+    assert job.runs == 5
+    assert "cut from 10 to 5 runs: wallet (500,000 ISK left, the next run needs 1,000,000)" in job.notes
+    assert assigner.free_slots_after[1]["manufacturing_reason"] == "wallet"

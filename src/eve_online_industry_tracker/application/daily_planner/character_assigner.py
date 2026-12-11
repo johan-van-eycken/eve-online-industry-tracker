@@ -3319,20 +3319,22 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
 
 def _job_cash(
     decision: ItemDecision, runs: int | None, stock: dict[int, int], unit_price: Callable[[int], float | None],
+    *, prior_runs: int = 0,
 ) -> float:
     """What the job takes from the wallet: its build cost less the market value
     of the batch materials the corp stock covers (a static snapshot: the charge
     still draws stock in order), at least its job fees. A covered material
-    without a price, or unknown materials: the whole build cost (_job_capital)."""
+    without a price, or unknown materials: the whole build cost (_job_capital).
+    An extra job after `prior_runs` runs of earlier jobs gets the stock they leave."""
     capital = _job_capital(decision, runs)
     row = decision.overview_row
     fraction, materials = _batch_fraction(decision, runs), orow.get_batch_materials(row)
     cost, material_cost = orow.get_total_cost(row), orow.get_material_cost_total(row)
     if fraction is None or materials is None or cost is None or material_cost is None:
         return capital
-    covered = 0.0
+    covered, prior = 0.0, (_batch_fraction(decision, prior_runs) or 0.0)
     for type_id, quantity in materials.items():
-        held = min(stock.get(type_id, 0), quantity * fraction)
+        held = min(max(stock.get(type_id, 0) - quantity * prior, 0.0), quantity * fraction)
         if held <= 0:
             continue
         price = unit_price(type_id)
@@ -3347,8 +3349,9 @@ def _cash_of(budget: WalletBudget | None, stock: dict[int, int] | None, price_ma
     budget (then the capital share is 0 anyway)."""
     if budget is None:
         return None
-    return lambda decision, runs: _job_cash(decision, runs, stock or {},
-                                            lambda t: price_map_unit_price((price_map or {}).get(t))[0])
+    return lambda decision, runs, prior_runs=0: _job_cash(
+        decision, runs, stock or {}, lambda t: price_map_unit_price((price_map or {}).get(t))[0],
+        prior_runs=prior_runs)
 
 
 def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0) -> float:
@@ -3375,7 +3378,7 @@ def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0)
 
 def _resource_value(
     decision: ItemDecision, runs: int | None, slots: int, budget: float | None, max_sell_days: float,
-    *, prior_runs: int = 0, cash: Callable[[ItemDecision, int | None], float] | None = None,
+    *, prior_runs: int = 0, cash: Callable[..., float] | None = None,
 ) -> float:
     """The job's profit (profit_at, weighed by its learned accuracy) per share
     of the two limits it uses: its slot-days of the free slots, plus its
@@ -3399,7 +3402,7 @@ def _resource_value(
     slot_share = max(1, math.ceil(seconds * fraction / DAY_SECONDS)) / max(1, slots)
     capital_share = 0.0
     if budget and budget > 0 and max_sell_days > 0:
-        capital = cash(decision, runs) if cash is not None else _job_capital(decision, runs)
+        capital = cash(decision, runs, prior_runs) if cash is not None else _job_capital(decision, runs)
         capital_share = capital * _sell_days(decision, runs, prior_runs=prior_runs) / (
             budget * max_sell_days)
     return profit / (slot_share + capital_share)
@@ -3693,8 +3696,18 @@ class _BuildCharger:
             _append_reason(decision, f"not built today: {why}")
             return False
         next_cost = cost_of(cut_to + 1) if cut_to < target else None
-        # Cut for money, not because one more run's charge is unknown.
-        if next_cost is not None and not capped:
+        at_cut = cost_of(cut_to) if next_cost is not None else None
+        # The limit that set the runs that fit (cut_to).
+        if cut_to == target:
+            why = f"market ({target} runs sell within {self.max_sell_days:g} days)"
+        elif capped and (cut_to == runs_cap if build_per_run
+                         else next_cost is not None and next_cost <= budget.available):
+            why = f"product capital cap ({self.product_cap:,.0f} ISK a product)"
+        elif next_cost is None or at_cut is None:
+            why = f"wallet charge unknown ({self._unknown_input(base, fee, action)})"
+        else:
+            why = f"wallet ({budget.available - at_cut:,.0f} ISK left, the next run needs {next_cost - at_cut:,.0f})"
+            # Cut for money (the free-slot reason), not for an unknown charge or a cap.
             self.wallet_limited = True
         cost = cost_of(runs, commit=True)
         if runs < batch_runs:
@@ -3706,17 +3719,6 @@ class _BuildCharger:
                                 f"{_count(runs, 'run', 'runs')} (uses it whole) instead of cutting from "
                                 f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
             else:
-                # The limit that set the final runs.
-                if cut_to == target:
-                    why = f"market ({target} runs sell within {self.max_sell_days:g} days)"
-                elif capped and (cut_to == runs_cap if build_per_run
-                                 else next_cost is not None and next_cost <= budget.available):
-                    why = f"product capital cap ({self.product_cap:,.0f} ISK a product)"
-                elif next_cost is None:
-                    why = f"wallet charge unknown ({self._unknown_input(base, fee, action)})"
-                else:
-                    why = (f"wallet ({budget.available - cost:,.0f} ISK left, "
-                           f"the next run needs {next_cost - cost:,.0f})")
                 action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')}: {why}"
         budget.charge(cost)
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
