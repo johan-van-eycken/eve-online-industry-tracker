@@ -1163,6 +1163,7 @@ class DailyPlannerService:
                 "busy_blueprint_item_ids": phase1.get("busy_blueprint_item_ids") or set(),
                 "min_bpc": int(_adm(self._admin, "planner_min_bpc_stock")),
                 "min_invented": int(_adm(self._admin, "planner_min_invented_bpc_stock")),
+                "idle_copy_target": int(_adm(self._admin, "planner_idle_copy_target")),
             },
         )
 

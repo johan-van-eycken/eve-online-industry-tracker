@@ -438,6 +438,19 @@ class CharacterAssigner:
                 skill_gate, bpc_pool, blueprint_data=blueprint_data, budget=budget,
                 probability_floor=probability_floor, price_map=price_map or {}, stock_dropped=stock_dropped,
             ))
+        # Idle science (plan 62): research slots still free copy the BPOs of
+        # today's builds up to the idle target, then take slower research.
+        if blueprint_stock is not None and blueprint_stock.get("idle_copy_target") is not None:
+            assigned_actions.extend(self._stock_pass(
+                chain_plan, industry_jobs, {**blueprint_stock, "min_bpc": blueprint_stock["idle_copy_target"],
+                                            "min_invented": 0, "idle": True},
+                assigned_actions, char_slots, characters, skill_gate, bpc_pool, blueprint_data=blueprint_data,
+                budget=budget, probability_floor=probability_floor, price_map=price_map or {},
+                stock_dropped=stock_dropped,
+            ))
+        assigned_actions.extend(self._idle_research(
+            top_level, emitted, assigned_actions, char_slots, characters, skill_gate, bpc_pool, now=now, charger=charger,
+        ))
 
         if fell_back:
             _reword_unused_research_claims(chain_plan.decisions, assigned_actions, fell_back)
@@ -859,6 +872,7 @@ class CharacterAssigner:
             },
             in_progress=in_progress, invention_source_index=sources,
             min_bpc=int(stock["min_bpc"]), min_invented=int(stock["min_invented"]), product_of=product_of.get,
+            include_non_sources=bool(stock.get("idle")),
         )
         # The T2 rows each T1 blueprint invents into: the fallback copy fee,
         # and the rank of a T1 without a row of its own.
@@ -884,6 +898,11 @@ class CharacterAssigner:
             reasons += [orow.get_invention_fee_unknown_reason(d.overview_row, "source_copy_job_cost_per_run") for d in deps]
             return None, None, f"copy fee unknown ({next((r for r in reasons if r), 'no reason recorded')})"
 
+        if stock.get("idle"):
+            # Idle copies: only BPOs of products built today (their own row, or a T2 row inventing from them).
+            built = {t for t, d in top.items() if d.decision == "build"}
+            gaps = [g for g in gaps if g.product_type_id in built
+                    or any(int(d.type_id) in built for d in dependants.get(g.blueprint_type_id) or [])]
         ranking = dict(top)
         for gap in gaps:
             deps = dependants.get(gap.blueprint_type_id)
@@ -900,7 +919,7 @@ class CharacterAssigner:
         for gap in _stock.rank_gaps(gaps, ranking):
             if not any(int(s.get("free_research", 0)) > 0 for s in char_slots.values()):
                 break
-            note = f"stock: {round(gap.have, 2):g} of {gap.want} BPCs"
+            note = f"{'idle stock' if stock.get('idle') else 'stock'}: {round(gap.have, 2):g} of {gap.want} BPCs"
             bp = gap.blueprint_type_id
             if gap.kind == "copy":
                 row, fee, fee_why = _copy_fee(bp, gap.product_type_id)
@@ -995,6 +1014,44 @@ class CharacterAssigner:
                 "CharacterAssigner: stock pass skipped %d gap(s), %s (e.g. blueprint(s) %s)",
                 len(bps), why, bps[:5],
             )
+        return out
+
+    def _idle_research(
+        self, top_level: list[ItemDecision], emitted: dict[int, list[AssignedAction]], planned: list[AssignedAction],
+        char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]], skill_gate: _SkillGate,
+        bpc_pool: dict[str, Any], *, now: datetime, charger: _BuildCharger | None,
+    ) -> list[AssignedAction]:
+        """ME / TE research ChainPlanner flagged idle (it pays back within
+        planner_idle_research_payback_days, not the normal limit) on the
+        research slots still free, best payback first; only on a BPO no job
+        of today uses, each charged like today's science jobs."""
+        used = {a.blueprint_item_id for a in planned if a.blueprint_item_id is not None}
+        used.update(bpc_pool.get("bpos") or ())
+        rows = sorted(
+            (d for d in top_level if (d.overview_row.get("idle_me_research") or d.overview_row.get("idle_te_research"))
+             # A row with normal research has its BPO in the lab already.
+             and not (d.overview_row.get("needs_me_research") or d.overview_row.get("needs_te_research"))),
+            key=lambda d: d.overview_row["idle_research_payback_days"])
+        out: list[AssignedAction] = []
+        for decision in rows:
+            if not any(int(s.get("free_research", 0)) > 0 for s in char_slots.values()):
+                break
+            row = decision.overview_row
+            item = row.get("idle_research_item_id")
+            if item in used or _research_bpo_in_use(decision, top_level, emitted):
+                continue
+            owner = self._owners(decision, bpc_pool).get(item)
+            actions = self._research_actions(
+                decision=decision, row={**row, "needs_me_research": row.get("idle_me_research"),
+                                        "needs_te_research": row.get("idle_te_research")},
+                char_slots=char_slots, characters=characters, now=now, skill_gate=skill_gate,
+                research_owners=[owner] if owner is not None else [], charger=charger,
+            )
+            for action in actions:
+                action.notes = f"{action.notes}; idle science: pays back in {row['idle_research_payback_days']:.0f} days"
+            if actions:
+                used.add(item)
+            out.extend(actions)
         return out
 
     def _charge_stock(self, action: AssignedAction, budget: WalletBudget | None, stock_dropped: dict[int, str]) -> bool:
@@ -2428,6 +2485,8 @@ def _research_bpo_in_use(
         return True
     claims = decision.overview_row.get("ledger_claims")
     mine = set(claims.get("research") or []) if isinstance(claims, dict) else set()
+    if row_item := decision.overview_row.get("idle_research_item_id"):   # idle research has no research claim
+        mine.add(row_item)
     for other in top_level:
         theirs = other.overview_row.get("ledger_claims")
         if other is decision or not emitted.get(id(other)) or not isinstance(theirs, dict):

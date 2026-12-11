@@ -162,6 +162,8 @@ class ChainPlanner:
         # None (no settings store): research is never weighed, as before.
         _payback = _adm(self._admin, "planner_research_payback_days")
         research_payback_days = None if _payback is None else float(_payback)
+        _idle = _adm(self._admin, "planner_idle_research_payback_days")
+        idle_payback_days = None if _idle is None else float(_idle)
 
         bpo_assets_by_type_id: dict[int, list] = phase1_data.get("bpo_assets_by_type_id", {})
         bpc_assets_by_type_id: dict[int, list] = phase1_data.get("bpc_assets_by_type_id", {})
@@ -277,6 +279,7 @@ class ChainPlanner:
                 bpo_opportunities=bpo_opportunities,
                 te_research_target=te_research_target,
                 research_payback_days=research_payback_days,
+                idle_payback_days=idle_payback_days,
                 busy_item_ids=busy_item_ids,
                 bpo_strong_buy_days=bpo_strong_buy_days,
                 bpo_consider_days=bpo_consider_days,
@@ -1123,6 +1126,7 @@ class ChainPlanner:
         busy_item_ids: set[int] = frozenset(),
         busy_blueprint_type_ids: set[int] | frozenset[int] = frozenset(),
         research_payback_days: float | None = None,
+        idle_payback_days: float | None = None,
     ) -> dict[str, Any] | None:
         """Plan T1 chain: BPO path, ME/TE research, or BPC/shopping fallback.
 
@@ -1217,6 +1221,8 @@ class ChainPlanner:
                     if payback is not None and payback[0] > research_payback_days:
                         _append_reason(decision, f"no ME research: pays back in {payback[0]:.0f} days "
                                                  f"(max {research_payback_days:g})")
+                        _flag_idle_research(decision.overview_row, "me", current_me, optimal_me, payback[0],
+                                            idle_payback_days, subject)
                         current_me = None
                     elif payback is not None:
                         lost_days = payback[1]
@@ -1226,6 +1232,8 @@ class ChainPlanner:
                     if payback is not None and payback[0] > research_payback_days:
                         _append_reason(decision, f"no TE research: pays back in {payback[0]:.0f} days "
                                                  f"(max {research_payback_days:g})")
+                        _flag_idle_research(decision.overview_row, "te", current_te, optimal_te, payback[0],
+                                            idle_payback_days, subject)
                         current_te = None
             if current_me is not None and optimal_me is not None and current_me < optimal_me:
                 decision.overview_row["needs_me_research"] = True
@@ -2649,6 +2657,21 @@ def _research_label(row: dict[str, Any]) -> str | None:
     if me and te:
         return "ME and TE research"
     return "ME research" if me else ("TE research" if te else None)
+
+
+def _flag_idle_research(
+    row: dict[str, Any], kind: str, current: int, target: int, payback_days: float,
+    idle_payback_days: float | None, subject: Any,
+) -> None:
+    """Research too slow for today's payback rule but within the idle limit:
+    flagged `idle_<kind>_research` with the same targets, for research slots
+    that stay free (CharacterAssigner's idle research fill)."""
+    if idle_payback_days is None or payback_days > idle_payback_days:
+        return
+    row[f"idle_{kind}_research"] = True
+    row[f"{kind}_research_target"], row[f"{kind}_current"] = target, current
+    row["idle_research_payback_days"] = min(payback_days, row.get("idle_research_payback_days", math.inf))
+    row["idle_research_item_id"] = research_first.item_id(subject)
 
 
 def _research_payback(
