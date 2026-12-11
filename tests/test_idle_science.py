@@ -141,3 +141,50 @@ def test_no_idle_pass_without_free_research_slots():
     })
     actions = _assign(plan, [A._copier()], _stock(bpos), jobs=_research_busy(COPIER, 2))
     assert [a for a in actions if a.action_type == "copy"] == []
+
+
+# --- Decision B: no idle research on a BPO whose product fell out for money ---
+
+class _MoneyAdmin(_PaybackAdmin):
+    def __init__(self, cap_pct=None):
+        self._cap = cap_pct
+
+    def get(self, section, key, default=None):
+        if key == "planner_max_product_capital_pct":
+            return self._cap
+        if key == "planner_science_budget_pct":
+            return 0.0
+        return super().get(section, key, default)
+
+
+def _money_run(balance, *, cap_pct=None, jobs=()):
+    """The 50-day row, 100 ISK of materials a run (1,000 units at 1 ISK, 10 runs)."""
+    from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
+    plan, decision = _research_plan(200)
+    actions = CharacterAssigner().assign(
+        plan, list(jobs), _Chars([_researcher()]), _MoneyAdmin(cap_pct), {34: {"vwap_5d": 1.0}},
+        blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=balance, reserve_pct=0))
+    return decision, [a.action_type for a in actions]
+
+
+def test_a_row_dropped_by_the_wallet_gets_no_idle_research():
+    decision, kinds = _money_run(50)
+    assert "not built today: wallet (50 ISK left, 1 run needs 100)" in decision.decision_reason
+    assert kinds == []
+
+
+def test_a_row_dropped_as_a_sliver_gets_no_idle_research():
+    decision, kinds = _money_run(150)
+    assert "under a quarter of the batch" in decision.decision_reason
+    assert kinds == []
+
+
+def test_a_row_dropped_by_the_product_cap_gets_no_idle_research():
+    decision, kinds = _money_run(10_000, cap_pct=0.1)
+    assert "not built today: product capital cap" in decision.decision_reason
+    assert kinds == []
+
+
+def test_a_row_without_a_manufacturing_slot_still_gets_idle_research():
+    _decision, kinds = _money_run(10_000, jobs=_MFG_BUSY)
+    assert kinds == ["me_research"]

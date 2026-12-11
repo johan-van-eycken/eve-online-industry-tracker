@@ -1040,6 +1040,9 @@ class CharacterAssigner:
             item = row.get("idle_research_item_id")
             if item in used or _research_bpo_in_use(decision, top_level, emitted):
                 continue
+            # Dropped for money today: its BPO builds again once the wallet allows, not after weeks in the lab.
+            if charger is not None and int(decision.type_id) in charger.money_dropped:
+                continue
             owner = self._owners(decision, bpc_pool).get(item)
             actions = self._research_actions(
                 decision=decision, row={**row, "needs_me_research": row.get("idle_me_research"),
@@ -3511,6 +3514,9 @@ class _BuildCharger:
         self.science_drops: list[dict[str, Any]] = []
         #: A build was dropped or cut for money (free_slots_after's manufacturing reason).
         self.wallet_limited = False
+        #: {parent type_id} whose job was dropped for money (wallet, wallet
+        #: charge unknown, sliver, product cap): no idle research on its BPO.
+        self.money_dropped: set[int] = set()
         #: The most one product's jobs (first and extra) may take from the
         #: wallet (planner_max_product_capital_pct of the budget); None: no cap.
         self.product_cap: float | None = None
@@ -3694,6 +3700,8 @@ class _BuildCharger:
                 self.wallet_limited = True
             logger.info("CharacterAssigner: type_id=%s not built today: %s", decision.type_id, why)
             _append_reason(decision, f"not built today: {why}")
+            if not partial:   # a parallel job's BPC remnant is no money drop
+                self.money_dropped.add(parent_type_id)
             return False
         next_cost = cost_of(cut_to + 1) if cut_to < target else None
         at_cut = cost_of(cut_to) if next_cost is not None else None
