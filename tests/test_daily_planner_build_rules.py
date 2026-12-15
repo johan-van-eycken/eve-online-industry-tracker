@@ -5,7 +5,7 @@ import dataclasses
 
 import pytest
 
-from test_daily_planner_decisions import _make_admin, _make_overview_row, _make_pipeline, _make_scored
+from test_daily_planner_decisions import _admin_with, _make_admin, _make_overview_row, _make_pipeline, _make_scored
 
 from eve_online_industry_tracker.application.daily_planner.item_decision_engine import (
     ItemDecisionEngine,
@@ -13,9 +13,10 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
 )
 
 
-def _decide(scored=None, pipeline=None, row=None, **kw):
+def _decide(scored=None, pipeline=None, row=None, admin=None, **kw):
     return ItemDecisionEngine().decide(
-        scored or _make_scored(), pipeline or _make_pipeline(), row or _make_overview_row(), _make_admin(), **kw,
+        scored or _make_scored(), pipeline or _make_pipeline(), row or _make_overview_row(), admin or _make_admin(),
+        **kw,
     )
 
 
@@ -46,7 +47,8 @@ def test_market_full_is_watched():
 
 def test_build_ranks_by_capital_return():
     scored = dataclasses.replace(_make_scored(), absolute_profit_per_batch=20_000_000)
-    d = _decide(scored, _make_pipeline(total_pipeline_days=0.0, velocity=10.0))
+    d = _decide(scored, _make_pipeline(total_pipeline_days=0.0, velocity=10.0),
+                admin=_admin_with(planner_min_capital_return_pct_per_day=0.5))
     assert d.decision == "build"
     assert d.market_cap_runs == 30
     assert d.expected_days_to_sell == pytest.approx(30)

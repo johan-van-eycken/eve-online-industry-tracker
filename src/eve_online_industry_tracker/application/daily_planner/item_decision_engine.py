@@ -11,7 +11,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from eve_online_industry_tracker.application.daily_planner.admin_setting import planner_setting as _adm
+from eve_online_industry_tracker.application.daily_planner.admin_setting import planner_setting as _adm, schema_default
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.daily_planner.models import (
     ItemDecision,
@@ -315,6 +315,12 @@ class ItemDecisionEngine:
         if crpd <= 0:
             return _result("skip", "not built: no return on capital at the recent sale price "
                                    f"({100 * crpd:.2f}%/day){time_note}")
+        min_crpd = _adm(admin_settings, "planner_min_capital_return_pct_per_day")
+        min_crpd = float(schema_default("daily_planner", "planner_min_capital_return_pct_per_day")
+                         if min_crpd is None else min_crpd)
+        if 100 * crpd < min_crpd:
+            return _result("skip", f"not built: {100 * crpd:.2f}%/day on capital below the minimum of "
+                                   f"{min_crpd:g}%/day ({expected_days:.0f} days to sell){time_note}")
         return _result(
             "build",
             f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell{build_days}, "

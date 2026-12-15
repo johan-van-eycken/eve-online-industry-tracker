@@ -460,6 +460,17 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Maximum expected days to sell",
                 "help": "A batch is capped so pipeline plus batch sell within this many days; no room left means watch.",
             },
+            "planner_min_capital_return_pct_per_day": {
+                "type": "float",
+                "default": 1.0,
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.1,
+                "format": "%.1f",
+                "label": "Minimum return on capital (% per day)",
+                "help": "A build whose profit per day of build and sell time is below this share of its capital "
+                        "is not built; 0 turns the rule off.",
+            },
             "planner_max_market_share_pct": {
                 "type": "float",
                 "default": 5.0,
