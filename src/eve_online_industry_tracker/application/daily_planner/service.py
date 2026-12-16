@@ -1670,9 +1670,13 @@ class DailyPlannerService:
             # Every invention input the row's invent action buys (datacores,
             # decryptor): the market depth table holds none of them, and a
             # source blueprint whose BPO is not owned is not in blueprint_data.
-            for line in orow.get_own_expected_invention_inputs(row):
-                if int(line.get("type_id") or 0) > 0:
-                    type_ids.add(int(line["type_id"]))
+            # Nested sub-builds' inputs and the later-batch plan's too: material_reprice re-prices them all.
+            mj = orow.get_manufacturing_job(row)
+            plan = orow.get_invention_bpc_plan(row) or {}
+            for lines in (mj.get("expected_invention_materials"), plan.get("per_attempt_materials")):
+                for line in (lines.values() if isinstance(lines, dict) else []):
+                    if isinstance(line, dict) and int(line.get("type_id") or 0) > 0:
+                        type_ids.add(int(line["type_id"]))
             type_ids.update((orow.get_batch_materials(row) or {}).keys())
         missing = sorted(t for t in type_ids if not _has_depth_price(market_depth.get(t)))
         if not missing:

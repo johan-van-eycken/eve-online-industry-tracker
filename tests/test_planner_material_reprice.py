@@ -182,3 +182,17 @@ def test_aggregated_take_and_buy_legs_keep_the_buy_price():
     assert line["buy_unit_price"] == pytest.approx(28_000_000.0)
     (only_buy,) = IndustryService._aggregate_material_entries([dict(buy)])
     assert only_buy["buy_unit_price"] == pytest.approx(28_000_000.0)
+
+
+def test_later_batch_invention_inputs_are_repriced():
+    row = _row(t1_price=37_800_000.0)
+    plan = {"per_attempt_materials": {str(DATACORE): {"type_id": DATACORE, "quantity": 2, "unit_price": 100_000.0,
+                                                       "line_total": 200_000.0}}}
+    row["manufacturing_job"]["invention_bpc_plan"] = plan
+    cost = row["manufacturing_job"]["total_cost"]
+    reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0), PART: _price(spot=18_000.0),
+                                      DATACORE: _price(spot=140_000.0)})
+    line = row["manufacturing_job"]["invention_bpc_plan"]["per_attempt_materials"][str(DATACORE)]
+    assert (line["unit_price"], line["line_total"]) == (140_000.0, 280_000.0)
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(cost)  # later batches are not this batch's cost
+    assert plan["per_attempt_materials"][str(DATACORE)]["unit_price"] == 100_000.0  # the cache keeps its own

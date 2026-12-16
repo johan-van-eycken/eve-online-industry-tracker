@@ -52,6 +52,24 @@ def _reprice_lines(lines: dict, price_map: dict[int, Any], *, bought_key: str | 
     return delta, prices
 
 
+def _reprice_later_batch_plan(mj: dict[str, Any], price_map: dict[int, Any]) -> None:
+    """The later-batch invention plan's per-attempt inputs (all bought) at the planner price, on a copy:
+    assigned_invention prices later batches from their line_total. Not part of this batch's cost."""
+    plan = mj.get("invention_bpc_plan")
+    lines = plan.get("per_attempt_materials") if isinstance(plan, dict) else None
+    if not isinstance(lines, dict):
+        return
+    copied = {key: dict(line) if isinstance(line, dict) else line for key, line in lines.items()}
+    for line in copied.values():
+        if not isinstance(line, dict):
+            continue
+        price, _ = price_map_unit_price(price_map.get(int(line.get("type_id") or 0)))
+        quantity = orow._as_optional_float(line.get("quantity"))
+        if price is not None and quantity is not None:
+            line["unit_price"], line["line_total"] = price, price * quantity
+    mj["invention_bpc_plan"] = {**plan, "per_attempt_materials": copied}
+
+
 def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, Any]) -> None:
     """Every row's bought materials and expected invention inputs at
     price_map_unit_price (the shopping list's price), in place, with cost,
@@ -90,6 +108,7 @@ def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, A
             if inv_delta and orow._as_optional_float(mj.get("invention_material_cost")) is not None:
                 mj["invention_material_cost"] = float(mj["invention_material_cost"]) + inv_delta
             delta += inv_delta
+        _reprice_later_batch_plan(mj, price_map)
         if unpriced:
             mj["overview_priced_inputs"] = list(dict.fromkeys(unpriced))
             missing.update(unpriced)
