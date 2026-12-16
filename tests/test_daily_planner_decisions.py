@@ -296,3 +296,16 @@ def test_a_zero_minimum_turns_the_capital_return_gate_off():
         _make_scored(absolute_profit=3_000_000), pipeline, _make_overview_row(),
         _admin_with(planner_min_capital_return_pct_per_day=0.0))
     assert decision.decision == "build", decision.decision_reason
+
+
+def test_build_reason_names_inputs_at_the_overview_price():
+    """An input the planner could not price kept the overview price: the build says so."""
+    pipeline = _make_pipeline(total_pipeline_days=1.0, price_trend_7d=0.0)
+    row = _make_overview_row()
+    row["manufacturing_job"]["overview_priced_inputs"] = ["Heavy Entropic Disintegrator I"]
+    decision = ItemDecisionEngine().decide(
+        _make_scored(adjusted_score=10_000_000, absolute_profit=50_000_000), pipeline, row,
+        _admin_with(planner_min_capital_return_pct_per_day=0.0))
+    assert decision.decision == "build", decision.decision_reason
+    assert decision.decision_reason.endswith(
+        "; inputs at the overview price (no hub price): Heavy Entropic Disintegrator I")

@@ -321,8 +321,11 @@ class ItemDecisionEngine:
         if 100 * crpd < min_crpd:
             return _result("skip", f"not built: {100 * crpd:.2f}%/day on capital below the minimum of "
                                    f"{min_crpd:g}%/day ({expected_days:.0f} days to sell){time_note}")
+        overview_priced = orow.get_manufacturing_job(overview_row).get("overview_priced_inputs")
+        price_note = (f"; inputs at the overview price (no hub price): {', '.join(overview_priced)}"
+                      if overview_priced else "")
         return _result(
             "build",
             f"margin {scored.margin_pct:.1f}%, {expected_days:.0f} days to sell{build_days}, "
-            f"{100 * crpd:.2f}%/day on capital{time_note}",
+            f"{100 * crpd:.2f}%/day on capital{time_note}{price_note}",
         )

@@ -485,3 +485,35 @@ def test_a_zero_vwap_falls_through_to_the_spot_price():
     from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import ShoppingListBuilder
 
     assert ShoppingListBuilder()._get_price(34, {34: SimpleNamespace(vwap_5d=0.0, spot_sell_price=5.0)}) == (5.0, False)
+
+
+def test_phase1_input_rows_carry_the_planner_material_price(session_provider, planner_repo, tmp_path):
+    # The overview priced the bought input at 28, the planner's hub price is 40 (plan 69).
+    admin = AdminSettingsManager(file_path=str(tmp_path / "admin.json"))
+    line = {"type_id": 7778, "type_name": "Component", "quantity": 10, "take_quantity": 0, "buy_quantity": 10,
+            "unit_price": 28.0, "line_total": 280.0}
+    cached = {**GOOD_ROW, "net_proceeds": 1_000.0, "manufacturing_job": {
+        "runs": 20, "time_seconds": 3600, "material_cost": 280.0, "total_cost": 300.0, "total_job_cost": 20.0,
+        "procurement_materials": {"7778": line}, "materials": {"7778": dict(line)}}}
+
+    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
+        return {int(t): {"unit_price": 40.0} for t in type_ids if int(t) == 7778}
+
+    svc = DailyPlannerService(
+        industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [dict(cached)]),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        characters_service=SimpleNamespace(list_characters=lambda: []),
+        sales_history_service=SimpleNamespace(),
+        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        repo=planner_repo, admin_settings=admin, session_provider=session_provider,
+    )
+    svc._get_blueprint_data = lambda rows, extra_blueprint_type_ids=(): {}
+
+    phase1 = svc._phase_1_collect()
+
+    (row,) = phase1["input_rows"]
+    assert row.raw["manufacturing_job"]["total_cost"] == pytest.approx(420.0)
+    assert row.material_cost_per_unit == pytest.approx(400.0 / GOOD_ROW["quantity"])
+    assert row.profit_amount == pytest.approx(580.0)
+    assert phase1["overview_rows"][0] is row.raw
+    assert cached["manufacturing_job"]["total_cost"] == pytest.approx(300.0)

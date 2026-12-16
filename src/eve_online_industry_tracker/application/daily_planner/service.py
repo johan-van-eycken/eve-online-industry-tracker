@@ -38,6 +38,7 @@ from eve_online_industry_tracker.application.daily_planner.input_row import (
     dedupe_by_type_id,
 )
 from eve_online_industry_tracker.application.daily_planner.item_decision_engine import ItemDecisionEngine
+from eve_online_industry_tracker.application.daily_planner.material_reprice import reprice_at_planner_prices
 from eve_online_industry_tracker.application.daily_planner.learning_weights import (
     read_weight,
     weight_warnings_once_per_compute,
@@ -840,6 +841,11 @@ class DailyPlannerService:
         # the raw depth rows for scoring, velocity, the snapshot hash and
         # freshness, which read its other fields.
         price_map = _merge_price_sources(market_depth, material_prices)
+        # Decide on what the buy actions pay: the overview's material prices can come from another
+        # source (plan 69). The variant rows are the same dicts, so they are re-priced too.
+        with _ComputeStep(self, "re-pricing materials at the planner's prices"):
+            reprice_at_planner_prices(all_overview_rows, price_map)
+            input_rows = [PlannerInputRow.from_overview(row, meta_groups=self._meta_resolver) for row in overview_rows]
 
         buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
 
