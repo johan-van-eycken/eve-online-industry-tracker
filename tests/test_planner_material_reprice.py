@@ -234,7 +234,7 @@ PRICES = {TRIT: {"spot_sell_price": 5.0}, COMPONENT: {"spot_sell_price": 1000.0}
 
 def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: False)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: False)
     mj = row["manufacturing_job"]
     assert mj["procurement_materials"][str(TRIT)]["quantity"] == 5
     assert mj["procurement_materials"][str(TRIT)]["line_total"] == pytest.approx(25.0)
@@ -249,7 +249,7 @@ def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
 
 def test_a_sub_build_the_planner_can_do_stays_built():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: bp == 9300)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: bp == 9300)
     assert row["manufacturing_job"]["total_cost"] == pytest.approx(88.0)
     assert str(COMPONENT) not in row["manufacturing_job"]["procurement_materials"]
 
@@ -258,7 +258,7 @@ def test_a_bought_sub_build_drops_its_invention_inputs():
     invention = {f"{DATACORE}@9300": {"type_id": DATACORE, "type_name": "Datacore", "quantity": 0.5,
                                       "invented_blueprint_type_id": 9300, "unit_price": 100.0, "line_total": 50.0}}
     row = _parent_with_sub_build(invention)
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: False)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: False)
     mj = row["manufacturing_job"]
     assert mj["expected_invention_materials"] == {}
     assert mj["invention_material_cost"] == pytest.approx(0.0)
@@ -267,7 +267,7 @@ def test_a_bought_sub_build_drops_its_invention_inputs():
 
 def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], {TRIT: {"spot_sell_price": 5.0}}, can_sub_build=lambda bp: False)
+    reprice_at_planner_prices([row], {TRIT: {"spot_sell_price": 5.0}}, can_sub_build=lambda bp, t: False)
     mj = row["manufacturing_job"]
     assert mj["total_cost"] == pytest.approx(88.0)
     assert mj["overview_priced_inputs"] == ["Component"]
@@ -275,6 +275,56 @@ def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
 
 def test_the_cached_sub_build_row_is_not_changed():
     cached = _parent_with_sub_build()
-    reprice_at_planner_prices([dict(cached)], PRICES, can_sub_build=lambda bp: False)
+    reprice_at_planner_prices([dict(cached)], PRICES, can_sub_build=lambda bp, t: False)
     assert cached["manufacturing_job"]["procurement_materials"][str(TRIT)]["quantity"] == 15
     assert cached["manufacturing_job"]["total_job_cost"] == 13.0
+
+
+def _swap(row, prices=PRICES):
+    reprice_at_planner_prices([row], prices, can_sub_build=lambda bp, t: False)
+    return row["manufacturing_job"]
+
+
+def test_a_buy_only_leaf_leaves_no_phantom_bought_units():
+    # The parent takes 100 Tritanium from stock, the child bought 50 (a buy leg: no take/buy keys).
+    row = _parent_with_sub_build()
+    mj = row["manufacturing_job"]
+    mj["procurement_materials"][str(TRIT)].update(quantity=150, take_quantity=100, buy_quantity=50,
+                                                  unit_price=(100 * 1.0 + 50 * 5.0) / 150, line_total=350.0)
+    mj["recursive_activity_breakdown"][f"manufacturing:{COMPONENT}"]["leaf_materials"] = [
+        {"type_id": TRIT, "quantity": 50, "take_quantity": None, "buy_quantity": None, "line_total": 250.0}]
+    mj["material_cost"], mj["total_cost"] = 350.0, 363.0
+    line = _swap(row)["procurement_materials"][str(TRIT)]
+    assert (line["quantity"], line["take_quantity"], line["buy_quantity"]) == (100, 100, 0)
+    assert line["line_total"] == pytest.approx(100.0)
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(100.0 + 1000.0 + 10.0)
+
+
+def test_a_component_partly_bought_already_is_bought_whole_at_the_planner_price():
+    # The owned BPC covered 1 of 3; the overview bought the other 2 at 900 (a buy line without buy_quantity).
+    row = _parent_with_sub_build()
+    mj = row["manufacturing_job"]
+    mj["procurement_materials"][str(COMPONENT)] = {"type_id": COMPONENT, "type_name": "Component", "quantity": 2,
+                                                   "unit_price": 900.0, "buy_unit_price": 900.0, "line_total": 1800.0}
+    mj["material_cost"], mj["total_cost"] = 75.0 + 1800.0, 88.0 + 1800.0
+    line = _swap(row)["procurement_materials"][str(COMPONENT)]
+    assert (line["quantity"], line["buy_quantity"]) == (3, 3)
+    assert line["line_total"] == pytest.approx(3000.0)
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(25.0 + 3000.0 + 10.0)
+
+
+def test_a_leaf_without_a_line_total_takes_out_its_cost():
+    row = _parent_with_sub_build()
+    row["manufacturing_job"]["recursive_activity_breakdown"][f"manufacturing:{COMPONENT}"]["leaf_materials"][0][
+        "line_total"] = None
+    assert _swap(row)["total_cost"] == pytest.approx(1035.0)
+
+
+def test_a_bought_sub_build_takes_its_time_out():
+    row = _parent_with_sub_build()
+    mj = row["manufacturing_job"]
+    mj["recursive_activity_breakdown"][f"manufacturing:{COMPONENT}"]["time_seconds"] = 1800
+    mj.update(elapsed_time_seconds=3600, preparation_time_seconds=1800, manufacturing_time_seconds=1800)
+    mj = _swap(row)
+    assert (mj["time_seconds"], mj["elapsed_time_seconds"], mj["preparation_time_seconds"]) == (1800, 1800, 0)
+    assert row["isk_per_hour"] == pytest.approx(965.0 / 0.5)

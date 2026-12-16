@@ -2491,7 +2491,6 @@ class IndustryService(
                     # What the parent's lines hold for this sub-build: the Daily Planner swaps it for a
                     # purchase when it cannot build it (material_reprice).
                     "blueprint_type_id": child_plan.get("blueprint_type_id"),
-                    "build_total_cost": build_total_cost,
                     "leaf_materials": [
                         {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total")}
                         for entry in (child_plan.get("leaf_materials") or []) if isinstance(entry, dict)

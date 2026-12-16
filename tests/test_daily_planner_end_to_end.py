@@ -523,7 +523,7 @@ def _sub_build_row():
     trit = {"type_id": 34, "type_name": "Tritanium", "quantity": 10, "take_quantity": 0, "buy_quantity": 10,
             "unit_price": 4.0, "buy_unit_price": 4.0, "line_total": 40.0}
     child = {"type_id": 7778, "type_name": "Component", "quantity": 10, "blueprint_type_id": 7777, "job_cost": 0.0,
-             "build_total_cost": 40.0, "recommended_action": "build", "invention_materials": [],
+             "recommended_action": "build", "invention_materials": [],
              "leaf_materials": [{"type_id": 34, "quantity": 10, "take_quantity": 0, "buy_quantity": 10, "line_total": 40.0}]}
     return {**GOOD_ROW, "net_proceeds": 100_000.0, "manufacturing_job": {
         "runs": 20, "time_seconds": 3600, "material_cost": 40.0, "total_cost": 40.0, "total_job_cost": 0.0,
@@ -556,3 +556,13 @@ def test_phase1_buys_a_sub_build_without_a_free_corp_bpo(session_provider, plann
 
     (row,) = phase1["input_rows"]
     assert row.raw["manufacturing_job"]["total_cost"] == pytest.approx(expected_cost)
+
+
+def test_a_component_that_is_an_overview_row_counts_as_bought():
+    # ChainPlanner never sub-builds a component that is a top-level build itself; phase 1 cannot know
+    # today's builds yet, so a component with its own overview row is costed as bought.
+    bpo = SimpleNamespace(type_id=7777, item_id=77)
+    free = DailyPlannerService._corp_bpo_free({7777: [bpo]}, set(), top_level_type_ids={7778})
+    assert free(7777, 7779) is True
+    assert free(7777, 7778) is False
+    assert DailyPlannerService._corp_bpo_free({7777: [bpo]}, {77}, top_level_type_ids=set())(7777, 7779) is False

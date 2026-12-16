@@ -1337,7 +1337,6 @@ def test_a_component_with_an_owned_blueprint_is_still_built(monkeypatch, owned) 
     assert child["blueprint_type_id"] == 9300
     (leaf,) = child["leaf_materials"]
     assert (leaf["type_id"], leaf["quantity"], leaf["line_total"]) == (34, 10, pytest.approx(50.0))
-    assert child["build_total_cost"] == pytest.approx(50.0 + float(child["job_cost"] or 0.0))
     assert child["invention_materials"] == []
 
 
