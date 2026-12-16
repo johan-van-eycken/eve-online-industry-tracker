@@ -42,6 +42,60 @@ if TYPE_CHECKING:
 logger = logging.getLogger("eve_online_industry_tracker.application.industry.service")
 
 
+def apply_profit_metrics(row: dict[str, Any]) -> None:
+    """Profit, margin, ISK/h and effective ISK/h of one row from its net
+    proceeds and manufacturing_job.total_cost, in place. Shared by the
+    overview and the Daily Planner's re-pricing (material_reprice)."""
+    manufacturing_job = row.get("manufacturing_job") or {}
+    if not isinstance(manufacturing_job, dict):
+        return
+
+    net_proceeds = orow._as_optional_float(row.get("net_proceeds"))
+    total_cost = orow._as_optional_float(manufacturing_job.get("total_cost"))
+    time_seconds = orow._as_optional_float(manufacturing_job.get("time_seconds"))
+
+    profit_amount = None
+    margin_fraction = None
+    isk_per_hour = None
+
+    if net_proceeds is not None and total_cost is not None:
+        profit_amount = float(net_proceeds) - float(total_cost)
+        if net_proceeds > 0:
+            margin_fraction = float(profit_amount) / float(net_proceeds)
+
+    if profit_amount is not None and time_seconds is not None and time_seconds > 0:
+        isk_per_hour = float(profit_amount) / (float(time_seconds) / 3600.0)
+
+    vol_7d_avg = orow._as_optional_float(row.get("region_daily_volume_7d_avg")) or 0
+    runs_val = int(manufacturing_job.get("runs") or 1)
+    qty_per_run_val = int(manufacturing_job.get("product_quantity_per_run") or 1)
+    total_units_val = runs_val * qty_per_run_val
+    if total_units_val > 0 and vol_7d_avg > 0:
+        selling_time_seconds = (total_units_val / vol_7d_avg) * 86400.0
+    else:
+        selling_time_seconds = 0.0
+    total_time_seconds = (time_seconds or 0) + selling_time_seconds
+    if profit_amount is not None and total_time_seconds > 0:
+        isk_per_hour_effective: float | None = profit_amount / (total_time_seconds / 3600.0)
+    else:
+        isk_per_hour_effective = None
+
+    # A cost that leaves unknown job fees out
+    # makes profit, margin and ISK/h upper bounds (orow.get_profit_upper_bound_reason).
+    upper_bound = bool(manufacturing_job.get("job_fee_unknown_reasons"))
+    manufacturing_job["profit_is_upper_bound"] = upper_bound
+    row["profit_is_upper_bound"] = upper_bound
+    manufacturing_job["profit_amount"] = profit_amount
+    manufacturing_job["profit_margin_fraction"] = margin_fraction
+    manufacturing_job["isk_per_hour"] = isk_per_hour
+    manufacturing_job["isk_per_hour_effective"] = isk_per_hour_effective
+
+    row["profit_amount"] = profit_amount
+    row["profit_margin_fraction"] = margin_fraction
+    row["isk_per_hour"] = isk_per_hour
+    row["isk_per_hour_effective"] = isk_per_hour_effective
+
+
 class MarketEnrichmentMixin:
     _SKILL_ID_ACCOUNTING = 16622
     _SKILL_ID_BROKER_RELATIONS = 3446
@@ -1014,61 +1068,9 @@ class MarketEnrichmentMixin:
         return product_rows
 
     def _enrich_product_rows_with_profit_metrics(self, product_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not product_rows:
-            return product_rows
-
-        for row in product_rows:
-            if not isinstance(row, dict):
-                continue
-            manufacturing_job = row.get("manufacturing_job") or {}
-            if not isinstance(manufacturing_job, dict):
-                continue
-
-            net_proceeds = self._as_float(row.get("net_proceeds"))
-            total_cost = self._as_float(manufacturing_job.get("total_cost"))
-            time_seconds = self._as_float(manufacturing_job.get("time_seconds"))
-
-            profit_amount = None
-            margin_fraction = None
-            isk_per_hour = None
-
-            if net_proceeds is not None and total_cost is not None:
-                profit_amount = float(net_proceeds) - float(total_cost)
-                if net_proceeds > 0:
-                    margin_fraction = float(profit_amount) / float(net_proceeds)
-
-            if profit_amount is not None and time_seconds is not None and time_seconds > 0:
-                isk_per_hour = float(profit_amount) / (float(time_seconds) / 3600.0)
-
-            vol_7d_avg = self._as_float(row.get("region_daily_volume_7d_avg")) or 0
-            runs_val = int(manufacturing_job.get("runs") or 1)
-            qty_per_run_val = int(manufacturing_job.get("product_quantity_per_run") or 1)
-            total_units_val = runs_val * qty_per_run_val
-            if total_units_val > 0 and vol_7d_avg > 0:
-                selling_time_seconds = (total_units_val / vol_7d_avg) * 86400.0
-            else:
-                selling_time_seconds = 0.0
-            total_time_seconds = (time_seconds or 0) + selling_time_seconds
-            if profit_amount is not None and total_time_seconds > 0:
-                isk_per_hour_effective: float | None = profit_amount / (total_time_seconds / 3600.0)
-            else:
-                isk_per_hour_effective = None
-
-            # A cost that leaves unknown job fees out
-            # makes profit, margin and ISK/h upper bounds (orow.get_profit_upper_bound_reason).
-            upper_bound = bool(manufacturing_job.get("job_fee_unknown_reasons"))
-            manufacturing_job["profit_is_upper_bound"] = upper_bound
-            row["profit_is_upper_bound"] = upper_bound
-            manufacturing_job["profit_amount"] = profit_amount
-            manufacturing_job["profit_margin_fraction"] = margin_fraction
-            manufacturing_job["isk_per_hour"] = isk_per_hour
-            manufacturing_job["isk_per_hour_effective"] = isk_per_hour_effective
-
-            row["profit_amount"] = profit_amount
-            row["profit_margin_fraction"] = margin_fraction
-            row["isk_per_hour"] = isk_per_hour
-            row["isk_per_hour_effective"] = isk_per_hour_effective
-
+        for row in product_rows or []:
+            if isinstance(row, dict):
+                apply_profit_metrics(row)
         return product_rows
 
     def _score_inventory_allocation_priority(self, product_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

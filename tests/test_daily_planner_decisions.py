@@ -179,7 +179,8 @@ class TestItemDecisionEngine:
         """absolute_profit below the old batch-profit threshold no longer gates."""
         pipeline = _make_pipeline(total_pipeline_days=1.0, price_trend_7d=0.0)
         scored = _make_scored(adjusted_score=10_000_000, absolute_profit=5_000_000)
-        decision = self.engine.decide(scored, pipeline, _make_overview_row(), _make_admin(min_profit=20_000_000))
+        decision = self.engine.decide(scored, pipeline, _make_overview_row(),
+                                      _admin_with(planner_min_capital_return_pct_per_day=0.0))
         assert decision.decision == "build", decision.decision_reason
 
     def test_pause_on_trend_below_minus_8(self):
@@ -261,3 +262,50 @@ def test_the_decision_carries_the_pipelines_velocity_unknown_reason():
             admin_settings=_make_admin(),
         )
         assert decision.velocity_unknown_reason == reason
+
+
+def _admin_with(**extra):
+    admin = _make_admin()
+    base = admin.get.side_effect
+    admin.get.side_effect = lambda section, key: extra[key] if key in extra else base(section, key)
+    return admin
+
+
+def test_a_build_below_the_minimum_capital_return_is_skipped():
+    """Ice Harvester I, plan 68: 0.50%/day tied 197M for 31 days. 30 runs, 100M, 3M profit, 30 days to sell:
+    3% over 31 days, about 0.1%/day."""
+    pipeline = _make_pipeline(total_pipeline_days=27.0, velocity=10.0)
+    decision = ItemDecisionEngine().decide(
+        _make_scored(absolute_profit=3_000_000), pipeline, _make_overview_row(),
+        _admin_with(planner_min_capital_return_pct_per_day=1.0))
+    assert decision.decision == "skip", decision.decision_reason
+    assert "%/day on capital below the minimum of 1%/day" in decision.decision_reason
+
+
+def test_the_minimum_capital_return_defaults_to_one_percent_a_day():
+    """Without a stored value the schema default applies."""
+    pipeline = _make_pipeline(total_pipeline_days=27.0, velocity=10.0)
+    decision = ItemDecisionEngine().decide(
+        _make_scored(absolute_profit=3_000_000), pipeline, _make_overview_row(), _make_admin())
+    assert decision.decision == "skip", decision.decision_reason
+
+
+def test_a_zero_minimum_turns_the_capital_return_gate_off():
+    pipeline = _make_pipeline(total_pipeline_days=27.0, velocity=10.0)
+    decision = ItemDecisionEngine().decide(
+        _make_scored(absolute_profit=3_000_000), pipeline, _make_overview_row(),
+        _admin_with(planner_min_capital_return_pct_per_day=0.0))
+    assert decision.decision == "build", decision.decision_reason
+
+
+def test_build_reason_names_inputs_at_the_overview_price():
+    """An input the planner could not price kept the overview price: the build says so."""
+    pipeline = _make_pipeline(total_pipeline_days=1.0, price_trend_7d=0.0)
+    row = _make_overview_row()
+    row["manufacturing_job"]["overview_priced_inputs"] = ["Heavy Entropic Disintegrator I"]
+    decision = ItemDecisionEngine().decide(
+        _make_scored(adjusted_score=10_000_000, absolute_profit=50_000_000), pipeline, row,
+        _admin_with(planner_min_capital_return_pct_per_day=0.0))
+    assert decision.decision == "build", decision.decision_reason
+    assert decision.decision_reason.endswith(
+        "; inputs at the overview price (no hub price): Heavy Entropic Disintegrator I")

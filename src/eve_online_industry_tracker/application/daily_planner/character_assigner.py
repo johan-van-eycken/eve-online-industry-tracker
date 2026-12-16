@@ -21,6 +21,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
+from collections.abc import Callable
 from typing import Any
 
 from eve_online_industry_tracker.application.daily_planner.values import attr as _job_attr, utc_now as _now
@@ -49,6 +50,8 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
     batch_fraction as _batch_fraction,
     check_deadlines,
     day_sized_runs,
+    exit_at,
+    profit_at,
     slot_day_profit as _slot_day_profit,
 )
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction, ItemDecision
@@ -104,6 +107,9 @@ from eve_online_industry_tracker.domain.industry_activities import (  # noqa: E4
 # Fallback inventor ranking for a row without the producer's invention skills.
 SCIENCE_SKILLS = ("Science", "Advanced Industry", "Metallurgy", "Research")
 
+
+#: A swap needs a whole BPC of at least this share of the runs that fit (user ruling 2026-12-10).
+WHOLE_BPC_MIN_SHARE = 0.75
 
 class CharacterAssigner:
     """Phase 6: skill-aware job-to-character assignment."""
@@ -190,9 +196,16 @@ class CharacterAssigner:
         max_sell_days = float(_adm(admin_settings, "planner_max_days_to_sell") or schema_default(
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
+        min_margin = _adm(admin_settings, "planner_min_margin_pct")
+        self._min_margin_pct = float(
+            schema_default("daily_planner", "planner_min_margin_pct") if min_margin is None else min_margin)
 
-        def value(d: ItemDecision) -> float:
-            return _resource_value(d, self._job_runs(d), slots, money, max_sell_days)
+        cash = _cash_of(budget, corp_material_stock, price_map)
+
+        def value(d: ItemDecision, prior_jobs: int = 0) -> float:
+            runs = self._job_runs(d)
+            return _resource_value(d, runs, slots, money, max_sell_days, prior_runs=(runs or 0) * prior_jobs,
+                                   cash=cash)
         self._job_value = value
         top_level.sort(key=lambda d: (-value(d), -(d.capital_return_per_day or 0), -d.adjusted_score))
         need = sum(_job_capital(d, self._job_runs(d)) for d in top_level[:slots])
@@ -220,6 +233,9 @@ class CharacterAssigner:
         pct = _adm(admin_settings, "planner_max_product_capital_pct")
         if charger is not None and pct is not None:
             charger.product_cap = budget.spendable * float(pct) / 100
+        if charger is not None:
+            charger.swap_bpc = getattr(chain_plan, "swap_to_fitting_bpc", None)
+            charger.max_sell_days = max_sell_days
 
         resize = getattr(chain_plan, "resize_sub_components", None)
         # Research-first parents that got no research slot and build from
@@ -422,6 +438,19 @@ class CharacterAssigner:
                 skill_gate, bpc_pool, blueprint_data=blueprint_data, budget=budget,
                 probability_floor=probability_floor, price_map=price_map or {}, stock_dropped=stock_dropped,
             ))
+        # Idle science (plan 62): research slots still free copy the BPOs of
+        # today's builds up to the idle target, then take slower research.
+        if blueprint_stock is not None and blueprint_stock.get("idle_copy_target") is not None:
+            assigned_actions.extend(self._stock_pass(
+                chain_plan, industry_jobs, {**blueprint_stock, "min_bpc": blueprint_stock["idle_copy_target"],
+                                            "min_invented": 0, "idle": True},
+                assigned_actions, char_slots, characters, skill_gate, bpc_pool, blueprint_data=blueprint_data,
+                budget=budget, probability_floor=probability_floor, price_map=price_map or {},
+                stock_dropped=stock_dropped,
+            ))
+        assigned_actions.extend(self._idle_research(
+            top_level, emitted, assigned_actions, char_slots, characters, skill_gate, bpc_pool, now=now, charger=charger,
+        ))
 
         if fell_back:
             _reword_unused_research_claims(chain_plan.decisions, assigned_actions, fell_back)
@@ -446,6 +475,7 @@ class CharacterAssigner:
 
     def plan_order_key(
         self, *, characters_service: Any, industry_jobs: list[Any], budget: WalletBudget | None, admin_settings: Any,
+        corp_material_stock: dict[int, int] | None = None, price_map: dict[int, Any] | None = None,
     ) -> Any:
         """The slot order's value (_resource_value) for ChainPlanner to book
         blueprints in, so the plan reserves them in the order assign() fills
@@ -459,11 +489,12 @@ class CharacterAssigner:
         max_sell_days = float(_adm(admin_settings, "planner_max_days_to_sell") or schema_default(
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
+        cash = _cash_of(budget, corp_material_stock, price_map)
 
         def key(decision: ItemDecision) -> float:
             batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
             runs = min(batch, getattr(decision, "market_cap_runs", None) or batch) if isinstance(batch, int) else None
-            return _resource_value(decision, runs, slots, money, max_sell_days)
+            return _resource_value(decision, runs, slots, money, max_sell_days, cash=cash)
         return key
 
     def _job_runs(self, decision: ItemDecision) -> int | None:
@@ -505,10 +536,18 @@ class CharacterAssigner:
         if lane is None:
             return None
         runs = lane["runs"]
-        if lane["room"] < runs or not any(s["free_mfg"] > 0 for s in char_slots.values()):
+        # A BPC the job uses whole: the batch's runs, or a remnant that fits
+        # the room and the money left (the batch's build cost a run, an upper bound).
+        bound = min(lane["room"], runs)
+        if charger is not None:
+            wallet_runs = charger.runs_within_budget(decision, lane["first"], runs)
+            if wallet_runs is not None:
+                bound = min(bound, wallet_runs)
+        if (bound < 1 or not any(s["free_mfg"] > 0 for s in char_slots.values())
+                or _regated_out(decision, bound, getattr(self, "_min_margin_pct", 0.0))):
             lanes[key] = None
             return None
-        blueprint = claim_parallel(decision, runs, lane["me"])
+        blueprint = claim_parallel(decision, runs, lane["me"], max_runs=bound, bpo_ok=lane["room"] >= runs)
         if blueprint is None:
             lanes[key] = None
             return None
@@ -532,11 +571,16 @@ class CharacterAssigner:
             materials=dict(first.materials) if first.materials is not None else None,
             blueprint_item_id=item_id, notes=notes,
         )
+        bp_runs = int(blueprint.get("runs") or runs)
+        if bp_runs < runs:
+            cut_batch(action, bp_runs, runs)
         self._take_slot(char_slots, char_id, "manufacture")
-        if charger is not None and not charger.charge(decision, action, runs, extra=True):
+        if charger is not None and not charger.charge(decision, action, bp_runs, extra=True,
+                                                      require_whole=blueprint.get("kind") == "bpc"):
             self._release_slot(char_slots, char_id, "manufacture")
             lanes[key] = None
             return None
+        _take_buy_exit(decision, action, decision.overview_row)
         # One job per blueprint: no copy or invention on it today.
         if item_id is not None:
             bpc_pool.setdefault("bpos" if blueprint.get("kind") == "bpo" else "bpcs", set()).add(int(item_id))
@@ -550,7 +594,7 @@ class CharacterAssigner:
             if isinstance(batch, int) and batch > 0:
                 parent = int(decision.type_id)
                 charger.scale[parent] = charger.scale.get(parent, 1.0) + int(action.runs or 0) / batch
-        if int(action.runs or 0) < runs:
+        if int(action.runs or 0) < bp_runs:
             lanes[key] = None   # cut to the wallet: nothing left for another
         return action
 
@@ -572,7 +616,7 @@ class CharacterAssigner:
             return None
         me = segments[0].get("blueprint_material_efficiency")
         room = int(decision.market_room_runs) - runs
-        if me is None or room < runs:
+        if me is None or room < 1:
             return None
         qualified, blocked = skill_gate.check(orow.get_blueprint_type_id(row), "manufacturing")
         if blocked is not None:
@@ -828,6 +872,7 @@ class CharacterAssigner:
             },
             in_progress=in_progress, invention_source_index=sources,
             min_bpc=int(stock["min_bpc"]), min_invented=int(stock["min_invented"]), product_of=product_of.get,
+            include_non_sources=bool(stock.get("idle")),
         )
         # The T2 rows each T1 blueprint invents into: the fallback copy fee,
         # and the rank of a T1 without a row of its own.
@@ -853,6 +898,11 @@ class CharacterAssigner:
             reasons += [orow.get_invention_fee_unknown_reason(d.overview_row, "source_copy_job_cost_per_run") for d in deps]
             return None, None, f"copy fee unknown ({next((r for r in reasons if r), 'no reason recorded')})"
 
+        if stock.get("idle"):
+            # Idle copies: only BPOs of products built today (their own row, or a T2 row inventing from them).
+            built = {t for t, d in top.items() if d.decision == "build"}
+            gaps = [g for g in gaps if g.product_type_id in built
+                    or any(int(d.type_id) in built for d in dependants.get(g.blueprint_type_id) or [])]
         ranking = dict(top)
         for gap in gaps:
             deps = dependants.get(gap.blueprint_type_id)
@@ -869,7 +919,7 @@ class CharacterAssigner:
         for gap in _stock.rank_gaps(gaps, ranking):
             if not any(int(s.get("free_research", 0)) > 0 for s in char_slots.values()):
                 break
-            note = f"stock: {round(gap.have, 2):g} of {gap.want} BPCs"
+            note = f"{'idle stock' if stock.get('idle') else 'stock'}: {round(gap.have, 2):g} of {gap.want} BPCs"
             bp = gap.blueprint_type_id
             if gap.kind == "copy":
                 row, fee, fee_why = _copy_fee(bp, gap.product_type_id)
@@ -964,6 +1014,47 @@ class CharacterAssigner:
                 "CharacterAssigner: stock pass skipped %d gap(s), %s (e.g. blueprint(s) %s)",
                 len(bps), why, bps[:5],
             )
+        return out
+
+    def _idle_research(
+        self, top_level: list[ItemDecision], emitted: dict[int, list[AssignedAction]], planned: list[AssignedAction],
+        char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]], skill_gate: _SkillGate,
+        bpc_pool: dict[str, Any], *, now: datetime, charger: _BuildCharger | None,
+    ) -> list[AssignedAction]:
+        """ME / TE research ChainPlanner flagged idle (it pays back within
+        planner_idle_research_payback_days, not the normal limit) on the
+        research slots still free, best payback first; only on a BPO no job
+        of today uses, each charged like today's science jobs."""
+        used = {a.blueprint_item_id for a in planned if a.blueprint_item_id is not None}
+        used.update(bpc_pool.get("bpos") or ())
+        rows = sorted(
+            (d for d in top_level if (d.overview_row.get("idle_me_research") or d.overview_row.get("idle_te_research"))
+             # A row with normal research has its BPO in the lab already.
+             and not (d.overview_row.get("needs_me_research") or d.overview_row.get("needs_te_research"))),
+            key=lambda d: d.overview_row["idle_research_payback_days"])
+        out: list[AssignedAction] = []
+        for decision in rows:
+            if not any(int(s.get("free_research", 0)) > 0 for s in char_slots.values()):
+                break
+            row = decision.overview_row
+            item = row.get("idle_research_item_id")
+            if item in used or _research_bpo_in_use(decision, top_level, emitted):
+                continue
+            # Dropped for money today: its BPO builds again once the wallet allows, not after weeks in the lab.
+            if charger is not None and int(decision.type_id) in charger.money_dropped:
+                continue
+            owner = self._owners(decision, bpc_pool).get(item)
+            actions = self._research_actions(
+                decision=decision, row={**row, "needs_me_research": row.get("idle_me_research"),
+                                        "needs_te_research": row.get("idle_te_research")},
+                char_slots=char_slots, characters=characters, now=now, skill_gate=skill_gate,
+                research_owners=[owner] if owner is not None else [], charger=charger,
+            )
+            for action in actions:
+                action.notes = f"{action.notes}; idle science: pays back in {row['idle_research_payback_days']:.0f} days"
+            if actions:
+                used.add(item)
+            out.extend(actions)
         return out
 
     def _charge_stock(self, action: AssignedAction, budget: WalletBudget | None, stock_dropped: dict[int, str]) -> bool:
@@ -1472,6 +1563,7 @@ class CharacterAssigner:
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1])
         elif char_id is not None:
             # Both live under manufacturing_job. A top-level runs_per_batch /
@@ -1535,10 +1627,12 @@ class CharacterAssigner:
                 # The charger cuts to market_cap_runs: the sized batch is the cap now.
                 decision.market_cap_runs = runs = day_runs
             self._take_slot(char_slots, char_id, "manufacture")
-            if charger is not None and not charger.charge(decision, actions[-1], runs):
+            if charger is not None and not charger.charge(
+                    decision, actions[-1], runs, whole_bpc=row is decision.overview_row):
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1])
         else:
             logger.debug("CharacterAssigner: no free mfg slot for type_id=%s", type_id)
@@ -2394,6 +2488,8 @@ def _research_bpo_in_use(
         return True
     claims = decision.overview_row.get("ledger_claims")
     mine = set(claims.get("research") or []) if isinstance(claims, dict) else set()
+    if row_item := decision.overview_row.get("idle_research_item_id"):   # idle research has no research claim
+        mine.add(row_item)
     for other in top_level:
         theirs = other.overview_row.get("ledger_claims")
         if other is decision or not emitted.get(id(other)) or not isinstance(theirs, dict):
@@ -3156,9 +3252,10 @@ _BPO_SOURCE = "owned_blueprint_original"
 def _with_extras(top_level: list[ItemDecision], slots: int, job_runs: Any, job_value: Any):
     """(decision, extra) in job_value order (_resource_value): every first job, and
     each product's possible extra jobs (market_room_runs / its runs - 1, at
-    most the free slots) at the same value, after the first jobs of that
-    value. An extra job beats a weaker product's first job; whether it gets
-    a blueprint, a slot and the wallet is _parallel_step's to say."""
+    most the free slots) at their own value (job_value(decision, earlier jobs):
+    the buy orders fill the first jobs), after the first jobs of that value.
+    An extra job beats a weaker product's first job; whether it gets a
+    blueprint, a slot and the wallet is _parallel_step's to say."""
     entries: list[tuple[float, int, int, ItemDecision, bool]] = []
     for index, decision in enumerate(top_level):
         runs = job_runs(decision)
@@ -3166,8 +3263,8 @@ def _with_extras(top_level: list[ItemDecision], slots: int, job_runs: Any, job_v
         entries.append((-value, 0, index, decision, False))
         room = getattr(decision, "market_room_runs", None)
         if runs and room is not None and value > 0:
-            for _ in range(min(slots, max(0, int(room) // int(runs) - 1))):
-                entries.append((-value, 1, index, decision, True))
+            for prior in range(1, 1 + min(slots, max(0, int(room) // int(runs) - 1))):
+                entries.append((-job_value(decision, prior), 1, index, decision, True))
     entries.sort(key=lambda e: e[:3])
     return [(e[3], e[4]) for e in entries]
 
@@ -3223,38 +3320,143 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
     return 0.0 if fraction is None or cost is None else cost * fraction
 
 
-def _sell_days(decision: ItemDecision, runs: int | None) -> float:
-    """Days until a job of `runs` is sold: the decision's expected days for its
-    market-capped batch, plus the extra units over the sell rate; at least 1."""
+def _job_cash(
+    decision: ItemDecision, runs: int | None, stock: dict[int, int], unit_price: Callable[[int], float | None],
+    *, prior_runs: int = 0,
+) -> float:
+    """What the job takes from the wallet: its build cost less the market value
+    of the batch materials the corp stock covers (a static snapshot: the charge
+    still draws stock in order), at least its job fees. A covered material
+    without a price, or unknown materials: the whole build cost (_job_capital).
+    An extra job after `prior_runs` runs of earlier jobs gets the stock they leave."""
+    capital = _job_capital(decision, runs)
+    row = decision.overview_row
+    fraction, materials = _batch_fraction(decision, runs), orow.get_batch_materials(row)
+    cost, material_cost = orow.get_total_cost(row), orow.get_material_cost_total(row)
+    if fraction is None or materials is None or cost is None or material_cost is None:
+        return capital
+    covered, prior = 0.0, (_batch_fraction(decision, prior_runs) or 0.0)
+    for type_id, quantity in materials.items():
+        held = min(max(stock.get(type_id, 0) - quantity * prior, 0.0), quantity * fraction)
+        if held <= 0:
+            continue
+        price = unit_price(type_id)
+        if price is None:
+            return capital
+        covered += held * price
+    return max(capital - covered, max(cost - material_cost, 0.0) * fraction)
+
+
+def _cash_of(budget: WalletBudget | None, stock: dict[int, int] | None, price_map: dict[int, Any] | None):
+    """The ranking's cash share (_job_cash) on the corp stock, or None without a
+    budget (then the capital share is 0 anyway)."""
+    if budget is None:
+        return None
+    return lambda decision, runs, prior_runs=0: _job_cash(
+        decision, runs, stock or {}, lambda t: price_map_unit_price((price_map or {}).get(t))[0],
+        prior_runs=prior_runs)
+
+
+def _sell_days(decision: ItemDecision, runs: int | None, *, prior_runs: int = 0) -> float:
+    """Days until a job of `runs` is sold to its sell order: the decision's
+    expected days for its market-capped batch, plus the extra sell-order units
+    (exit_at) over the sell rate; at least 1. A row the buy orders take part
+    of: the sell-order units of this job's slice (after `prior_runs` runs of
+    earlier jobs) behind the pipeline, 0 when the buy orders take it all."""
     days = float(getattr(decision, "expected_days_to_sell", None) or 0.0)
     velocity = float(getattr(decision, "effective_velocity", None) or 0.0)
-    batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
+    row = decision.overview_row
+    batch = orow.get_manufacturing_job(row).get("runs")
     cap = getattr(decision, "market_cap_runs", None) or batch
-    quantity = orow.get_product_quantity(decision.overview_row)
-    if runs and isinstance(batch, int) and batch > 0 and cap and velocity > 0 and quantity > 0:
-        days += (runs - cap) * (quantity / batch) / velocity
+    split, pipeline = getattr(decision, "exit_split", None), getattr(decision, "pipeline_units", None)
+    if (runs and split is not None and split.buy_units and pipeline is not None and velocity > 0
+            and (after := exit_at(decision, row, prior_runs + runs)) is not None):
+        sell = after[1] - exit_at(decision, row, prior_runs)[1]
+        return max(1.0, (pipeline + sell) / velocity if sell > 0 else 0.0)
+    if runs and isinstance(batch, int) and batch > 0 and cap and velocity > 0:
+        at, at_cap = exit_at(decision, row, runs), exit_at(decision, row, cap)
+        days += (at[1] - at_cap[1]) / velocity
     return max(1.0, days)
 
 
 def _resource_value(
     decision: ItemDecision, runs: int | None, slots: int, budget: float | None, max_sell_days: float,
+    *, prior_runs: int = 0, cash: Callable[..., float] | None = None,
 ) -> float:
-    """The job's profit (weighed by its learned accuracy) per share of the two
-    limits it uses: its slot-days of the free slots, plus its capital x days
-    to sell of budget x max days to sell (0 without a budget: then only the
-    slots count, profit per slot-day). 0 when unknown."""
+    """The job's profit (profit_at, weighed by its learned accuracy) per share
+    of the two limits it uses: its slot-days of the free slots, plus its
+    capital x days to sell of budget x max days to sell (0 without a budget:
+    then only the slots count, profit per slot-day). A parallel job after
+    `prior_runs` runs of earlier jobs gets the profit those runs leave it
+    (the buy orders fill the earlier jobs first). `cash`: the capital it takes
+    from the wallet (_job_cash), else its whole build cost. 0 when unknown."""
     fraction = _batch_fraction(decision, runs)
     seconds = orow.get_elapsed_time_seconds(decision.overview_row)
     if fraction is None or not seconds or seconds <= 0:
         return 0.0
     # What past plans of this product realized against their prediction.
     learned = float(getattr(decision, "accuracy_ema", 1.0) or 1.0)
-    profit = (getattr(decision, "absolute_profit_per_batch", None) or 0.0) * fraction * learned
+    split = getattr(decision, "exit_split", None)
+    if prior_runs and split is not None and split.buy_units:
+        profit = (profit_at(decision, prior_runs + runs) or 0.0) - (profit_at(decision, prior_runs) or 0.0)
+    else:  # linear: an extra job is worth the first one exactly
+        profit = profit_at(decision, runs) or 0.0
+    profit *= learned
     slot_share = max(1, math.ceil(seconds * fraction / DAY_SECONDS)) / max(1, slots)
     capital_share = 0.0
     if budget and budget > 0 and max_sell_days > 0:
-        capital_share = _job_capital(decision, runs) * _sell_days(decision, runs) / (budget * max_sell_days)
+        capital = cash(decision, runs, prior_runs) if cash is not None else _job_capital(decision, runs)
+        capital_share = capital * _sell_days(decision, runs, prior_runs=prior_runs) / (
+            budget * max_sell_days)
     return profit / (slot_share + capital_share)
+
+
+def _take_buy_exit(decision: ItemDecision, action: AssignedAction, row: dict[str, Any]) -> None:
+    """Take the job's units from the plan's buy ledger at its final runs (once
+    per emitted manufacture, first jobs before parallel ones): the split goes
+    on the action and its note, and a row priced on a buy part gets its profit
+    re-split at these runs (`row`: the batch the job builds from; another row
+    than the decision's, e.g. a research-first variant, gates the buy levels
+    on its own unit cost). The wallet charge is left as it is."""
+    split, take = getattr(decision, "exit_split", None), getattr(decision, "exit_take", None)
+    action.buy_exit_units = action.buy_exit_floor_price = None
+    batch, cost = orow.get_manufacturing_job(row).get("runs"), orow.get_total_cost(row)
+    if take is None or action.quantity is None:
+        if split is not None and split.unknown_reason:
+            # No take: the split could not be priced (sell price or batch cost), which says nothing of the book.
+            action.notes = f"{action.notes}; buy split unknown: {split.unknown_reason.removeprefix('buy book unknown: ')}"
+        return
+    if row is decision.overview_row:
+        took = take(int(action.quantity))
+    else:  # None: the unknown-cost path (no buy part, with its reason)
+        quantity = orow.get_product_quantity(row)
+        took = take(int(action.quantity), unit_cost=cost / quantity if cost is not None and quantity > 0 else None)
+    if took.unknown_reason:
+        action.notes = f"{action.notes}; buy book unknown: {took.unknown_reason.removeprefix('buy book unknown: ')}"
+    else:
+        action.buy_exit_units, action.buy_exit_floor_price = took.buy_units, took.floor_price
+    if took.buy_units:
+        action.notes = (f"{action.notes}; sell {took.buy_units} to buy orders down to {took.floor_price:,.2f} ISK; "
+                        f"list {took.sell_units} at the advised price")
+    sell_unit_net = getattr(decision, "sell_unit_net", None)
+    if ((took.buy_units or (split is not None and split.buy_units)) and action.estimated_profit_isk is not None
+            and sell_unit_net is not None and cost is not None and isinstance(batch, int) and batch > 0):
+        action.estimated_profit_isk = (took.buy_net + took.sell_units * sell_unit_net
+                                       - cost * int(action.runs or 0) / batch)
+
+
+def _regated_out(decision: ItemDecision, runs: int, min_margin_pct: float) -> bool:
+    """A parallel job of `runs` on what the buy book has left: True when its own
+    blended margin is under the minimum or it earns nothing. A row with no buy
+    part is linear (an extra job is the first one again): never."""
+    split = getattr(decision, "exit_split", None)
+    cost = orow.get_total_cost(decision.overview_row)
+    fraction = _batch_fraction(decision, runs)
+    at = exit_at(decision, decision.overview_row, runs)
+    if split is None or not split.buy_units or at is None or cost is None or fraction is None:
+        return False
+    proceeds = at[0] + cost * fraction
+    return at[0] <= 0 or proceeds <= 0 or at[0] / proceeds * 100 < min_margin_pct
 
 
 def cut_batch(action: AssignedAction, runs: int, batch_runs: int) -> None:
@@ -3312,9 +3514,16 @@ class _BuildCharger:
         self.science_drops: list[dict[str, Any]] = []
         #: A build was dropped or cut for money (free_slots_after's manufacturing reason).
         self.wallet_limited = False
+        #: {parent type_id} whose job was dropped for money (wallet, wallet
+        #: charge unknown, sliver, product cap): no idle research on its BPO.
+        self.money_dropped: set[int] = set()
         #: The most one product's jobs (first and extra) may take from the
         #: wallet (planner_max_product_capital_pct of the budget); None: no cap.
         self.product_cap: float | None = None
+        #: ChainPlan.swap_to_fitting_bpc, or None (a hand-built plan): no swap.
+        self.swap_bpc: Any = None
+        #: planner_max_days_to_sell, for the market cut note.
+        self.max_sell_days: float = float(schema_default("daily_planner", "planner_max_days_to_sell"))
         #: {parent type_id: ISK its jobs took so far}.
         self.product_spent: dict[int, float] = {}
 
@@ -3382,7 +3591,10 @@ class _BuildCharger:
             if int(sub.type_id) in self.reserved:
                 sub.overview_row["reserved_sub_pilots"] = list(self.reserved[int(sub.type_id)])
 
-    def charge(self, decision: ItemDecision, action: AssignedAction, batch_runs: int, *, extra: bool = False) -> bool:
+    def charge(
+        self, decision: ItemDecision, action: AssignedAction, batch_runs: int, *, extra: bool = False,
+        whole_bpc: bool = True, require_whole: bool = False,
+    ) -> bool:
         """Cut `action` to the runs the wallet allows and charge it; False
         (nothing charged, reason on the decision) when not even 1 run fits.
         `extra`: a parallel job; its cut never re-sizes the parent's
@@ -3455,15 +3667,25 @@ class _BuildCharger:
             capped = cap_left < limit
             limit = min(limit, cap_left)
         runs = 0 if budget.blocked_reason or runs_cap <= 0 else max_affordable_runs(cost_of, runs_cap, limit)
+        cut_to = runs
+        # whole_bpc False: the job builds from another row than the decision's (research-first fallback to the BPO).
+        whole = self._whole_bpc(decision, action, runs, batch_runs) if whole_bpc and not extra else None
+        if whole is not None:   # cut on its own BPC it would leave a remnant: one that fits, used whole
+            runs = int(whole["runs"])
+            action.blueprint_item_id = whole["item_id"]
         # A sliver of its batch (under a quarter of its runs) holds a slot for
-        # little: dropped. A 1-run batch (a 1-run BPC) is never a sliver.
-        sliver = 0 < runs and runs * 4 < target
-        if runs == 0 or sliver:
+        # little: dropped. A 1-run batch (a 1-run BPC) and a whole BPC are never a sliver.
+        sliver = whole is None and 0 < runs and runs * 4 < target
+        # A parallel job on a BPC: used whole or not at all (a cut leaves a remnant).
+        partial = require_whole and 0 < runs < batch_runs
+        if runs == 0 or sliver or partial:
             # Priced before the release: cost_of reads the reservations it frees (KeyError otherwise).
             one_run = cost_of(1)
             self._release(fresh)
             if budget.blocked_reason:
                 why = budget.blocked_reason
+            elif partial:
+                why = f"only {runs} of the BPC's {batch_runs} runs fit: a parallel job uses its BPC whole"
             elif sliver:
                 why = (f"only {runs} of {target} runs fit ({'product capital cap' if capped else 'wallet'}): "
                        f"under a quarter of the batch, not worth a slot")
@@ -3478,20 +3700,67 @@ class _BuildCharger:
                 self.wallet_limited = True
             logger.info("CharacterAssigner: type_id=%s not built today: %s", decision.type_id, why)
             _append_reason(decision, f"not built today: {why}")
+            if not partial:   # a parallel job's BPC remnant is no money drop
+                self.money_dropped.add(parent_type_id)
             return False
-        # Cut for money, not because one more run's charge is unknown.
-        if runs < target and cost_of(runs + 1) is not None and not capped:
+        next_cost = cost_of(cut_to + 1) if cut_to < target else None
+        at_cut = cost_of(cut_to) if next_cost is not None else None
+        # The limit that set the runs that fit (cut_to).
+        if cut_to == target:
+            why = f"market ({target} runs sell within {self.max_sell_days:g} days)"
+        elif capped and (cut_to == runs_cap if build_per_run
+                         else next_cost is not None and next_cost <= budget.available):
+            why = f"product capital cap ({self.product_cap:,.0f} ISK a product)"
+        elif next_cost is None or at_cut is None:
+            why = f"wallet charge unknown ({self._unknown_input(base, fee, action)})"
+        else:
+            why = f"wallet ({budget.available - at_cut:,.0f} ISK left, the next run needs {next_cost - at_cut:,.0f})"
+            # Cut for money (the free-slot reason), not for an unknown charge or a cap.
             self.wallet_limited = True
         cost = cost_of(runs, commit=True)
         if runs < batch_runs:
             cut_batch(action, runs, batch_runs)
             if not extra:
                 self.scale[parent_type_id] = runs / batch_runs
-            action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')} (wallet / market)"
+            if whole is not None:
+                action.notes = (f"{action.notes}; built on BPC item {whole['item_id']} with "
+                                f"{_count(runs, 'run', 'runs')} (uses it whole) instead of cutting from "
+                                f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
+            else:
+                action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')}: {why}"
         budget.charge(cost)
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
             build_per_run * runs if build_per_run else (cost or 0.0))
         return True
+
+    def runs_within_budget(self, decision: ItemDecision, first: AssignedAction, first_runs: int) -> int | None:
+        """Runs of one more job the wallet and the product cap still pay at
+        the first job's build cost a run (it counts stock materials too, so
+        never more than the charge allows), or None when that cost is unknown."""
+        if not first.estimated_build_cost_isk or not first_runs:
+            return None
+        limit = self._budget.available
+        if self.product_cap is not None:
+            limit = min(limit, max(self.product_cap - self.product_spent.get(int(decision.type_id), 0.0), 0.0))
+        return max(0, math.floor(limit / (first.estimated_build_cost_isk / first_runs)))
+
+    def _whole_bpc(self, decision: ItemDecision, action: AssignedAction, runs: int,
+                   batch_runs: int) -> dict[str, Any] | None:
+        """The free BPC a batch cut to `runs` uses whole instead (swap_bpc), or
+        None: only a batch that is one job on one owned BPC of all its runs."""
+        if self.swap_bpc is None or not 0 < runs < batch_runs:
+            return None
+        segments = research_first.job_segments(decision.overview_row) or []
+        if len(segments) != 1:
+            return None
+        segment = segments[0]
+        me = segment.get("blueprint_material_efficiency")
+        if (segment.get("source") != research_first.OWNED_BPC_SOURCE or me is None
+                or int(segment.get("runs") or 0) != batch_runs):
+            return None
+        # A whole BPC well under the runs that fit gives up output: cut instead (Ice Harvester I: 14 of 50).
+        return self.swap_bpc(decision, runs, int(me), int(action.character_id),
+                             min_runs=math.ceil(runs * WHOLE_BPC_MIN_SHARE))
 
     def charge_science(self, decision: ItemDecision, action: AssignedAction) -> bool:
         """Charge a research / copy / invent action (science_cost) to the

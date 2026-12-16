@@ -230,9 +230,12 @@ class MarketHistoryService:
         *,
         type_id: int,
         region_id: int = 10000002,
-        days: int = 42 * 7,
+        days: int = 30,
     ) -> dict[str, Any]:
-        """Get volume statistics."""
+        """Volume statistics over the last `days` calendar days. ESI history has
+        no row for a day without a trade, so avg_daily_volume divides by the
+        calendar days, not the rows: a thin market trading 3 days in 30 is not
+        a daily one."""
         app_session = self._sessions.app_session()
         try:
             cutoff_date = datetime.utcnow() - timedelta(days=days)
@@ -266,7 +269,7 @@ class MarketHistoryService:
             return {
                 "has_data": True,
                 "total_volume": int(sum(volumes)),
-                "avg_daily_volume": float(statistics.mean(volumes)),
+                "avg_daily_volume": float(sum(volumes)) / float(days),
                 "peak_daily_volume": int(max(volumes)),
                 "record_count": len(records),
             }
@@ -275,3 +278,26 @@ class MarketHistoryService:
                 app_session.close()
             except SQLAlchemyError:
                 pass
+
+    def get_recent_trade_price(
+        self, *, type_id: int, region_id: int = 10000002, trading_days: int = 5, max_age_days: int = 30,
+    ) -> float | None:
+        """The volume-weighted close of the last `trading_days` trading days
+        within `max_age_days` (the planner's vwap_5d), or None without a trade
+        in that time: an asking price is no trade price."""
+        cutoff = (datetime.utcnow() - timedelta(days=max_age_days)).date().isoformat()
+        app_session = self._sessions.app_session()
+        try:
+            rows = app_session.query(MarketHistoryModel).filter(
+                MarketHistoryModel.type_id == type_id,
+                MarketHistoryModel.region_id == region_id,
+                MarketHistoryModel.date >= cutoff,
+            ).order_by(MarketHistoryModel.date.desc()).limit(int(trading_days)).all()
+        finally:
+            try:
+                app_session.close()
+            except SQLAlchemyError:
+                pass
+        valid = [r for r in rows if r.volume and r.close]
+        volume = sum(r.volume for r in valid)
+        return float(sum(r.close * r.volume for r in valid) / volume) if volume > 0 else None

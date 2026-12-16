@@ -51,9 +51,15 @@ class _Blueprints:
         self.free = list(blueprints)
         self.calls = []
 
-    def __call__(self, decision, runs, material_efficiency):
-        self.calls.append((decision.type_id, runs, material_efficiency))
-        return self.free.pop(0) if self.free else None
+    def __call__(self, decision, runs, material_efficiency, *, max_runs=None, bpo_ok=None):
+        bound = runs if max_runs is None else max_runs
+        self.calls.append((decision.type_id, runs, material_efficiency, bound))
+        # Like the ledger hook: the fitting blueprint with the most runs.
+        fits = [i for i, b in enumerate(self.free) if b.get("runs", runs) <= bound]
+        if not fits:
+            return None
+        index = max(fits, key=lambda i: (self.free[i].get("runs", runs), -i))
+        return {"runs": runs, **self.free.pop(index)}
 
 
 def _assign(decisions, chars, blueprints, budget=None, sub_parents=frozenset()):
@@ -78,14 +84,29 @@ def test_room_for_three_more_batches_and_two_free_blueprints_gives_three_jobs():
     assert all(j.materials == {MAT: 10} for j in jobs)
     assert "parallel job 2 of" in jobs[1].notes
     # Each extra job asks for a blueprint of the batch's runs at the batch's ME.
-    assert blueprints.calls[0] == (100, 10, 10)
+    assert blueprints.calls[0] == (100, 10, 10, 10)
 
 
-def test_no_extra_job_without_room_for_a_whole_batch():
-    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
+def test_a_remnant_fills_the_room_left():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 9})
+    jobs = _jobs(_assign([_missiles(room_runs=19)], [_char(1, 5)], blueprints))
+    assert [j.runs for j in jobs] == [10, 9]
+    assert jobs[1].blueprint_item_id == 2 and jobs[1].materials == {MAT: 9}
+    assert blueprints.calls[0] == (100, 10, 10, 9)
+
+
+def test_no_extra_job_when_no_free_bpc_fits_the_room():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 10})
     jobs = _jobs(_assign([_missiles(room_runs=19)], [_char(1, 5)], blueprints))
     assert len(jobs) == 1
-    assert blueprints.calls == []
+
+
+def test_room_14_with_bpcs_of_10_and_4_gives_jobs_of_10_10_4():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 4},
+                             {"item_id": 3, "owner_character_id": None, "runs": 10})
+    jobs = _jobs(_assign([_missiles(room_runs=24)], [_char(1, 5)], blueprints))
+    assert [j.runs for j in jobs] == [10, 10, 4]
+    assert [j.blueprint_item_id for j in jobs[1:]] == [3, 2]
 
 
 def test_no_extra_job_without_a_free_blueprint():
@@ -126,14 +147,14 @@ def test_an_extra_job_cut_by_the_wallet_does_not_resize_the_first_jobs_component
     seen = {}
     real = _BuildCharger.charge
 
-    def spy(self, decision, action, batch_runs, *, extra=False):
-        ok = real(self, decision, action, batch_runs, extra=extra)
+    def spy(self, decision, action, batch_runs, *, extra=False, **kw):
+        ok = real(self, decision, action, batch_runs, extra=extra, **kw)
         seen[extra] = dict(self.scale)
         return ok
     _BuildCharger.charge = spy
     try:
-        blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
-        budget = WalletBudget(balance=15 * M, reserve_pct=0)   # 10M a batch: the extra job is cut to 5 runs
+        blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 5})
+        budget = WalletBudget(balance=15 * M, reserve_pct=0)   # 10M a batch: the extra job takes a 5-run BPC
         jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 5)], blueprints, budget=budget,
                              sub_parents={100}))
     finally:
@@ -146,9 +167,20 @@ def test_extra_jobs_are_charged_to_the_wallet():
     blueprints = _Blueprints(*({"item_id": i, "owner_character_id": None} for i in range(2, 9)))
     budget = WalletBudget(balance=25 * M, reserve_pct=0)   # 10M a batch
     jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 9)], blueprints, budget=budget))
-    # The last one cut to what is left, like any batch.
-    assert [j.runs for j in jobs] == [10, 10, 5]
-    assert budget.spent == 25 * M
+    # No third job cut to the 5M left: it would leave a 5-run remnant.
+    assert [j.runs for j in jobs] == [10, 10]
+    assert budget.spent == 20 * M
+
+
+def test_the_wallet_left_picks_a_remnant_the_extra_job_uses_whole():
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "runs": 10},
+                             {"item_id": 3, "owner_character_id": None, "runs": 10},
+                             {"item_id": 4, "owner_character_id": None, "runs": 5})
+    budget = WalletBudget(balance=25 * M, reserve_pct=0)
+    jobs = _jobs(_assign([_missiles(room_runs=100)], [_char(1, 9)], blueprints, budget=budget))
+    assert [(j.runs, j.blueprint_item_id) for j in jobs] == [(10, None), (10, 2), (5, 4)]
+    assert "cut from" not in jobs[2].notes
+    assert blueprints.calls[-1] == (100, 10, 10, 5)
 
 
 def test_an_owner_bound_blueprint_is_installed_by_its_owner():
@@ -187,14 +219,17 @@ def test_the_chain_planner_books_free_bpcs_of_the_batchs_me_and_runs_once_each()
     decision = _decision(row)
     phase1 = {**_SUB_PHASE1, "bpc_assets_by_type_id": {999: [
         _bpc(501, runs=10, me=10),   # the batch's own BPC
-        _bpc(502, runs=20, me=10),   # free, enough runs, same ME
+        _bpc(502, runs=10, me=10),   # free, the batch's runs, same ME
         _bpc(503, runs=10, me=8),    # other ME: other materials
-        _bpc(504, runs=5, me=10),    # too few runs for the batch
+        _bpc(504, runs=5, me=10),    # a remnant: only within a bound of 5
         _bpc(505, runs=10, me=10),   # in an active job
+        _bpc(507, runs=20, me=10),   # more runs than the batch: cut, it would leave a remnant
     ]}, "busy_blueprint_item_ids": [505]}
     plan = _planner(own_parent_blueprints=False).plan_chain([decision], phase1)
     first = plan.claim_parallel_blueprint(decision, 10, 10)
-    assert first == {"item_id": 502, "owner_character_id": None, "kind": "bpc"}
+    assert first == {"item_id": 502, "owner_character_id": None, "kind": "bpc", "runs": 10}
+    assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=4) is None
+    assert plan.claim_parallel_blueprint(decision, 10, 10, max_runs=5)["item_id"] == 504
     assert plan.claim_parallel_blueprint(decision, 10, 10) is None
 
 
@@ -218,3 +253,97 @@ def test_an_extra_job_grows_the_parents_components_for_the_sub_pass():
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=1e12, reserve_pct=0),
     )
     assert seen["scale"] == {100: 2.0}
+
+
+# --- the buy book at each job's final runs ------------------------------------------------
+
+from functools import partial  # noqa: E402
+
+from eve_online_industry_tracker.application.daily_planner.buy_exit import (  # noqa: E402
+    BuyBookLedger,
+    ExitSplit,
+    planner_margin_ok,
+)
+
+TAX = 0.04
+
+
+def on_book(book, *, runs=50, room_runs=None, unit_cost=1.0 * M, sell_net=1.35 * M):
+    """_missiles of one unit a run, split over `book` (a plan ledger) and a sell order at sell_net."""
+    d = _missiles(room_runs=room_runs or runs, runs=runs)
+    d.overview_row["quantity"] = runs
+    d.overview_row["manufacturing_job"]["total_cost"] = unit_cost * runs
+    ledger = BuyBookLedger({100: book}, {})
+    bound = {"unit_cost": unit_cost, "sales_tax": TAX, "keep": planner_margin_ok(10.0)}
+    d.exit_peek, d.exit_take = partial(ledger.peek, 100, **bound), partial(ledger.take, 100, **bound)
+    d.exit_split, d.sell_unit_net = d.exit_peek(runs), sell_net
+    proceeds = d.exit_split.buy_net + d.exit_split.sell_units * sell_net
+    d.absolute_profit_per_batch = proceeds - unit_cost * runs
+    d.margin_pct = d.absolute_profit_per_batch / proceeds * 100
+    return d, ledger
+
+
+def test_a_parallel_job_gets_only_the_buy_units_left():
+    d, ledger = on_book([(1.5 * M, 30, 1)], runs=20, room_runs=40)
+    jobs = _jobs(_assign([d], [_char(1, 5)], _Blueprints({"item_id": 2, "owner_character_id": None})))
+    assert [(j.runs, j.buy_exit_units, j.buy_exit_floor_price) for j in jobs] == [(20, 20, 1.5 * M), (20, 10, 1.5 * M)]
+    assert "; sell 20 to buy orders down to 1,500,000.00 ISK; list 0 at the advised price" in jobs[0].notes
+    assert "; sell 10 to buy orders down to 1,500,000.00 ISK; list 10 at the advised price" in jobs[1].notes
+    assert jobs[0].estimated_profit_isk == pytest.approx(20 * 1.44 * M - 20 * M)
+    assert jobs[1].estimated_profit_isk == pytest.approx(10 * 1.44 * M + 10 * 1.35 * M - 20 * M)
+    assert ledger.books[100] == []
+
+
+def test_a_parallel_job_without_buy_units_is_regated_on_its_own_margin():
+    # 37 units to buy orders at a 30% margin, 13 to a sell order at 2%: the first job's blend passes,
+    # an extra job of 50 would sell all at 2%.
+    buy_net, sell_net = 100 / 0.7, 100 / 0.98
+    d, ledger = on_book([(buy_net / (1 - TAX), 37, 1), (100.0, 100, 1)], runs=50, room_runs=100,
+                        unit_cost=100.0, sell_net=sell_net)
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None})
+    jobs = _jobs(_assign([d], [_char(1, 5)], blueprints))
+    assert len(jobs) == 1 and (jobs[0].buy_exit_units, len(blueprints.free)) == (37, 1)
+    assert "; sell 37 to buy orders down to 148.81 ISK; list 13 at the advised price" in jobs[0].notes
+
+
+def test_a_row_without_a_buy_part_gets_no_note_and_an_unknown_book_its_reason():
+    d, _ledger = on_book([], runs=10)
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert (job.buy_exit_units, job.buy_exit_floor_price) == (0, None)
+    assert "buy orders" not in job.notes and "buy book" not in job.notes
+    d, _ledger = on_book([], runs=10)
+    unknown = BuyBookLedger({}, {100: "buy book unknown: HTTP 502"})
+    d.exit_take = partial(unknown.take, 100, unit_cost=1.0 * M, sales_tax=TAX, keep=planner_margin_ok(10.0))
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert job.buy_exit_units is None   # unknown, not a known empty book
+    assert "; buy book unknown: HTTP 502" in job.notes and "unknown: buy book" not in job.notes
+
+
+def test_an_unknown_sell_price_or_batch_cost_is_no_book_reason():
+    d, _ledger = on_book([], runs=10)
+    d.exit_take = None
+    d.exit_split = ExitSplit(0, 0.0, 0.0, None, 10, "sell price or batch cost unknown")
+    [job] = _jobs(_assign([d], [_char(1, 5)], _Blueprints()))
+    assert "; buy split unknown: sell price or batch cost unknown" in job.notes and "buy book" not in job.notes
+
+
+def test_a_variant_row_gates_the_buy_orders_on_its_own_unit_cost():
+    """A research-first variant builds from another row: 1.4M a unit leaves 1.5M buy orders (1.44M net)
+    under the 10% margin, though the scored row's 1M passes them."""
+    from eve_online_industry_tracker.application.daily_planner.character_assigner import _take_buy_exit
+    from eve_online_industry_tracker.application.daily_planner.models import AssignedAction
+
+    d, ledger = on_book([(1.5 * M, 30, 1)], runs=20)
+    variant = {**d.overview_row, "manufacturing_job": {**d.overview_row["manufacturing_job"], "total_cost": 28 * M}}
+    action = AssignedAction(type_id=100, type_name="P", action_type="manufacture", character_id=1, character_name="P",
+                            quantity=20, runs=20, estimated_cost_isk=None, estimated_profit_isk=1.0,
+                            estimated_completion=None, notes="Build")
+    _take_buy_exit(d, action, variant)
+    assert (action.buy_exit_units, action.buy_exit_floor_price, action.notes) == (0, None, "Build")
+    assert ledger.books[100] == [(1.5 * M, 30, 1)]
+    assert action.estimated_profit_isk == pytest.approx(20 * 1.35 * M - 28 * M)
+    _take_buy_exit(d, action, d.overview_row)
+    assert action.buy_exit_units == 20
+
+
+import pytest  # noqa: E402

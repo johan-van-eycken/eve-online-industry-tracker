@@ -15,8 +15,10 @@ from streamlit_ui.components.daily_planner.tab_actions import (
 from streamlit_ui.components.daily_planner.tab_shopping import render_tab_shopping
 from streamlit_ui.components.daily_planner.tab_build_plan import decision_counts, render_tab_build_plan
 from streamlit_ui.components.daily_planner.tab_analytics import render_tab_analytics
+from streamlit_ui.components.daily_planner.tab_ready_to_sell import render_tab_ready_to_sell
 
 VIEW_ACTIONS, VIEW_SHOPPING, VIEW_BUILD, VIEW_ANALYTICS = "actions", "shopping", "build", "analytics"
+VIEW_READY_TO_SELL = "ready_to_sell"
 _VIEW_KEY = "dp_view"
 
 
@@ -31,6 +33,7 @@ def view_tiles(plan: dict[str, Any], *, jobs: list[dict[str, Any]] | None = None
         ("Buy materials", buy[1].replace(" → Shopping List", ""), VIEW_SHOPPING, buy[2]),
         ("Build Plan", build_line, VIEW_BUILD, False),
         ("Analytics", "plan vs. realized, learning", VIEW_ANALYTICS, False),
+        ("Ready to sell", "stock in the sale containers", VIEW_READY_TO_SELL, False),
     ]
 
 
@@ -75,5 +78,7 @@ def render_daily_planner(**_kwargs) -> None:
         render_tab_build_plan(state)
     elif view == VIEW_ANALYTICS:
         render_tab_analytics(state)
+    elif view == VIEW_READY_TO_SELL:
+        render_tab_ready_to_sell(state)
     else:
         render_tab_actions(state, planner_settings, jobs=jobs)

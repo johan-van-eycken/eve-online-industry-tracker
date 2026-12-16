@@ -5,6 +5,8 @@ from flask import Blueprint, request
 from flask_app.bootstrap import require_ready
 from flask_app.deps import get_state
 from flask_app.http import error, ok
+from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import PricingSuggestionService
+from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
 
 
 daily_planner_bp = Blueprint("daily_planner", __name__)
@@ -133,3 +135,38 @@ def debug_overview_fixture():
         return error(message=f"limit must be an integer, got {raw_limit!r}", status_code=400)
     limit = max(1, min(limit, 500))
     return ok(data=sanitise_overview_rows(rows[:limit]))
+
+
+@daily_planner_bp.get("/planner/ready_to_sell")
+def ready_to_sell_route():
+    """Read-only: per type of stock in the sale containers, the units the Jita buy orders take now and the
+    advised sell order for the rest."""
+    from datetime import datetime, timezone
+
+    from eve_online_industry_tracker.application.daily_planner.admin_setting import planner_setting
+    from eve_online_industry_tracker.application.daily_planner.ready_to_sell import ready_to_sell
+    from eve_online_industry_tracker.infrastructure.models import Types
+
+    state = get_state()
+    require_ready(state)
+    pricing = PricingSuggestionService(state=state)
+    provider = StateSessionProvider(state=state)
+
+    def resolve_names(type_ids: list[int]) -> dict[int, str]:
+        session = provider.sde_session()
+        try:
+            return {t.id: (t.name or {}).get("en") or f"type {t.id}"
+                    for t in session.query(Types).filter(Types.id.in_(type_ids))}
+        finally:
+            session.close()
+
+    director = state.char_manager.get_corp_director() or state.char_manager.get_main_character()
+    session = provider.app_session()
+    try:
+        data = ready_to_sell(
+            session, pricing, str(planner_setting(state.admin_settings, "sale_stock_containers")),
+            now=datetime.now(timezone.utc), state=state,
+            fallback_character_id=director.character_id if director else None, resolve_names=resolve_names)
+    finally:
+        session.close()
+    return ok(data=data)

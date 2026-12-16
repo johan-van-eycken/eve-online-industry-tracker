@@ -225,7 +225,7 @@ def test_service_passes_the_stock_inputs():
     svc._phase_6_assign(ChainPlan(decisions=[]), phase1)
     assert seen["blueprint_stock"] == {
         "bpo_assets_by_type_id": {998: ["bpo"]}, "bpc_assets_by_type_id": {998: ["bpc"]},
-        "busy_blueprint_item_ids": {7}, "min_bpc": 3, "min_invented": 3,
+        "busy_blueprint_item_ids": {7}, "min_bpc": 3, "min_invented": 3, "idle_copy_target": 6,
     }
 
 

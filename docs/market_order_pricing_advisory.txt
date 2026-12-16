@@ -34,21 +34,17 @@ The Streamlit UI surfaces these values in two places:
   THE FIVE PRICE COMPONENTS
 ────────────────────────────────────────────────────────────────────────────────
 
-Component 0 — Your Cost Basis  (15% weight)
-────────────────────────────────────────────
-  Source: CharacterAssetsModel.acquisition_unit_cost for the character + type_id.
-  If multiple asset rows exist, a quantity-weighted average is computed.
+Your cost basis — floor only, no price component
+────────────────────────────────────────────────
+  What you paid says nothing about what a buyer pays, so the cost basis no
+  longer enters the weighted average (it used to, at 15%, which pulled the
+  advice toward cost when the market sat well above it). It still sets the
+  floors: the weighted price is at least cost × 1.05, then break-even and the
+  minimum target margin (below).
 
-  A 5% margin is added on top of cost before this value enters the weighted
-  average (cost_with_margin = acquisition_unit_cost × 1.05).
-
-  This component also acts as a hard floor. After the weighted average is
-  computed, if the result falls below cost × 1.05, it is clamped upward.
-
-  Fallback: if no assets exist or none have cost data, the component falls back
-  to the current market order price. This fallback is labelled
-  "market_order_fallback" in the UI and triggers a warning banner, because it
-  means the asset is missing from the tracked inventory (ESI data lag).
+  Source: the next FIFO lot of the realized-profit ledger, else the asset's
+  acquisition cost. Fallback: the current order price, labelled
+  "market_order_fallback" in the UI with a warning banner.
 
   acquisition_source values:
     "manufactured"          → item was built; cost = unit_build_cost from job
@@ -65,8 +61,11 @@ Component 1 — Your Recent Sales  (20% weight)
 
 Component 2 — Current Market Hub Price  (up to 35% weight, volatility-dampened)
 ─────────────────────────────────────────────────────────────────────────────────
-  Source: market_pricing_service.get_type_price_map(side="sell", hub="jita") —
-  the current lowest sell order(s) at Jita 4-4 (region 10000002).
+  Source: the cached Jita 4-4 sell levels with our own open sell orders taken
+  out (every tracked corp and pilot), smoothed like market pricing
+  (orderbook_smoothing over orderbook_depth levels). Our own asking price is no
+  market price: counted in, the advice followed itself when we were in front.
+  Without cached levels: market_pricing_service.get_type_price_map(side="sell").
 
   [B] Volatility-dampened weight:
     The raw 35% weight is reduced when the market has been volatile:
@@ -80,18 +79,13 @@ Component 2 — Current Market Hub Price  (up to 35% weight, volatility-dampened
 
     The released weight is redistributed proportionally to other components.
 
-Component 3 — Market Trend  (15% weight)
+Component 3 — Recent Trades  (15% weight)
 ─────────────────────────────────────────
-  Source: MarketHistoryService.get_price_stats() — Jita daily OHLC from
-  MarketHistoryModel.
-
-      adjustment_factor = 1.0 + (trend_pct / 100 × 0.5)
-      market_trend_price = avg_42w × adjustment_factor
-
-  where trend_pct = ((avg_7d - avg_42w) / avg_42w) × 100.
-
-  A rising market nudges the advised price up by half the observed trend rate;
-  a falling market nudges it down.
+  Source: MarketHistoryService.get_recent_trade_price() — the volume-weighted
+  close of the last planner_vwap_days trading days (5 by default) within 30
+  days, the same figure the daily planner prices with (vwap_5d). No component
+  without a trade in 30 days. Replaces the 42-week average with a trend nudge,
+  a stale anchor for an item whose price moved this year.
 
 Component 4 — Supply/Demand Signal  (15% weight)           [replaces Liquidity]
 ────────────────────────────────────────────────────────────────────────────────
@@ -217,7 +211,11 @@ Computed for both the advised price and the current order price.
 Data sources:
   - MarketOrderbookViewCacheModel / market_orderbook_cache_repo:
     cached Jita 4-4 sell orderbook levels [[price, volume], ...].
-  - MarketHistoryModel avg_daily_volume: total market daily volume for the item.
+  - MarketHistoryModel avg_daily_volume: the region's traded volume over the
+    last 30 calendar days divided by 30 (ESI has no row for a day without a
+    trade, so a mean over the rows overstated thin markets, up to 20×).
+  - The order book levels exclude our own sell orders, so our order is not
+    counted twice (as our quantity and as volume at our price level).
 
 Formula (two stages):
 
@@ -322,8 +320,8 @@ answer different strategic questions.
 The "reasoning" caption lists which components contributed and the confidence
 band. For example:
 
-    "Based on: Your cost basis (floor), Your recent sales (12 samples),
-     Current market hub price, Market rising (+3.2%). Confidence: high."
+    "Based on: Your recent sales (12 samples), Hub price,
+     Recent trades (volume-weighted). Confidence: high."
 
 
 ────────────────────────────────────────────────────────────────────────────────

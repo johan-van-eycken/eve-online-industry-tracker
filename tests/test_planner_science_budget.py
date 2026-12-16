@@ -78,3 +78,17 @@ def test_the_stock_pass_draws_on_the_science_pot():
     dropped = {}
     assert assigner._charge_stock(_copy(3 * M), budget, dropped) is False   # 2M of the pot left
     assert dropped == {2: "wallet"} and assigner._stock_drops[0]["pass"] == "stock"
+
+
+def test_nested_and_later_batch_invention_inputs_get_a_hub_price():
+    # A nested sub-build's datacore and the later-batch plan's decryptor: the planner re-prices them,
+    # so it asks the hub for them too (else they read "no hub price").
+    asked = []
+    svc = _bare_service()
+    svc._market_pricing = SimpleNamespace(get_type_price_map=lambda type_ids, hub, side: (
+        asked.extend(type_ids) or {t: {"unit_price": 100.0} for t in type_ids}))
+    row = {"type_id": 1, "manufacturing_job": {
+        "expected_invention_materials": {"20410": {"type_id": 20410, "quantity": 2.4, "invented_blueprint_type_id": 9}},
+        "invention_bpc_plan": {"per_attempt_materials": {"34201": {"type_id": 34201, "quantity": 1}}}}}
+    svc._get_material_prices([row], {}, {}, "jita")
+    assert {20410, 34201} <= set(asked)

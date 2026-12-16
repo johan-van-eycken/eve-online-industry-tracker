@@ -63,12 +63,14 @@ def count_in_progress(
 def stock_gaps(
     *, bpo_type_ids: Iterable[int], bpc_counts: dict[int, int], in_progress: dict[int, float],
     invention_source_index: dict[int, int], min_bpc: int, min_invented: int,
-    product_of: Callable[[int], int | None],
+    product_of: Callable[[int], int | None], include_non_sources: bool = False,
 ) -> list[StockGap]:
     """A "copy" gap per owned BPO type that is an invention source and has
     fewer than `min_bpc` BPCs, an "invent" gap per T2 blueprint inventable
     from an owned BPO below `min_invented`. A T1 product builds from its BPO
-    (ChainPlanner._prefer_free_bpo), so only invention needs copies."""
+    (ChainPlanner._prefer_free_bpo), so only invention needs copies;
+    `include_non_sources` (idle science) copies every owned BPO: a T1 BPC
+    lets a parallel job run next to the BPO."""
     owned = {int(t) for t in bpo_type_ids}
     sources = {int(s) for s in invention_source_index.values()}
 
@@ -77,7 +79,7 @@ def stock_gaps(
 
     gaps = [
         StockGap("copy", bp, None, _have(bp), min_bpc, product_of(bp))
-        for bp in sorted(owned) if bp in sources and _have(bp) < min_bpc
+        for bp in sorted(owned) if (include_non_sources or bp in sources) and _have(bp) < min_bpc
     ]
     gaps.extend(
         StockGap("invent", int(t2), int(src), _have(int(t2)), min_invented, product_of(int(t2)))

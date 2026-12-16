@@ -594,6 +594,7 @@ class IndustryService(
                     "take_quantity": take_quantity,
                     "buy_quantity": buy_quantity,
                     "unit_price": unit_price,
+                    "buy_unit_price": buy_unit_price,
                     "price_source": price_source,
                     "sourcing_strategy": recommendation_action,
                     "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
@@ -941,9 +942,18 @@ class IndustryService(
             if type_id <= 0:
                 continue
             existing = aggregated.get(type_id)
+            # A leg with nothing taken is bought at its unit price: kept as buy_unit_price, so a merged
+            # take + buy line still says what its bought part costs (the planner re-prices only that part).
+            leg_buy_price = entry.get("buy_unit_price")
+            if leg_buy_price is None and not int(entry.get("take_quantity") or 0):
+                leg_buy_price = entry.get("unit_price")
             if existing is None:
                 aggregated[type_id] = dict(entry)
+                if leg_buy_price is not None:
+                    aggregated[type_id]["buy_unit_price"] = leg_buy_price
                 continue
+            if existing.get("buy_unit_price") is None and leg_buy_price is not None:
+                existing["buy_unit_price"] = leg_buy_price
             previous_quantity = int(existing.get("quantity") or 0)
             existing_line_total = IndustryService._as_float(existing.get("line_total"))
             if existing_line_total is None:
@@ -1786,6 +1796,11 @@ class IndustryService(
         )
         if activity == "manufacturing" and bool(build_from_bpc) and source["runs"] <= 0:
             return None
+        # A sub-build needs an owned BPO or BPC, or an invention path: the planner buys an input it
+        # cannot build, so a build on a blueprint nobody owns priced it low (plan 69: ~28M vs 37.8M).
+        if (activity == "manufacturing" and not has_invention_path
+                and source["blueprint_source_kind"] in ("unowned_blueprint_copy", "blueprint_sde_fallback")):
+            return None
         runs, planned_quantity = source["runs"], source["planned_quantity"]
         blueprint_material_efficiency = source["blueprint_material_efficiency"]
         blueprint_time_efficiency = source["blueprint_time_efficiency"]
@@ -2473,6 +2488,17 @@ class IndustryService(
                     "job_cost": child_plan.get("total_job_cost"),
                     "nested": child_plan.get("recursive_activity_breakdown") or {},
                     "recommended_action": "build",
+                    # What the parent's lines hold for this sub-build: the Daily Planner swaps it for a
+                    # purchase when it cannot build it (material_reprice).
+                    "blueprint_type_id": child_plan.get("blueprint_type_id"),
+                    "leaf_materials": [
+                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total")}
+                        for entry in (child_plan.get("leaf_materials") or []) if isinstance(entry, dict)
+                    ],
+                    "invention_materials": [
+                        {key: entry.get(key) for key in ("type_id", "invented_blueprint_type_id", "quantity", "line_total")}
+                        for entry in (child_plan.get("expected_invention_materials") or []) if isinstance(entry, dict)
+                    ],
                 }
                 child_tree_node = self._normalize_nested_owned_blueprint_copy_tree(
                     cast(dict[str, Any] | None, child_plan.get("tree_node")),

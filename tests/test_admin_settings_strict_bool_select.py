@@ -35,9 +35,9 @@ HUB = ("daily_planner", "planner_market_hub")
 
 # --- the schema --------------------------------------------------------------------------
 
-def test_every_setting_is_a_number_bool_or_select():
+def test_every_setting_is_a_number_bool_select_or_str():
     types = {spec["type"] for cat in ADMIN_SETTINGS_SCHEMA.values() for spec in cat["settings"].values()}
-    assert types <= {"int", "float", "bool", "select"}   # no free "str" left: each type is checked
+    assert types <= {"int", "float", "bool", "select", "str"}
 
 
 def test_no_bool_or_select_is_startup_critical():

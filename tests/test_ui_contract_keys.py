@@ -605,9 +605,11 @@ def test_sell_stats_skip_an_unknown_price():
     from streamlit_ui.pages import marketorders as page
 
     stats = page._compute_sell_stats([
-        {"price": None, "volume_remain": 10, "hub_price": 1.0, "cost_basis": 2.0, "cost_basis_source": "asset",
-         "price_unknown_reason": "order price unreadable"},
-        {"price": 3.0, "volume_remain": 10, "hub_price": 1.0, "cost_basis": 2.0, "cost_basis_source": "asset"},
+        # Shaped like an enriched order: total_price (None when the price is unknown), no volume_remain.
+        {"price": None, "total_price": None, "volume": "10/10", "hub_price": 1.0, "cost_basis": 2.0,
+         "cost_basis_source": "asset", "price_unknown_reason": "order price unreadable"},
+        {"price": 3.0, "total_price": 30.0, "volume": "10/10", "hub_price": 1.0, "cost_basis": 2.0,
+         "cost_basis_source": "asset"},
     ])
     assert stats["below_cost_count"] == 2
     assert stats["below_cost_isk"] == 30.0
