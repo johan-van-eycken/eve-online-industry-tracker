@@ -196,3 +196,85 @@ def test_later_batch_invention_inputs_are_repriced():
     assert (line["unit_price"], line["line_total"]) == (140_000.0, 280_000.0)
     assert row["manufacturing_job"]["total_cost"] == pytest.approx(cost)  # later batches are not this batch's cost
     assert plan["per_attempt_materials"][str(DATACORE)]["unit_price"] == 100_000.0  # the cache keeps its own
+
+
+COMPONENT, TRIT = 6200, 34
+
+
+def _parent_with_sub_build(invention=None):
+    """Parent batch: 5 Tritanium of its own + a sub-built Component (10 Tritanium, job fee 3).
+    The overview merged the Tritanium into one line: 15 x 5 = 75; job fees 10 + 3."""
+    trit = {"type_id": TRIT, "type_name": "Tritanium", "quantity": 15, "take_quantity": 0, "buy_quantity": 15,
+            "unit_price": 5.0, "buy_unit_price": 5.0, "line_total": 75.0}
+    child = {"type_id": COMPONENT, "type_name": "Component", "quantity": 1, "blueprint_type_id": 9300,
+             "job_cost": 3.0, "build_total_cost": 53.0, "recommended_action": "build",
+             "leaf_materials": [{"type_id": TRIT, "quantity": 10, "take_quantity": 0, "buy_quantity": 10,
+                                 "line_total": 50.0}],
+             "invention_materials": []}
+    mj = {"runs": 1, "time_seconds": 3600, "procurement_materials": {str(TRIT): trit},
+          "materials": {str(COMPONENT): {"type_id": COMPONENT, "type_name": "Component", "quantity": 1},
+                        str(TRIT): {"type_id": TRIT, "type_name": "Tritanium", "quantity": 5}},
+          "recursive_activity_breakdown": {f"manufacturing:{COMPONENT}": child},
+          "total_job_cost": 13.0, "material_cost": 75.0, "total_cost": 88.0}
+    if invention:
+        mj["expected_invention_materials"] = invention
+        child["invention_materials"] = [dict(line) for line in invention.values()]
+        extra = sum(line["line_total"] for line in invention.values())
+        mj["invention_material_cost"] = extra
+        mj["material_cost"] += extra
+        mj["total_cost"] += extra
+        child["build_total_cost"] += extra
+    row = {"type_id": 7200, "quantity": 1, "net_proceeds": 2000.0, "manufacturing_job": mj}
+    apply_profit_metrics(row)
+    return row
+
+
+PRICES = {TRIT: {"spot_sell_price": 5.0}, COMPONENT: {"spot_sell_price": 1000.0}}
+
+
+def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
+    row = _parent_with_sub_build()
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: False)
+    mj = row["manufacturing_job"]
+    assert mj["procurement_materials"][str(TRIT)]["quantity"] == 5
+    assert mj["procurement_materials"][str(TRIT)]["line_total"] == pytest.approx(25.0)
+    line = mj["procurement_materials"][str(COMPONENT)]
+    assert (line["quantity"], line["buy_quantity"], line["unit_price"]) == (1, 1, 1000.0)
+    assert mj["total_job_cost"] == pytest.approx(10.0)
+    assert mj["material_cost"] == pytest.approx(1025.0)
+    assert mj["total_cost"] == pytest.approx(1035.0)
+    assert row["profit_amount"] == pytest.approx(965.0)
+    assert mj["materials"][str(COMPONENT)]["unit_price"] == 1000.0
+
+
+def test_a_sub_build_the_planner_can_do_stays_built():
+    row = _parent_with_sub_build()
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: bp == 9300)
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(88.0)
+    assert str(COMPONENT) not in row["manufacturing_job"]["procurement_materials"]
+
+
+def test_a_bought_sub_build_drops_its_invention_inputs():
+    invention = {f"{DATACORE}@9300": {"type_id": DATACORE, "type_name": "Datacore", "quantity": 0.5,
+                                      "invented_blueprint_type_id": 9300, "unit_price": 100.0, "line_total": 50.0}}
+    row = _parent_with_sub_build(invention)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp: False)
+    mj = row["manufacturing_job"]
+    assert mj["expected_invention_materials"] == {}
+    assert mj["invention_material_cost"] == pytest.approx(0.0)
+    assert mj["total_cost"] == pytest.approx(1035.0)
+
+
+def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
+    row = _parent_with_sub_build()
+    reprice_at_planner_prices([row], {TRIT: {"spot_sell_price": 5.0}}, can_sub_build=lambda bp: False)
+    mj = row["manufacturing_job"]
+    assert mj["total_cost"] == pytest.approx(88.0)
+    assert mj["overview_priced_inputs"] == ["Component"]
+
+
+def test_the_cached_sub_build_row_is_not_changed():
+    cached = _parent_with_sub_build()
+    reprice_at_planner_prices([dict(cached)], PRICES, can_sub_build=lambda bp: False)
+    assert cached["manufacturing_job"]["procurement_materials"][str(TRIT)]["quantity"] == 15
+    assert cached["manufacturing_job"]["total_job_cost"] == 13.0

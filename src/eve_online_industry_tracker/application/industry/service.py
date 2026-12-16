@@ -2488,6 +2488,18 @@ class IndustryService(
                     "job_cost": child_plan.get("total_job_cost"),
                     "nested": child_plan.get("recursive_activity_breakdown") or {},
                     "recommended_action": "build",
+                    # What the parent's lines hold for this sub-build: the Daily Planner swaps it for a
+                    # purchase when it cannot build it (material_reprice).
+                    "blueprint_type_id": child_plan.get("blueprint_type_id"),
+                    "build_total_cost": build_total_cost,
+                    "leaf_materials": [
+                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total")}
+                        for entry in (child_plan.get("leaf_materials") or []) if isinstance(entry, dict)
+                    ],
+                    "invention_materials": [
+                        {key: entry.get(key) for key in ("type_id", "invented_blueprint_type_id", "quantity", "line_total")}
+                        for entry in (child_plan.get("expected_invention_materials") or []) if isinstance(entry, dict)
+                    ],
                 }
                 child_tree_node = self._normalize_nested_owned_blueprint_copy_tree(
                     cast(dict[str, Any] | None, child_plan.get("tree_node")),

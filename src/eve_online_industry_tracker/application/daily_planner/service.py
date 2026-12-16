@@ -10,7 +10,7 @@ import json
 import logging
 import math
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -31,6 +31,7 @@ from eve_online_industry_tracker.application.daily_planner.character_assigner im
     _SkillGate,
     sole_blueprint_owners,
 )
+from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import owner_character_id
 from eve_online_industry_tracker.application.daily_planner.feedback_processor import FeedbackProcessor
 from eve_online_industry_tracker.application.daily_planner.input_row import (
     PlannerInputError,
@@ -844,7 +845,8 @@ class DailyPlannerService:
         # Decide on what the buy actions pay: the overview's material prices can come from another
         # source (plan 69). The variant rows are the same dicts, so they are re-priced too.
         with _ComputeStep(self, "re-pricing materials at the planner's prices"):
-            reprice_at_planner_prices(all_overview_rows, price_map)
+            reprice_at_planner_prices(all_overview_rows, price_map, can_sub_build=self._corp_bpo_free(
+                bpo_assets_by_type_id, busy_item_ids))
             input_rows = [PlannerInputRow.from_overview(row, meta_groups=self._meta_resolver) for row in overview_rows]
 
         buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
@@ -1678,6 +1680,11 @@ class DailyPlannerService:
                     if isinstance(line, dict) and int(line.get("type_id") or 0) > 0:
                         type_ids.add(int(line["type_id"]))
             type_ids.update((orow.get_batch_materials(row) or {}).keys())
+            # A sub-build's leaf materials: its blueprint need not be owned, so blueprint_data may lack it.
+            for child in (mj.get("recursive_activity_breakdown") or {}).values():
+                for leaf in (child.get("leaf_materials") or []) if isinstance(child, dict) else []:
+                    if isinstance(leaf, dict) and int(leaf.get("type_id") or 0) > 0:
+                        type_ids.add(int(leaf["type_id"]))
         missing = sorted(t for t in type_ids if not _has_depth_price(market_depth.get(t)))
         if not missing:
             return {}
@@ -1688,6 +1695,15 @@ class DailyPlannerService:
             if isinstance(unit_price, (int, float)) and unit_price > 0:
                 out[type_id] = {"spot_sell_price": float(unit_price)}
         return out
+
+    @staticmethod
+    def _corp_bpo_free(bpo_assets_by_type_id: dict[int, list], busy_item_ids: set[int]) -> Callable[[int], bool]:
+        """Whether the planner can sub-build on a blueprint: a corp BPO of it that is in no running job
+        (ChainPlanner sub-builds only on corp BPOs; a BPO it claims later today is not known yet)."""
+        def free(blueprint_type_id: int) -> bool:
+            return any(owner_character_id(a) is None and int(_get_attr(a, "item_id") or 0) not in busy_item_ids
+                       for a in bpo_assets_by_type_id.get(int(blueprint_type_id)) or [])
+        return free
 
     def _blueprint_copy_flags(self, item_ids: set[int]) -> dict[int, bool]:
         """{item_id: is_blueprint_copy} from the character and corporation

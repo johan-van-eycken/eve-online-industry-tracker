@@ -517,3 +517,42 @@ def test_phase1_input_rows_carry_the_planner_material_price(session_provider, pl
     assert row.profit_amount == pytest.approx(580.0)
     assert phase1["overview_rows"][0] is row.raw
     assert cached["manufacturing_job"]["total_cost"] == pytest.approx(300.0)
+
+
+def _sub_build_row():
+    trit = {"type_id": 34, "type_name": "Tritanium", "quantity": 10, "take_quantity": 0, "buy_quantity": 10,
+            "unit_price": 4.0, "buy_unit_price": 4.0, "line_total": 40.0}
+    child = {"type_id": 7778, "type_name": "Component", "quantity": 10, "blueprint_type_id": 7777, "job_cost": 0.0,
+             "build_total_cost": 40.0, "recommended_action": "build", "invention_materials": [],
+             "leaf_materials": [{"type_id": 34, "quantity": 10, "take_quantity": 0, "buy_quantity": 10, "line_total": 40.0}]}
+    return {**GOOD_ROW, "net_proceeds": 100_000.0, "manufacturing_job": {
+        "runs": 20, "time_seconds": 3600, "material_cost": 40.0, "total_cost": 40.0, "total_job_cost": 0.0,
+        "procurement_materials": {"34": trit},
+        "materials": {"7778": {"type_id": 7778, "type_name": "Component", "quantity": 10}},
+        "recursive_activity_breakdown": {"manufacturing:7778": child}}}
+
+
+@pytest.mark.parametrize("corp_bpo, expected_cost", [(False, 10 * 1_000.0), (True, 40.0)])
+def test_phase1_buys_a_sub_build_without_a_free_corp_bpo(session_provider, planner_repo, tmp_path, corp_bpo, expected_cost):
+    admin = AdminSettingsManager(file_path=str(tmp_path / "admin.json"))
+    prices = {34: 4.0, 7778: 1_000.0}
+
+    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
+        return {int(t): {"unit_price": prices[int(t)]} for t in type_ids if int(t) in prices}
+
+    svc = DailyPlannerService(
+        industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [_sub_build_row()]),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        characters_service=SimpleNamespace(list_characters=lambda: []),
+        sales_history_service=SimpleNamespace(),
+        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        repo=planner_repo, admin_settings=admin, session_provider=session_provider,
+    )
+    svc._get_blueprint_data = lambda rows, extra_blueprint_type_ids=(): {}
+    bpo = SimpleNamespace(type_id=7777, item_id=77, blueprint_material_efficiency=10, blueprint_time_efficiency=20)
+    svc._index_blueprint_assets = lambda assets: ({7777: [bpo]} if corp_bpo else {}, {})
+
+    phase1 = svc._phase_1_collect()
+
+    (row,) = phase1["input_rows"]
+    assert row.raw["manufacturing_job"]["total_cost"] == pytest.approx(expected_cost)

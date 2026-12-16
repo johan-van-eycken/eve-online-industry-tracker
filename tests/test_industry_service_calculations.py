@@ -1330,8 +1330,15 @@ def test_a_component_with_an_owned_blueprint_is_still_built(monkeypatch, owned) 
     )[7200]
     mj = row["manufacturing_job"]
 
-    assert mj["recursive_activity_breakdown"]["manufacturing:6200"]["recommended_action"] == "build"
+    child = mj["recursive_activity_breakdown"]["manufacturing:6200"]
+    assert child["recommended_action"] == "build"
     assert "6200" not in mj["procurement_materials"]
+    # What the planner needs to swap the sub-build for a purchase: its blueprint, cost and leaf lines.
+    assert child["blueprint_type_id"] == 9300
+    (leaf,) = child["leaf_materials"]
+    assert (leaf["type_id"], leaf["quantity"], leaf["line_total"]) == (34, 10, pytest.approx(50.0))
+    assert child["build_total_cost"] == pytest.approx(50.0 + float(child["job_cost"] or 0.0))
+    assert child["invention_materials"] == []
 
 
 def test_owned_datacores_are_valued_once_across_a_rows_inventions(monkeypatch) -> None:

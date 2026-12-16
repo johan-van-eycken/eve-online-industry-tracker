@@ -4,6 +4,7 @@ Heavy Entropic Disintegrator I at ~28M, the buy action at 37.8M)."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import price_map_unit_price
@@ -70,7 +71,81 @@ def _reprice_later_batch_plan(mj: dict[str, Any], price_map: dict[int, Any]) -> 
     mj["invention_bpc_plan"] = {**plan, "per_attempt_materials": copied}
 
 
-def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, Any]) -> None:
+def _take_out(lines: dict, part: dict, *, match: Callable[[dict], bool]) -> float:
+    """Take a sub-build's share (quantity, take/buy split, line_total) out of the merged line it went
+    into; the line goes when nothing is left. Returns the cost taken out."""
+    for key, line in list(lines.items()):
+        if not isinstance(line, dict) or not match(line):
+            continue
+        cost = orow._as_optional_float(part.get("line_total")) or 0.0
+        for field in ("quantity", "take_quantity", "buy_quantity"):
+            if line.get(field) is not None and part.get(field) is not None:
+                line[field] = line[field] - part[field]
+        if line.get("line_total") is not None:
+            line["line_total"] = float(line["line_total"]) - cost
+        if (orow._as_optional_float(line.get("quantity")) or 0.0) <= 1e-9:
+            del lines[key]
+        elif line.get("line_total") is not None:
+            line["unit_price"] = line["line_total"] / float(line["quantity"])
+        return cost
+    return 0.0
+
+
+def _buy_sub_builds(mj: dict[str, Any], price_map: dict[int, Any], can_sub_build: Callable[[int], bool],
+                    unpriced: list[str]) -> None:
+    """The overview builds an input on any owned blueprint or by invention; the planner only from a free
+    corp BPO. Every other direct sub-build is swapped for a purchase at the planner price: its leaf
+    materials, job fees and invention inputs come out of the row, the input goes in as a bought line."""
+    procurement = mj.get("procurement_materials")
+    if not isinstance(procurement, dict):
+        return
+    invention = mj.get("expected_invention_materials") if isinstance(mj.get("expected_invention_materials"), dict) else {}
+    for key, child in (mj.get("recursive_activity_breakdown") or {}).items():
+        if not (str(key).startswith("manufacturing:") and isinstance(child, dict)
+                and child.get("recommended_action") == "build" and "leaf_materials" in child):
+            continue
+        if can_sub_build(int(child.get("blueprint_type_id") or 0)):
+            continue
+        type_id, quantity = int(child.get("type_id") or 0), int(child.get("quantity") or 0)
+        price, _ = price_map_unit_price(price_map.get(type_id))
+        if price is None or quantity <= 0:
+            unpriced.append(str(child.get("type_name") or type_id))
+            continue
+        removed = sum(
+            _take_out(procurement, leaf, match=lambda line, t=int(leaf.get("type_id") or 0): int(line.get("type_id") or 0) == t)
+            for leaf in child["leaf_materials"])
+        inv_removed = sum(
+            _take_out(invention, part, match=lambda line, t=int(part.get("type_id") or 0),
+                      bp=part.get("invented_blueprint_type_id"): (
+                          int(line.get("type_id") or 0) == t and line.get("invented_blueprint_type_id") == bp))
+            for part in child.get("invention_materials") or [])
+        if inv_removed and orow._as_optional_float(mj.get("invention_material_cost")) is not None:
+            mj["invention_material_cost"] = float(mj["invention_material_cost"]) - inv_removed
+        line = procurement.get(str(type_id))
+        if isinstance(line, dict):
+            line["quantity"] = int(line.get("quantity") or 0) + quantity
+            line["buy_quantity"] = int(line.get("buy_quantity") or 0) + quantity
+            line["line_total"] = float(line.get("line_total") or 0.0) + quantity * price
+            line["unit_price"] = line["line_total"] / line["quantity"]
+            line["buy_unit_price"] = price
+        else:
+            procurement[str(type_id)] = {
+                "type_id": type_id, "type_name": child.get("type_name"), "quantity": quantity, "take_quantity": 0,
+                "buy_quantity": quantity, "unit_price": price, "buy_unit_price": price, "line_total": quantity * price,
+                "price_source": "planner_price_map", "sourcing_strategy": "buy"}
+        for entry in (mj.get("materials") or {}).values():
+            if isinstance(entry, dict) and int(entry.get("type_id") or 0) == type_id:
+                entry["unit_price"] = price
+        job_cost = orow._as_optional_float(child.get("job_cost")) or 0.0
+        if orow._as_optional_float(mj.get("total_job_cost")) is not None:
+            mj["total_job_cost"] = float(mj["total_job_cost"]) - job_cost
+        material_change = quantity * price - removed - inv_removed
+        mj["material_cost"] = float(mj["material_cost"]) + material_change
+        mj["total_cost"] = float(mj["total_cost"]) + material_change - job_cost
+
+
+def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, Any], *,
+                              can_sub_build: Callable[[int], bool] | None = None) -> None:
     """Every row's bought materials and expected invention inputs at
     price_map_unit_price (the shopping list's price), in place, with cost,
     profit, margin and ISK/h recomputed. A bought input without a planner
@@ -91,6 +166,12 @@ def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, A
                      if isinstance(mj.get(key), dict)},
         }
         unpriced: list[str] = []
+        if can_sub_build is not None:
+            _buy_sub_builds(mj, price_map, can_sub_build, unpriced)
+            changed_by_swap = mj["total_cost"] != total_cost
+            material_cost, total_cost = float(mj["material_cost"]), float(mj["total_cost"])
+        else:
+            changed_by_swap = False
         materials = mj.get("materials") if isinstance(mj.get("materials"), dict) else {}
         procurement = mj.get("procurement_materials")
         if isinstance(procurement, dict) and procurement:
@@ -115,6 +196,7 @@ def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, A
         if delta:
             mj["material_cost"] = material_cost + delta
             mj["total_cost"] = total_cost + delta
+        if delta or changed_by_swap:
             apply_profit_metrics(row)
     if missing:
         logger.warning("Daily planner: no hub price for %s; those inputs keep the overview price",
