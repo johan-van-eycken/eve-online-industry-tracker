@@ -600,7 +600,9 @@ def test_recursive_plan_marks_unknown_owned_cost_basis_when_inventory_has_no_cos
     assert material["uses_unknown_owned_cost_basis"] is True
 
 
-def test_nested_unowned_bpc_build_includes_copying_row(monkeypatch) -> None:
+def test_a_nested_material_without_an_owned_blueprint_is_bought_not_copied(monkeypatch) -> None:
+    # Was: the T1 material 6001 was built on a copy of a BPO nobody owns (a second copying row).
+    # A sub-build now needs an owned BPO or BPC, or an invention path (Johan, 2026-12-16).
     profile = {
         "installation_cost_modifier": 0.10,
         "material_efficiency_bonus": 0.0,
@@ -646,7 +648,9 @@ def test_nested_unowned_bpc_build_includes_copying_row(monkeypatch) -> None:
     manufacturing_job = next(row["manufacturing_job"] for row in rows if row.get("type_id") == 5002)
     job_tree = manufacturing_job["job_tree"]
 
-    assert _count_activity_nodes(job_tree, "copying") == 2
+    assert _count_activity_nodes(job_tree, "copying") == 1
+    assert "manufacturing:6001" not in (manufacturing_job.get("recursive_activity_breakdown") or {})
+    assert "6001" in manufacturing_job["procurement_materials"]
 
 
 def test_invention_material_rows_use_planner_actions() -> None:
@@ -1290,6 +1294,44 @@ def test_a_rejected_sub_build_spends_no_stock(monkeypatch) -> None:
 
     assert procurement["6200"]["quantity"] == 1                       # bought
     assert (procurement["34"]["take_quantity"], procurement["34"]["buy_quantity"]) == (5, 0)
+
+
+def _component_bp(**kw) -> SimpleNamespace:
+    return SimpleNamespace(**{
+        "type_id": 9300, "item_id": 93, "is_blueprint_copy": False, "blueprint_material_efficiency": 0,
+        "blueprint_time_efficiency": 0, "blueprint_runs": None, "location_id": None, "location_type": None,
+        "location_flag": None, "top_location_id": None, "container_name": None, "ship_name": None,
+        "is_singleton": True, "quantity": 1, **kw})
+
+
+@pytest.mark.parametrize("build_from_bpc", [True, False])
+def test_a_component_without_an_owned_blueprint_is_bought(monkeypatch, build_from_bpc) -> None:
+    # Plan 69: the overview built Heavy Entropic Disintegrator I from a blueprint the corp does not
+    # own (~28M), the planner bought it (37.8M). Building (10 x 5 = 50) beats buying (1000) here,
+    # but with no BPO, no BPC and no invention path the component is bought.
+    row = _invention_overview(
+        monkeypatch, blueprint_rows=_parent_with_cheap_component_rows(), build_from_bpc=build_from_bpc,
+        prices={34: 5.0, 6200: 1000.0},
+    )[7200]
+    mj = row["manufacturing_job"]
+
+    assert "manufacturing:6200" not in (mj.get("recursive_activity_breakdown") or {})
+    assert mj["procurement_materials"]["6200"]["quantity"] == 1
+
+
+@pytest.mark.parametrize("owned", [
+    ([], [_component_bp()], {}, {}, {}),
+    ([_component_bp(item_id=94, is_blueprint_copy=True, blueprint_runs=10)], [], {}, {}, {}),
+])
+def test_a_component_with_an_owned_blueprint_is_still_built(monkeypatch, owned) -> None:
+    row = _invention_overview(
+        monkeypatch, blueprint_rows=_parent_with_cheap_component_rows(),
+        prices={34: 5.0, 6200: 1000.0}, owned_assets=owned,
+    )[7200]
+    mj = row["manufacturing_job"]
+
+    assert mj["recursive_activity_breakdown"]["manufacturing:6200"]["recommended_action"] == "build"
+    assert "6200" not in mj["procurement_materials"]
 
 
 def test_owned_datacores_are_valued_once_across_a_rows_inventions(monkeypatch) -> None:

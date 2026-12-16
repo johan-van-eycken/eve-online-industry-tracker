@@ -1796,6 +1796,11 @@ class IndustryService(
         )
         if activity == "manufacturing" and bool(build_from_bpc) and source["runs"] <= 0:
             return None
+        # A sub-build needs an owned BPO or BPC, or an invention path: the planner buys an input it
+        # cannot build, so a build on a blueprint nobody owns priced it low (plan 69: ~28M vs 37.8M).
+        if (activity == "manufacturing" and not has_invention_path
+                and source["blueprint_source_kind"] in ("unowned_blueprint_copy", "blueprint_sde_fallback")):
+            return None
         runs, planned_quantity = source["runs"], source["planned_quantity"]
         blueprint_material_efficiency = source["blueprint_material_efficiency"]
         blueprint_time_efficiency = source["blueprint_time_efficiency"]
