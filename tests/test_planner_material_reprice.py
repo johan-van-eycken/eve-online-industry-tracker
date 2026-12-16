@@ -79,13 +79,51 @@ def test_same_price_changes_nothing():
         assert row[key] == pytest.approx(value)
 
 
+def _split_row():
+    """2 T1 from stock at an owned 10M, 3 bought at 28M: the overview's blended unit price is 20.8M."""
+    row = _row()
+    line = row["manufacturing_job"]["procurement_materials"][str(T1)]
+    line.update(take_quantity=2, buy_quantity=3, buy_unit_price=28_000_000.0,
+                unit_price=(2 * 10_000_000.0 + 3 * 28_000_000.0) / 5, line_total=2 * 10_000_000.0 + 3 * 28_000_000.0)
+    mj = row["manufacturing_job"]
+    mj["material_cost"] = line["line_total"] + 82 * 18_000.0
+    mj["total_cost"] = mj["material_cost"] + 1_000_000.0
+    apply_profit_metrics(row)
+    return row
+
+
 def test_stock_part_keeps_its_owned_cost():
-    # 2 from stock, 3 bought; the overview's blended unit price is 28M for all five.
-    row = _row(t1_take=2)
+    row = _split_row()
     reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0), PART: _price(spot=18_000.0)})
     line = row["manufacturing_job"]["procurement_materials"][str(T1)]
-    assert line["line_total"] == pytest.approx(2 * 28_000_000.0 + 3 * 37_800_000.0)
+    assert line["line_total"] == pytest.approx(2 * 10_000_000.0 + 3 * 37_800_000.0)
     assert line["unit_price"] == pytest.approx(line["line_total"] / 5)
+    assert line["buy_unit_price"] == pytest.approx(37_800_000.0)
+
+
+def test_split_line_at_the_same_buy_price_changes_nothing():
+    row = _split_row()
+    cost = row["manufacturing_job"]["total_cost"]
+    reprice_at_planner_prices([row], {T1: _price(spot=28_000_000.0), PART: _price(spot=18_000.0)})
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(cost)
+
+
+def test_split_line_without_its_buy_price_is_left_as_it_is():
+    row = _split_row()
+    del row["manufacturing_job"]["procurement_materials"][str(T1)]["buy_unit_price"]
+    cost = row["manufacturing_job"]["total_cost"]
+    reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0), PART: _price(spot=18_000.0)})
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(cost)
+
+
+def test_invention_inputs_from_stock_keep_their_owned_cost():
+    invention = {str(DATACORE): {"type_id": DATACORE, "type_name": "Datacore", "quantity": 4, "take_quantity": 4,
+                                 "buy_quantity": 0, "unit_price": 50.0}}
+    row = _row(t1_price=37_800_000.0, invention=invention)
+    cost = row["manufacturing_job"]["total_cost"]
+    reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0), PART: _price(spot=18_000.0),
+                                      DATACORE: _price(spot=150.0)})
+    assert row["manufacturing_job"]["total_cost"] == pytest.approx(cost)
 
 
 def test_invention_inputs_are_repriced():
@@ -132,3 +170,15 @@ def test_the_cached_overview_row_is_not_changed():
     assert cached["manufacturing_job"]["total_cost"] == pytest.approx(5 * 28_000_000.0 + 82 * 18_000.0 + 1_000_000.0)
     assert cached["manufacturing_job"]["procurement_materials"][str(T1)]["unit_price"] == pytest.approx(28_000_000.0)
     assert row["manufacturing_job"]["total_cost"] > cached["manufacturing_job"]["total_cost"]
+
+
+def test_aggregated_take_and_buy_legs_keep_the_buy_price():
+    from eve_online_industry_tracker.application.industry.service import IndustryService
+    take = {"type_id": T1, "quantity": 2, "take_quantity": 2, "buy_quantity": 0, "unit_price": 10_000_000.0,
+            "line_total": 20_000_000.0}
+    buy = {"type_id": T1, "quantity": 3, "unit_price": 28_000_000.0, "line_total": 84_000_000.0}
+    (line,) = IndustryService._aggregate_material_entries([take, buy])
+    assert (line["take_quantity"], line["buy_quantity"]) == (2, 3)
+    assert line["buy_unit_price"] == pytest.approx(28_000_000.0)
+    (only_buy,) = IndustryService._aggregate_material_entries([dict(buy)])
+    assert only_buy["buy_unit_price"] == pytest.approx(28_000_000.0)

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 def _reprice_lines(lines: dict, price_map: dict[int, Any], *, bought_key: str | None,
                    unpriced: list[str]) -> tuple[float, dict[int, float]]:
     """(cost change, {type_id: planner price}) of one line set, lines updated in place.
-    Only the bought part moves; a split line's unit price is taken as its bought part's old price."""
+    Only the bought part moves, from its buy_unit_price; a split line without one is left as it is."""
     delta = 0.0
     prices: dict[int, float] = {}
     for line in lines.values():
@@ -29,12 +29,19 @@ def _reprice_lines(lines: dict, price_map: dict[int, Any], *, bought_key: str | 
         old = orow._as_optional_float(line.get("unit_price"))
         if type_id <= 0 or bought <= 0 or old is None:
             continue
+        # A split line's unit price blends in the owned cost: only its own buy price says what the bought part cost.
+        old_buy = orow._as_optional_float(line.get("buy_unit_price"))
+        if old_buy is None and bought < quantity:
+            continue
+        old_buy = old if old_buy is None else old_buy
         price, _ = price_map_unit_price(price_map.get(type_id))
         if price is None:
             unpriced.append(str(line.get("type_name") or type_id))
             continue
         prices[type_id] = price
-        change = bought * (price - old)
+        if "buy_unit_price" in line:
+            line["buy_unit_price"] = price
+        change = bought * (price - old_buy)
         if not change:
             continue
         delta += change
@@ -79,7 +86,7 @@ def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, A
             delta, _ = _reprice_lines(materials, price_map, bought_key="buy_quantity", unpriced=unpriced)
         invention = mj.get("expected_invention_materials")
         if isinstance(invention, dict) and invention:
-            inv_delta, _ = _reprice_lines(invention, price_map, bought_key=None, unpriced=unpriced)
+            inv_delta, _ = _reprice_lines(invention, price_map, bought_key="buy_quantity", unpriced=unpriced)
             if inv_delta and orow._as_optional_float(mj.get("invention_material_cost")) is not None:
                 mj["invention_material_cost"] = float(mj["invention_material_cost"]) + inv_delta
             delta += inv_delta
