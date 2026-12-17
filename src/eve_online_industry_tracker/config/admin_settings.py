@@ -455,6 +455,16 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "max": 100,
                 "label": "Component stock: plans looked back",
             },
+            "planner_component_priority_return": {
+                "type": "float",
+                "default": 2.0,
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.5,
+                "format": "%.1f",
+                "label": "Component builds before jobs under (%/day)",
+                "help": "Manufacture jobs under this return on capital per day get cash and slots after build-ahead and component stock; 0 turns this off.",
+            },
             "planner_min_margin_pct": {
                 "type": "float",
                 "default": 10.0,

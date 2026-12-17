@@ -305,82 +305,18 @@ class CharacterAssigner:
         # Extra (parallel) jobs of a product: {id(decision): lane}, see _parallel_step.
         claim_parallel = getattr(chain_plan, "claim_parallel_blueprint", None)
         lanes: dict[int, dict[str, Any] | None] = {}
-        for pass_decisions in (top_level, None):
-            if pass_decisions is None:
-                # Blueprints claimed for a job that
-                # got no action go back; rows not built for them are planned
-                # again, before any sub-component takes a slot.
-                replan = getattr(chain_plan, "replan_released", None)
-                undo = getattr(chain_plan, "undo_replan", None)
-                tried: set[int] = set()
-                for _pass in range(MAX_REPLAN_PASSES if callable(replan) else 0):
-                    release, used_by = _unused_claims(top_level, emitted, bpc_pool)
-                    eligible = {int(d.type_id) for d in top_level if not emitted.get(id(d)) and id(d) not in tried}
-                    revived = replan(release, used_by, eligible)
-                    if not revived:
-                        break
-                    for decision in revived:
-                        tried.add(id(decision))
-                        actions = _assign_one(decision)
-                        if not actions and callable(undo):
-                            # Still nothing to do today: back to its
-                            # not-built plan, saying why.
-                            undo(decision, _replan_cause(decision, char_slots))
-                            bpc_pool["releases"] = [e for e in bpc_pool.get("releases") or [] if e[0] is not decision]
-                            continue
-                        logger.info("CharacterAssigner: type_id=%s re-planned after a blueprint release", decision.type_id)
-                        emitted[id(decision)] = actions
-                        assigned_actions.extend(actions)
-                else:
-                    if callable(replan):
-                        # The last pass may have undone a re-plan: reword
-                        # the rows still not built from the final ledger,
-                        # once the BPCs rows took from the pool are booked,
-                        # so a taken BPC is not called free.
-                        _release, used_by = _unused_claims(top_level, emitted, bpc_pool)
-                        replan({}, used_by, set())
-                # A parent with no manufacture action
-                # (owner binding, no slot) gets no sub-builds either: a
-                # component's quantity is its parents' need.
-                # Every parent with sub-manufacture requests (the plan's
-                # requests_by_parent), not only those a current sub decision
-                # names: a later re-size would otherwise revive the
-                # sub-builds of a parent not built today.
-                requesters = {
-                    int(p) for d in sub_components for p in d.overview_row.get("requested_by_type_ids") or []
-                } | {int(p) for p in getattr(chain_plan, "sub_request_parent_type_ids", None) or ()}
-                no_build = {
-                    int(d.type_id) for d in top_level
-                    if d.decision == "build" and int(d.type_id) in requesters
-                    and not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
-                }
-                scale = charger.scale if charger is not None else {}
-                if (fell_back or no_build or scale) and callable(resize):
-                    # Their components were sized for the research-first
-                    # batch, or the whole batch of a parent cut to the
-                    # wallet: re-plan them for the batch actually built,
-                    # before any sub-component takes a slot.
-                    resized = (
-                        resize(set(fell_back), dropped=no_build, scale=scale) if scale
-                        else resize(set(fell_back), dropped=no_build) if no_build else resize(set(fell_back))
-                    )
-                    sub_components = [d for d in resized if d.decision in ("build", "pause")]
-                    if charger is not None:
-                        charger.carry_reservations(sub_components)
-                    rebuild = getattr(chain_plan, "rebuild_decisions", None)
-                    # One ItemDecision per type_id: the planner's own merge.
-                    chain_plan.decisions[:] = rebuild(resized) if callable(rebuild) else [
-                        *(d for d in chain_plan.decisions if not d.is_sub_component), *sub_components,
-                    ]
-                    logger.info(
-                        "CharacterAssigner: re-sized the sub-components for type_id(s) %s (built from "
-                        "their kept BPO row), scaled those of %s (cut to the wallet or market) and "
-                        "dropped those of %s (no manufacture today)",
-                        sorted(fell_back), sorted(scale), sorted(no_build),
-                    )
-                pass_decisions = sub_components
-            for decision, extra in (_with_extras(top_level, slots, self._job_runs, self._job_value) if pass_decisions is top_level
-                                    else ((d, False) for d in pass_decisions)):
+        # Held back: build rows under this return on capital per day get cash
+        # and slots after build-ahead and component stock (0 turns it off).
+        threshold = float(_adm(admin_settings, "planner_component_priority_return") or 0.0)
+        low = [
+            d for d in top_level
+            if threshold > 0 and d.decision == "build" and d.capital_return_per_day is not None
+            and 100 * d.capital_return_per_day < threshold
+        ]
+        high = [d for d in top_level if all(d is not h for h in low)]
+
+        def _first_jobs(segment: list[ItemDecision]) -> None:
+            for decision, extra in _with_extras(segment, slots, self._job_runs, self._job_value):
                 if extra:
                     if callable(claim_parallel):
                         job = self._parallel_step(
@@ -391,51 +327,159 @@ class CharacterAssigner:
                             assigned_actions.append(job)
                     continue
                 actions = _assign_one(decision)
-                if pass_decisions is top_level:
-                    emitted[id(decision)] = actions
+                emitted[id(decision)] = actions
                 # Slots are consumed inside _assign_decision, as each action is
                 # created -- two research actions on one item must not share a slot.
                 assigned_actions.extend(actions)
 
-        # Leftover pass: manufacturing slots still free after every row (a
-        # first job that failed, an extra job without a blueprint) go to more
-        # jobs of the top-level products, best per slot-day first.
-        if callable(claim_parallel):
-            for decision in top_level:
-                while (job := self._parallel_step(
-                    lanes, decision, emitted, claim_parallel, char_slots, characters, skill_gate,
-                    bpc_pool, charger,
-                )) is not None:
-                    assigned_actions.append(job)
+        def _leftover(rows: list[ItemDecision]) -> None:
+            # Manufacturing slots still free after every row (a first job
+            # that failed, an extra job without a blueprint) go to more jobs
+            # of the top-level products, best per slot-day first.
+            if callable(claim_parallel):
+                for decision in rows:
+                    while (job := self._parallel_step(
+                        lanes, decision, emitted, claim_parallel, char_slots, characters, skill_gate,
+                        bpc_pool, charger,
+                    )) is not None:
+                        assigned_actions.append(job)
+
+        def _ahead_and_stock(held_back: list[ItemDecision]) -> list[AssignedAction]:
+            """Ahead pass: free manufacturing slots build the components of
+            the next batch of today's parents. Then the component stock pass:
+            one batch of the regular products' components. Every current
+            sub-build type is busy: a BPO sub-build does not claim the ledger,
+            and a held-back parent's sub job still needs its BPO. Returns the
+            stock actions."""
+            def busy() -> set[int]:
+                return {int(d.type_id) for d in chain_plan.decisions if d.is_sub_component} | {
+                    int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"
+                }
+
+            def free() -> bool:
+                return any(int(s.get("free_mfg", 0)) > 0 for s in char_slots.values())
+
+            ahead = getattr(chain_plan, "plan_ahead_sub_builds", None)
+            if callable(ahead) and free():
+                built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
+                for sub in ahead(built, busy()) if built else []:
+                    assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+            stock_builds = getattr(chain_plan, "plan_stock_sub_builds", None)
+            stock: list[AssignedAction] = []
+            if regular_products and callable(stock_builds) and free():
+                # Held-back rows may still take that stock today.
+                consumed: dict[int, int] = {}
+                for materials in [a.materials for a in assigned_actions if a.action_type == "manufacture"] + [
+                        orow.get_batch_materials(d.overview_row) for d in held_back]:
+                    for t, q in (materials or {}).items():
+                        consumed[int(t)] = consumed.get(int(t), 0) + int(q)
+                for sub in component_stock.rank_stock_builds(stock_builds(set(regular_products), consumed, busy())):
+                    stock.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+                assigned_actions.extend(stock)
+            return stock
+
+        stock_actions: list[AssignedAction] = []
+        if low:
+            _first_jobs(high)
+            _leftover(high)
+            stock_actions = _ahead_and_stock(low)
+            _first_jobs(low)
+        else:
+            _first_jobs(top_level)
+
+        # Blueprints claimed for a job that
+        # got no action go back; rows not built for them are planned
+        # again, before any sub-component takes a slot.
+        replan = getattr(chain_plan, "replan_released", None)
+        undo = getattr(chain_plan, "undo_replan", None)
+        tried: set[int] = set()
+        for _pass in range(MAX_REPLAN_PASSES if callable(replan) else 0):
+            release, used_by = _unused_claims(top_level, emitted, bpc_pool)
+            eligible = {int(d.type_id) for d in top_level if not emitted.get(id(d)) and id(d) not in tried}
+            revived = replan(release, used_by, eligible)
+            if not revived:
+                break
+            for decision in revived:
+                tried.add(id(decision))
+                actions = _assign_one(decision)
+                if not actions and callable(undo):
+                    # Still nothing to do today: back to its
+                    # not-built plan, saying why.
+                    undo(decision, _replan_cause(decision, char_slots))
+                    bpc_pool["releases"] = [e for e in bpc_pool.get("releases") or [] if e[0] is not decision]
+                    continue
+                logger.info("CharacterAssigner: type_id=%s re-planned after a blueprint release", decision.type_id)
+                emitted[id(decision)] = actions
+                assigned_actions.extend(actions)
+        else:
+            if callable(replan):
+                # The last pass may have undone a re-plan: reword
+                # the rows still not built from the final ledger,
+                # once the BPCs rows took from the pool are booked,
+                # so a taken BPC is not called free.
+                _release, used_by = _unused_claims(top_level, emitted, bpc_pool)
+                replan({}, used_by, set())
+        # A parent with no manufacture action
+        # (owner binding, no slot) gets no sub-builds either: a
+        # component's quantity is its parents' need.
+        # Every parent with sub-manufacture requests (the plan's
+        # requests_by_parent), not only those a current sub decision
+        # names: a later re-size would otherwise revive the
+        # sub-builds of a parent not built today.
+        requesters = {
+            int(p) for d in sub_components for p in d.overview_row.get("requested_by_type_ids") or []
+        } | {int(p) for p in getattr(chain_plan, "sub_request_parent_type_ids", None) or ()}
+        no_build = {
+            int(d.type_id) for d in top_level
+            if d.decision == "build" and int(d.type_id) in requesters
+            and not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
+        }
+        scale = charger.scale if charger is not None else {}
+        if (fell_back or no_build or scale) and callable(resize):
+            # Their components were sized for the research-first
+            # batch, or the whole batch of a parent cut to the
+            # wallet: re-plan them for the batch actually built,
+            # before any sub-component takes a slot.
+            resized = (
+                resize(set(fell_back), dropped=no_build, scale=scale) if scale
+                else resize(set(fell_back), dropped=no_build) if no_build else resize(set(fell_back))
+            )
+            sub_components = [d for d in resized if d.decision in ("build", "pause")]
+            if charger is not None:
+                charger.carry_reservations(sub_components)
+            rebuild = getattr(chain_plan, "rebuild_decisions", None)
+            # One ItemDecision per type_id: the planner's own merge.
+            chain_plan.decisions[:] = rebuild(resized) if callable(rebuild) else [
+                *(d for d in chain_plan.decisions if not d.is_sub_component), *sub_components,
+            ]
+            logger.info(
+                "CharacterAssigner: re-sized the sub-components for type_id(s) %s (built from "
+                "their kept BPO row), scaled those of %s (cut to the wallet or market) and "
+                "dropped those of %s (no manufacture today)",
+                sorted(fell_back), sorted(scale), sorted(no_build),
+            )
+        for decision in sub_components:
+            assigned_actions.extend(_assign_one(decision))
+
+        _leftover(top_level)
 
         # A parent whose components are sub-built today waits for them: it
         # starts at the next daily check (ChainPlanner counted that wait).
         _note_waiting_parents(chain_plan.decisions, assigned_actions)
-        # Ahead pass: manufacturing slots still free build the components of
-        # the next batch of today's parents, so that batch need not wait.
-        ahead = getattr(chain_plan, "plan_ahead_sub_builds", None)
-        if callable(ahead) and any(int(s.get("free_mfg", 0)) > 0 for s in char_slots.values()):
-            built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
-            busy = {int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"}
-            for sub in ahead(built, busy) if built else []:
-                assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
-        # Component stock pass: manufacturing slots still free build one batch
-        # of the regular products' components. Every current sub-build type is
-        # busy: a BPO sub-build does not claim the ledger.
-        stock_builds = getattr(chain_plan, "plan_stock_sub_builds", None)
-        if regular_products and callable(stock_builds) and any(
-            int(s.get("free_mfg", 0)) > 0 for s in char_slots.values()
-        ):
-            consumed: dict[int, int] = {}
-            for a in assigned_actions:
-                if a.action_type == "manufacture":
-                    for t, q in (a.materials or {}).items():
-                        consumed[int(t)] = consumed.get(int(t), 0) + int(q)
-            busy = {int(d.type_id) for d in chain_plan.decisions if d.is_sub_component} | {
-                int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"
-            }
-            for sub in component_stock.rank_stock_builds(stock_builds(set(regular_products), consumed, busy)):
-                assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+        if not low:
+            stock_actions = _ahead_and_stock([])
+        if low and stock_actions:
+            # Only a row the wallet cut, or that got no slot or cash; not one
+            # blocked by its blueprint's owner or by skills.
+            names = ", ".join(dict.fromkeys(a.type_name for a in stock_actions))
+            scale = charger.scale if charger is not None else {}
+            money = charger.money_dropped if charger is not None else set()
+            for d in low:
+                tid = int(d.type_id)
+                if scale.get(tid, 1.0) < 1 or tid in money or (
+                        not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
+                        and _replan_cause(d, char_slots) == "no free manufacturing slot"):
+                    _append_reason(d, f"wallet used for component stock: {names}")
 
         # Fill pass: research slots still free go to the candidates with no
         # science job yet, in rank order.
