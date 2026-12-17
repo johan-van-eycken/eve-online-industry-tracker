@@ -106,9 +106,8 @@ class PricingSuggestionService:
         relist_fraction: float | None = None
         fee_cost = cost_basis
         if paid_per_unit is not None:
-            # A price modification pays broker rate x (1 - (0.5 + 0.06 x Advanced Broker Relations)) of the new value.
-            abr_level = self._advanced_broker_relations_level(character_id=character_id)
-            relist_fraction = broker_fee * (1.0 - min(1.0, 0.5 + 0.06 * abr_level))
+            relist_fraction = market_fees.modification_fee_fraction(
+                broker_fee, self._advanced_broker_relations_level(character_id=character_id))
             fee_cost = cost_basis + paid_per_unit if cost_basis and cost_basis > 0 else cost_basis
 
         def broker_at(price: float | None) -> float:

@@ -97,3 +97,9 @@ def fees_from_stored_market_fees(raw: Any, settings: MarketFeeSettings) -> tuple
             broker_fee_fraction(settings, broker_relations_level=broker_relations, faction_standing=faction,
                                 corp_standing=corp),
             None)
+
+
+def modification_fee_fraction(broker_fraction: float, abr_level: int) -> float:
+    """The broker fee fraction of a price modification: broker rate x (1 - (0.5 + 0.06 x Advanced Broker
+    Relations)) of the new value."""
+    return broker_fraction * (1.0 - min(1.0, 0.5 + 0.06 * abr_level))
