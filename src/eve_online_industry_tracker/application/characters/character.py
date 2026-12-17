@@ -52,6 +52,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CHAR_SKILLQUEUE,
     ESI_CHAR_IMPLANTS,
     ESI_CHAR_ORDERS,
+    ESI_CHAR_ORDERS_HISTORY,
     ESI_CHAR_ASSETS,
     ESI_CHAR_ASSETS_NAMES,
     ESI_CHAR_BLUEPRINTS,
@@ -397,10 +398,12 @@ class Character:
     # -------------------
     # Save Market Orders
     # -------------------
-    def save_market_orders(self, market_orders: List[Dict[str, Any]]) -> None:
+    def save_market_orders(self, market_orders: List[Dict[str, Any]],
+                           closed_orders: Optional[List[Dict[str, Any]]] = None) -> None:
         """Save market orders to the database: the stored orders become this
         snapshot, also when it is empty (every order filled or cancelled; ESI
-        failures raise before this, a 304 gives the cached list)."""
+        failures raise before this, a 304 gives the cached list). closed_orders
+        (the order history) only go to the order issues, corp orders under the corp."""
         try:
             model_objects = [CharacterMarketOrdersModel(**order) for order in market_orders]
             self._db_app.session.query(CharacterMarketOrdersModel).filter_by(character_id=self.character_id).delete()
@@ -410,6 +413,14 @@ class Character:
                 self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
             market_order_issues_repo.record(
                 self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
+            if closed_orders:
+                market_order_issues_repo.record(
+                    self._db_app.session, [o for o in closed_orders if not o.get("is_corporation")],
+                    owner_kind="character", owner_id=self.character_id)
+                if self.corporation_id is not None:
+                    market_order_issues_repo.record(
+                        self._db_app.session, [o for o in closed_orders if o.get("is_corporation")],
+                        owner_kind="corporation", owner_id=self.corporation_id)
             self._db_app.session.commit()
 
             self.market_orders = market_orders
@@ -1426,6 +1437,18 @@ class Character:
     # -------------------
     # Market Orders
     # -------------------
+    def _closed_market_orders(self) -> List[Dict[str, Any]]:
+        """Closed and expired orders of the last 90 days, the character's and the corp orders it placed: the
+        corp's own order history misses some. Best-effort: a failure leaves the orders refresh as it is."""
+        try:
+            history = self._esi_client.esi_get(
+                ESI_CHAR_ORDERS_HISTORY.format(character_id=self.character_id), paginate=True)
+        except Exception as e:
+            logging.warning("Character order history unavailable for %s (%s): %s",
+                            self.character_name, self.character_id, e)
+            return []
+        return history if isinstance(history, list) else []
+
     def refresh_market_orders(self) -> None:
         """Fetch and update the character's market orders from ESI. Enrich with SDE and ESI data."""
         try:
@@ -1496,7 +1519,7 @@ class Character:
 
                 orders.append(new_order)
 
-            self.save_market_orders(orders)
+            self.save_market_orders(orders, self._closed_market_orders())
 
             # Assign loaded entries to self.market_orders for runtime access
             character_market_orders = (self._db_app.session.query(CharacterMarketOrdersModel).filter_by(character_id=self.character_id).all())

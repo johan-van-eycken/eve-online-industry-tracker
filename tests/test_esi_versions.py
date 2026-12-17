@@ -30,6 +30,7 @@ SPEC_ROUTES = {
     "ESI_CHAR_SKILLQUEUE": "/characters/{character_id}/skillqueue",
     "ESI_CHAR_IMPLANTS": "/characters/{character_id}/implants",
     "ESI_CHAR_ORDERS": "/characters/{character_id}/orders",
+    "ESI_CHAR_ORDERS_HISTORY": "/characters/{character_id}/orders/history",
     "ESI_CHAR_ASSETS": "/characters/{character_id}/assets",
     "ESI_CHAR_ASSETS_NAMES": "/characters/{character_id}/assets/names",
     "ESI_CHAR_BLUEPRINTS": "/characters/{character_id}/blueprints",

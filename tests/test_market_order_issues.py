@@ -125,3 +125,48 @@ def test_two_modifications_on_one_day_both_reach_the_order(app_session):
     app_session.commit()
 
     assert _per_unit_fees(app_session)[100] == 2.0
+
+
+def _pilot(app_session, esi_get, *, corporation_id=9):
+    from eve_online_industry_tracker.application.characters.character import Character
+    pilot = object.__new__(Character)
+    pilot._db_app = SimpleNamespace(session=app_session)
+    pilot.character_name, pilot.character_id, pilot.corporation_id = "Pilot", 2, corporation_id
+    pilot._esi_client = SimpleNamespace(esi_get=esi_get)
+    return pilot
+
+
+def test_a_pilots_order_history_records_corp_orders_under_the_corp(app_session):
+    def esi_get(path, **kw):
+        assert path == "/characters/2/orders/history" and kw.get("paginate")
+        # ESI leaves is_buy_order out of a sell order's history.
+        history = [_order(3, remain=0, is_corporation=True), _order(4, remain=0, is_corporation=False)]
+        return [{k: v for k, v in o.items() if k != "is_buy_order"} for o in history]
+
+    pilot = _pilot(app_session, esi_get)
+    pilot.save_market_orders([], pilot._closed_market_orders())
+
+    assert [(r.order_id, r.owner_kind, r.owner_id, r.is_buy_order) for r in app_session.query(MarketOrderIssueModel)
+            .order_by(MarketOrderIssueModel.order_id)] == [(3, "corporation", 9, False), (4, "character", 2, False)]
+
+
+def test_a_failing_pilot_history_call_does_not_stop_the_orders_save(app_session):
+    def esi_get(path, **kw):
+        raise RuntimeError("403")
+
+    pilot = _pilot(app_session, esi_get)
+    pilot.save_market_orders([{**_order(1), "character_id": 2}], pilot._closed_market_orders())
+
+    assert [r.order_id for r in app_session.query(MarketOrderIssueModel)] == [1]
+
+
+def test_a_corp_sale_from_an_order_only_a_pilots_history_saw_gets_its_fee(app_session):
+    pilot = _pilot(app_session, lambda path, **kw: [_order(2, issued="2026-12-11T08:27:40Z", remain=0,
+                                                              is_corporation=True)])
+    pilot.save_market_orders([], pilot._closed_market_orders())
+    _fee(app_session, 1, "2026-12-11T08:27:40Z", 1.0)
+    _sell(app_session, 99, "2026-12-11T08:27:50Z", 100.0, 1, type_id=35)
+    _sell(app_session, 100, "2026-12-11T08:28:00Z", 5.0, 10)
+    app_session.commit()
+
+    assert _per_unit_fees(app_session) == {100: 1.0}

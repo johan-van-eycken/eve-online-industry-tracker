@@ -15,7 +15,7 @@ def record(session: Any, orders: Iterable[dict[str, Any]], *, owner_kind: str, o
     now = datetime.now(timezone.utc)
     rows = [
         {"order_id": int(o["order_id"]), "issued": o["issued"], "owner_kind": owner_kind, "owner_id": int(owner_id),
-         "type_id": int(o["type_id"]), "location_id": o.get("location_id"), "is_buy_order": o.get("is_buy_order"),
+         "type_id": int(o["type_id"]), "location_id": o.get("location_id"), "is_buy_order": bool(o.get("is_buy_order")),
          "price": o.get("price"), "volume_total": o.get("volume_total"), "volume_remain": o.get("volume_remain"),
          "captured_at": now}
         for o in orders
