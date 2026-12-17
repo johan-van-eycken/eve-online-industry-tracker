@@ -1174,7 +1174,18 @@ class DailyPlannerService:
                 "min_invented": int(_adm(self._admin, "planner_min_invented_bpc_stock")),
                 "idle_copy_target": int(_adm(self._admin, "planner_idle_copy_target")),
             },
+            # Leftover manufacturing slots keep one batch of their components in stock.
+            regular_products=self._regular_products(),
         )
+
+    def _regular_products(self) -> set[int]:
+        """The products with a top-level build in at least min_plans of the
+        last window_plans plans; empty when min_plans is 0 (or unset)."""
+        min_plans = int(_adm(self._admin, "planner_component_stock_min_plans") or 0)
+        if min_plans <= 0:
+            return set()
+        window = int(_adm(self._admin, "planner_component_stock_window_plans") or 0)
+        return {t for t, n in self._repo.manufacture_plan_counts(window).items() if n >= min_plans}
 
     def _phase_7_shopping(
         self,

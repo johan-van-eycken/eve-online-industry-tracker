@@ -31,6 +31,7 @@ from eve_online_industry_tracker.application.daily_planner.assigned_invention im
     invention_probability_floor,
 )
 from eve_online_industry_tracker.application.daily_planner import blueprint_stock as _stock
+from eve_online_industry_tracker.application.daily_planner import component_stock
 from eve_online_industry_tracker.application.daily_planner import research_first
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import BlueprintLedger
 from eve_online_industry_tracker.application.daily_planner.chain_planner import (
@@ -135,6 +136,7 @@ class CharacterAssigner:
         budget: WalletBudget | None = None,
         corp_material_stock: dict[int, int] | None = None,
         blueprint_stock: dict[str, Any] | None = None,
+        regular_products: set[int] | None = None,
     ) -> list[AssignedAction]:
         """Return list of AssignedAction for all planned jobs.
 
@@ -148,7 +150,10 @@ class CharacterAssigner:
         (consumed in assignment order), its runs cut to what is affordable
         (_BuildCharger).
         blueprint_stock: phase 1's blueprint indexes and the two stock
-        minimums, for the stock pass (_stock_pass); None skips it."""
+        minimums, for the stock pass (_stock_pass); None skips it.
+        regular_products: the products built often enough to keep one batch
+        of their components in corp stock (ChainPlan.plan_stock_sub_builds),
+        on the manufacturing slots the ahead pass leaves; None or empty skips it."""
         now = _now()
         self.free_slots_after = {}
         self.slot_order = None
@@ -413,6 +418,23 @@ class CharacterAssigner:
             built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
             busy = {int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"}
             for sub in ahead(built, busy) if built else []:
+                assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+        # Component stock pass: manufacturing slots still free build one batch
+        # of the regular products' components. Every current sub-build type is
+        # busy: a BPO sub-build does not claim the ledger.
+        stock_builds = getattr(chain_plan, "plan_stock_sub_builds", None)
+        if regular_products and callable(stock_builds) and any(
+            int(s.get("free_mfg", 0)) > 0 for s in char_slots.values()
+        ):
+            consumed: dict[int, int] = {}
+            for a in assigned_actions:
+                if a.action_type == "manufacture":
+                    for t, q in (a.materials or {}).items():
+                        consumed[int(t)] = consumed.get(int(t), 0) + int(q)
+            busy = {int(d.type_id) for d in chain_plan.decisions if d.is_sub_component} | {
+                int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"
+            }
+            for sub in component_stock.rank_stock_builds(stock_builds(set(regular_products), consumed, busy)):
                 assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
 
         # Fill pass: research slots still free go to the candidates with no
@@ -806,6 +828,7 @@ class CharacterAssigner:
                        + _on_bpc_note(job)),
                 materials={t: math.ceil(q * share) for t, q in job["materials"].items()},
                 for_next_batch=True,
+                for_stock=bool(row.get("for_stock")),
                 blueprint_item_id=job.get("blueprint_item_id"),
                 **_job_fee(fee * share, None, "sub_manufacture", type_id),
             ))

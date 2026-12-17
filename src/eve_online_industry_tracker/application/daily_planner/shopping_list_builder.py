@@ -114,7 +114,9 @@ class ShoppingListBuilder:
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
 
                 shopping.append(_priced_line(
-                    mat_type_id, mat_name, net_required, "current_job", market_depth_cache, self._get_price,
+                    mat_type_id, mat_name, net_required,
+                    "component_stock" if getattr(action, "for_stock", False) else "current_job",
+                    market_depth_cache, self._get_price,
                     context=f"{action.action_type} type_id={action.type_id}",
                 ))
 

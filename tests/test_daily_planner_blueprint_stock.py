@@ -216,6 +216,7 @@ def test_service_passes_the_stock_inputs():
     seen = {}
     svc = DailyPlannerService.__new__(DailyPlannerService)
     svc._admin, svc._characters = None, None
+    svc._repo = SimpleNamespace(manufacture_plan_counts=lambda window: {})
     svc._character_assigner = SimpleNamespace(assign=lambda **kw: seen.update(kw) or [])
     phase1 = {
         "industry_jobs": [], "price_map": {}, "market_depth_cache": {}, "blueprint_data": {},

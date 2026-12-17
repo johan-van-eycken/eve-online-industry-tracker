@@ -149,7 +149,10 @@ def waiting_on(action: dict[str, Any], pending_buys: PendingBuys) -> list[str]:
     """The pending buy lines (item names) this job waits on: the materials it
     was short of at plan time that are not bought yet. A plan from before the
     link (no short_type_ids) waits on every pending line of its kind."""
-    pending = pending_buys.get(_BUY_CATEGORY.get(str(action.get("action_type") or ""), ""), {})
+    kind = str(action.get("action_type") or "")
+    pending = pending_buys.get(_BUY_CATEGORY.get(kind, ""), {})
+    if kind == "sub_manufacture":  # a stock job's inputs are component_stock lines
+        pending = {**pending, **pending_buys.get("component_stock", {})}
     short = action.get("short_type_ids")
     if short is None:
         return list(pending.values())

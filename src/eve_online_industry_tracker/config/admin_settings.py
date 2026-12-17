@@ -440,6 +440,21 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Minimum invented BPCs in stock per inventable T2",
                 "help": "Leftover research slots invent a T2 blueprint, inventable from an owned BPO, with fewer BPCs than this.",
             },
+            "planner_component_stock_min_plans": {
+                "type": "int",
+                "default": 5,
+                "min": 0,
+                "max": 30,
+                "label": "Component stock: builds of a product in the window",
+                "help": "A product with a top-level build in at least this many of the last plans keeps one batch of its components in corp stock; 0 turns component stock off.",
+            },
+            "planner_component_stock_window_plans": {
+                "type": "int",
+                "default": 30,
+                "min": 1,
+                "max": 100,
+                "label": "Component stock: plans looked back",
+            },
             "planner_min_margin_pct": {
                 "type": "float",
                 "default": 10.0,

@@ -1075,3 +1075,21 @@ def test_publish_plan_keeps_the_old_plan_active_when_a_write_fails() -> None:
     ])
     assert repo.get_active_plan().id == new_id
     assert [a.plan_id for a in repo.get_actions(new_id)] == [new_id]
+
+
+def test_manufacture_plan_counts_counts_top_level_builds_in_the_newest_plans() -> None:
+    repo, _ = _make_repo()
+    now = _now()
+    p1, p2, p3 = (repo.insert_plan(BuildPlanModel(created_at=now.replace(day=d), updated_at=now, status="archived"))
+                  for d in (1, 2, 3))
+
+    def _log(plan_id, action_type, type_id):
+        return DailyActionLogModel(plan_id=plan_id, generated_at=now, action_type=action_type, type_id=type_id,
+                                   type_name="x", status="pending", processed_for_feedback=False)
+
+    repo.insert_actions([
+        _log(p1, "manufacture", 590), _log(p3, "manufacture", 590), _log(p3, "manufacture", 590),
+        *(_log(p, "sub_manufacture", 591) for p in (p1, p2, p3)),
+    ])
+    assert repo.manufacture_plan_counts(2) == {590: 1}
+    assert repo.manufacture_plan_counts(3) == {590: 2}

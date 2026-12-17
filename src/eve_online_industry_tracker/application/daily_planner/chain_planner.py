@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr, utc_now as _now
@@ -24,7 +25,7 @@ from eve_online_industry_tracker.application.daily_planner.blueprint_ledger impo
     owner_character_id,
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
-from eve_online_industry_tracker.application.daily_planner import facility_bonus
+from eve_online_industry_tracker.application.daily_planner import component_stock, facility_bonus
 from eve_online_industry_tracker.application.daily_planner.item_decision_engine import slot_day_profit
 from eve_online_industry_tracker.application.daily_planner.models import (
     AssignedAction,
@@ -724,6 +725,43 @@ class ChainPlanner:
                 sub.overview_row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
             return subs
 
+        def _stock(regular_type_ids: set[int], taken: dict[int, int], busy: set[int]) -> list[ItemDecision]:
+            # One batch of each regular product's components in corp stock,
+            # net of the stock today's jobs take and the corp jobs running. No
+            # wait cost: no parent waits on it. Its buy reasons are discarded.
+            rows = {int(r.get("type_id") or 0): r for r in phase1_data.get("overview_rows") or [] if isinstance(r, dict)}
+            per_parent = []
+            for type_id in sorted(regular_type_ids):
+                row = rows.get(int(type_id))
+                if row is None:
+                    logger.info("ChainPlanner: regular product type_id=%s has no overview row; no component stock",
+                                type_id)
+                    continue
+                stand_in = SimpleNamespace(type_id=int(type_id), type_name=row.get("type_name"),
+                                           pipeline_stage="manufacturing", overview_row={})
+                per_parent.append((int(type_id), self._collect_sub_manufacture_requests(
+                    decision=stand_in, row={k: v for k, v in row.items() if k != "research_first"},
+                    bpo_assets_by_type_id=corp_bpo_assets_by_type_id,
+                    bpc_assets_by_type_id=corp_bpc_assets_by_type_id,
+                    product_to_blueprint=product_to_blueprint,
+                    ledger=ledger, top_level_build_types=top_level_build_types,
+                    owned_blueprint_type_ids=owned_types,
+                )))
+            merged = {t: r for t, r in self._merge_sub_requests(per_parent).items() if int(t) not in busy}
+            stock = phase1_data.get("corp_material_stock") or {}
+            running = component_stock.running_output(industry_jobs, blueprint_data)
+            have = {t: max(0, int(stock.get(t, 0)) - int(taken.get(t, 0))) + running.get(int(t), 0) for t in merged}
+            subs = self._resolve_sub_requests(merged, market_depth_cache, {**phase1_data, "corp_material_stock": have})
+            for sub in subs:
+                row = sub.overview_row
+                names = ", ".join(sorted(str(rows[p].get("type_name")) for p in row["requested_by_type_ids"]))
+                saving = row["market_buy_cost"] - row["sub_manufacture_cost"] - row["sub_install_fee"]
+                sub.decision_reason = (f"Stock: {row['quantity_needed']} of {row['quantity_requested']} for one "
+                                       f"batch of {names}; building saves {saving / 1e6:.1f}M")
+                row["for_stock"] = True
+                row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
+            return subs
+
         all_decisions = _rebuild(_sub_decisions(set()))
 
         # Logged once, and only for components that are actually sub-built.
@@ -815,6 +853,7 @@ class ChainPlanner:
             claim_parallel_blueprint=_claim_parallel,
             swap_to_fitting_bpc=_swap,
             plan_ahead_sub_builds=_ahead,
+            plan_stock_sub_builds=_stock,
         )
 
     @staticmethod
