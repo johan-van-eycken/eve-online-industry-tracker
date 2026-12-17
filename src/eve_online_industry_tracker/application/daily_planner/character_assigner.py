@@ -802,9 +802,11 @@ class CharacterAssigner:
                 estimated_cost_isk=cost, estimated_profit_isk=None, estimated_completion=None,
                 notes=(f"{sub.decision_reason}; cheaper to build than buy (market: "
                        f"{(row.get('market_buy_cost') or 0) / 1e6:.1f}M ISK); ends before the next daily check"
-                       + (f"; cut from {job['runs']} to {runs} runs" if runs < int(job["runs"]) else "")),
+                       + (f"; cut from {job['runs']} to {runs} runs" if runs < int(job["runs"]) else "")
+                       + _on_bpc_note(job)),
                 materials={t: math.ceil(q * share) for t, q in job["materials"].items()},
                 for_next_batch=True,
+                blueprint_item_id=job.get("blueprint_item_id"),
                 **_job_fee(fee * share, None, "sub_manufacture", type_id),
             ))
         return out
@@ -1424,8 +1426,9 @@ class CharacterAssigner:
                     estimated_completion=None,
                     notes=_sub_manufacture_notes(row, job, index, len(jobs)) + (
                         f"; sequential on the same BPO (later): starts after job {after}" if queued else ""
-                    ),
+                    ) + _on_bpc_note(job),
                     materials=job["materials"],
+                    blueprint_item_id=job.get("blueprint_item_id"),
                     # The component's fee per run x this job's runs (ChainPlanner).
                     **_job_fee(job.get("fee"), job.get("fee_unknown_reason"), "sub_manufacture", type_id),
                 ))
@@ -3204,6 +3207,12 @@ def _note_waiting_parents(decisions: list[ItemDecision], actions: list[AssignedA
         if action.action_type == "manufacture" and int(action.type_id) in waits:
             subs = ", ".join(dict.fromkeys(waits[int(action.type_id)]))
             action.notes = f"{action.notes}; starts at the next daily check, after the sub-build of {subs}"
+
+
+def _on_bpc_note(job: dict[str, Any]) -> str:
+    """Names the BPC a sub job runs on (ChainPlanner), else nothing."""
+    item_id = job.get("blueprint_item_id")
+    return f"; on BPC item {item_id}" if item_id is not None else ""
 
 
 def _sub_manufacture_notes(

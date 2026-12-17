@@ -103,10 +103,10 @@ def _take_out(lines: dict, part: dict, *, match: Callable[[dict], bool]) -> floa
     return 0.0
 
 
-def _buy_sub_builds(mj: dict[str, Any], price_map: dict[int, Any], can_sub_build: Callable[[int, int], bool],
+def _buy_sub_builds(mj: dict[str, Any], price_map: dict[int, Any], can_sub_build: Callable[[int, int, int], bool],
                     unpriced: list[str]) -> bool:
     """Whether any sub-build was swapped. The overview builds an input on any owned blueprint or by invention; the planner only from a free
-    corp BPO. Every other direct sub-build is swapped for a purchase at the planner price: its leaf
+    corp BPO, or free corp BPCs whose runs cover the input's quantity. Every other direct sub-build is swapped for a purchase at the planner price: its leaf
     materials, job fees and invention inputs come out of the row, the input goes in as a bought line."""
     procurement = mj.get("procurement_materials")
     if not isinstance(procurement, dict):
@@ -118,7 +118,7 @@ def _buy_sub_builds(mj: dict[str, Any], price_map: dict[int, Any], can_sub_build
                 and child.get("recommended_action") == "build" and "leaf_materials" in child):
             continue
         type_id, quantity = int(child.get("type_id") or 0), int(child.get("quantity") or 0)
-        if can_sub_build(int(child.get("blueprint_type_id") or 0), type_id):
+        if can_sub_build(int(child.get("blueprint_type_id") or 0), type_id, quantity):
             continue
         price, _ = price_map_unit_price(price_map.get(type_id))
         if price is None or quantity <= 0:
@@ -172,7 +172,7 @@ def _buy_sub_builds(mj: dict[str, Any], price_map: dict[int, Any], can_sub_build
 
 
 def reprice_at_planner_prices(rows: list[dict[str, Any]], price_map: dict[int, Any], *,
-                              can_sub_build: Callable[[int, int], bool] | None = None) -> None:
+                              can_sub_build: Callable[[int, int, int], bool] | None = None) -> None:
     """Every row's bought materials and expected invention inputs at
     price_map_unit_price (the shopping list's price), in place, with cost,
     profit, margin and ISK/h recomputed. A bought input without a planner

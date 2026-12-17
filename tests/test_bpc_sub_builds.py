@@ -1,0 +1,103 @@
+"""Sub-builds on free corp BPCs, when the component has no unclaimed corp BPO."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from eve_online_industry_tracker.application.daily_planner import chain_planner
+from test_chain_planner_keying import _SUB_PHASE1, _batch_materials, _bpo, _decision, _planner, _row
+from test_daily_planner_budget_assignment import _assign, _char, _parent, _sub
+
+
+def _bpc(item, runs, me=10, owner=None):
+    return SimpleNamespace(type_id=888, item_id=item, is_blueprint_copy=True, blueprint_runs=runs,
+                           blueprint_material_efficiency=me, blueprint_time_efficiency=20, character_id=owner)
+
+
+def _chain(bpcs, *, bpos=None, busy=()):
+    # The parent needs 100 x 54321: 10 runs of blueprint 888 (10 per run).
+    row = _row(materials=_batch_materials(**{"54321": 100}))
+    phase1 = {**_SUB_PHASE1, "bpo_assets_by_type_id": bpos or {}, "bpc_assets_by_type_id": {888: bpcs},
+              "busy_blueprint_item_ids": set(busy)}
+    parent = _decision(row)
+    return _planner().plan_chain([parent], phase1), parent
+
+
+def _plan(bpcs, **kwargs):
+    plan, parent = _chain(bpcs, **kwargs)
+    return [d for d in plan.decisions if d.is_sub_component], parent
+
+
+def test_a_component_with_only_corp_bpcs_is_sub_built_on_them_smallest_first():
+    (sub,), _ = _plan([_bpc(3, 80), _bpc(1, 5), _bpc(2, 14)])
+    jobs = sub.overview_row["sub_job_batches"]
+    assert [(j["blueprint_item_id"], j["runs"], j["after_job"]) for j in jobs] == [(1, 5, None), (2, 5, None)]
+    assert sub.overview_row["quantity_needed"] == 100
+
+
+def test_a_free_bpo_is_preferred_over_bpcs():
+    (sub,), _ = _plan([_bpc(1, 5)], bpos={888: [_bpo(888, me=10, te=20)]})
+    assert all(j.get("blueprint_item_id") is None for j in sub.overview_row["sub_job_batches"])
+
+
+def test_bpc_runs_that_do_not_cover_the_need_build_part_and_buy_the_rest():
+    (sub,), parent = _plan([_bpc(1, 3)])
+    assert sub.overview_row["quantity_needed"] == 30
+    assert parent.overview_row["component_buy_reasons"][54321] == "component Widget partly bought: BPC runs cover 30 of 100"
+
+
+def test_a_pilot_owned_bpc_is_not_used():
+    subs, _ = _plan([_bpc(1, 80, owner=77)])
+    assert subs == []
+
+
+def test_a_bpc_in_a_running_job_is_not_used():
+    subs, _ = _plan([_bpc(1, 80)], busy=[1])
+    assert subs == []
+
+
+def _recorded_ledgers(monkeypatch):
+    ledgers = []
+
+    class _Recorded(chain_planner.BlueprintLedger):
+        def __init__(self, *args):
+            super().__init__(*args)
+            ledgers.append(self)
+
+    monkeypatch.setattr(chain_planner, "BlueprintLedger", _Recorded)
+    return ledgers
+
+
+def test_a_resize_skips_a_bpc_another_owner_claimed(monkeypatch):
+    ledgers = _recorded_ledgers(monkeypatch)
+    plan, _ = _chain([_bpc(1, 5), _bpc(2, 14)])
+    (ledger,) = ledgers
+    assert ledger.claim_of(1)[0] == 54321 and ledger.claim_of(2)[0] == 54321
+    # Between sizings another row's job takes item 1 (as the assigner or a re-plan does).
+    ledger.transfer(1, 4242, "invention for Other (4242)")
+    (sub,) = [d for d in plan.resize_sub_components(set()) if d.is_sub_component]
+    assert [j["blueprint_item_id"] for j in sub.overview_row["sub_job_batches"]] == [2]
+    # A second re-size re-books item 2 and still never item 1 (release + reclaim).
+    (sub,) = [d for d in plan.resize_sub_components(set()) if d.is_sub_component]
+    assert [j["blueprint_item_id"] for j in sub.overview_row["sub_job_batches"]] == [2]
+    assert ledger.claim_of(1)[0] == 4242 and ledger.claim_of(2)[0] == 54321
+
+
+def test_a_resize_frees_the_bpcs_it_no_longer_uses(monkeypatch):
+    ledgers = _recorded_ledgers(monkeypatch)
+    plan, _ = _chain([_bpc(1, 5), _bpc(2, 14)])
+    (ledger,) = ledgers
+    # Half the parent's batch: 50 units fit on item 1 alone, so item 2 is free again.
+    (sub,) = [d for d in plan.resize_sub_components(set(), scale={12345: 0.5}) if d.is_sub_component]
+    assert [j["blueprint_item_id"] for j in sub.overview_row["sub_job_batches"]] == [1]
+    assert ledger.claim_of(2) is None
+    # A parent the assigner drops takes no sub-build: its BPCs are free again.
+    assert [d for d in plan.resize_sub_components(set(), dropped={12345}) if d.is_sub_component] == []
+    assert ledger.claim_of(1) is None
+
+
+def test_a_sub_job_on_a_bpc_records_its_item():
+    sub = _sub()
+    sub.overview_row["sub_job_batches"][0]["blueprint_item_id"] = 7
+    actions = _assign([_parent(), sub], [_char(1, mfg_slots=2)], None)
+    (job,) = [a for a in actions if a.action_type == "sub_manufacture"]
+    assert job.blueprint_item_id == 7 and "on BPC item 7" in job.notes

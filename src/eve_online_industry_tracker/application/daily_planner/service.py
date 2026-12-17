@@ -846,7 +846,8 @@ class DailyPlannerService:
         # source (plan 69). The variant rows are the same dicts, so they are re-priced too.
         with _ComputeStep(self, "re-pricing materials at the planner's prices"):
             reprice_at_planner_prices(all_overview_rows, price_map, can_sub_build=self._corp_bpo_free(
-                bpo_assets_by_type_id, busy_item_ids, top_level_type_ids=set(type_ids)))
+                bpo_assets_by_type_id, busy_item_ids, top_level_type_ids=set(type_ids),
+                bpc_assets_by_type_id=bpc_assets_by_type_id, blueprint_data=blueprint_data))
             input_rows = [PlannerInputRow.from_overview(row, meta_groups=self._meta_resolver) for row in overview_rows]
 
         buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
@@ -1699,16 +1700,29 @@ class DailyPlannerService:
     @staticmethod
     def _corp_bpo_free(
         bpo_assets_by_type_id: dict[int, list], busy_item_ids: set[int], *, top_level_type_ids: set[int],
-    ) -> Callable[[int, int], bool]:
-        """Whether the planner can sub-build a component on a blueprint: a corp BPO of it in no running job
-        (ChainPlanner sub-builds only on corp BPOs), and the component is no overview row of its own
-        (ChainPlanner never sub-builds a top-level build; today's builds are not known yet, so any row
-        counts). A BPO claimed later today for research or a copy is not known yet either."""
-        def free(blueprint_type_id: int, component_type_id: int) -> bool:
+        bpc_assets_by_type_id: dict[int, list] | None = None, blueprint_data: dict[int, Any] | None = None,
+    ) -> Callable[[int, int, int], bool]:
+        """Whether the planner can sub-build `quantity` of a component on a blueprint: a corp BPO of it in
+        no running job, else free corp BPCs whose runs x output per run cover the quantity (ChainPlanner
+        sub-builds only on corp blueprints, BPOs first; an unknown output per run counts as no cover), and
+        the component is no overview row of its own (ChainPlanner never sub-builds a top-level build;
+        today's builds are not known yet, so any row counts). A blueprint claimed later today for research,
+        a copy or invention is not known yet either."""
+        def _free(assets: list) -> list:
+            return [a for a in assets or [] if owner_character_id(a) is None
+                    and int(_get_attr(a, "item_id") or 0) not in busy_item_ids]
+
+        def free(blueprint_type_id: int, component_type_id: int, quantity: int) -> bool:
             if int(component_type_id) in top_level_type_ids:
                 return False
-            return any(owner_character_id(a) is None and int(_get_attr(a, "item_id") or 0) not in busy_item_ids
-                       for a in bpo_assets_by_type_id.get(int(blueprint_type_id)) or [])
+            if _free(bpo_assets_by_type_id.get(int(blueprint_type_id))):
+                return True
+            products = (((blueprint_data or {}).get(int(blueprint_type_id)) or {}).get("manufacturing") or {}).get("products")
+            per_run = next((int(p.get("quantity") or 0) for p in products or []
+                            if isinstance(p, dict) and int(p.get("type_id") or 0) == int(component_type_id)), 0)
+            runs = sum(int(_get_attr(a, "blueprint_runs") or 0)
+                       for a in _free((bpc_assets_by_type_id or {}).get(int(blueprint_type_id))))
+            return per_run > 0 and runs * per_run >= int(quantity)
         return free
 
     def _blueprint_copy_flags(self, item_ids: set[int]) -> dict[int, bool]:

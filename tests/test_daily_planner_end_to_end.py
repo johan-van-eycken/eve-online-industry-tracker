@@ -563,6 +563,28 @@ def test_a_component_that_is_an_overview_row_counts_as_bought():
     # today's builds yet, so a component with its own overview row is costed as bought.
     bpo = SimpleNamespace(type_id=7777, item_id=77)
     free = DailyPlannerService._corp_bpo_free({7777: [bpo]}, set(), top_level_type_ids={7778})
-    assert free(7777, 7779) is True
-    assert free(7777, 7778) is False
-    assert DailyPlannerService._corp_bpo_free({7777: [bpo]}, {77}, top_level_type_ids=set())(7777, 7779) is False
+    assert free(7777, 7779, 1) is True
+    assert free(7777, 7778, 1) is False
+    assert DailyPlannerService._corp_bpo_free({7777: [bpo]}, {77}, top_level_type_ids=set())(7777, 7779, 1) is False
+
+
+BP = {7777: {"manufacturing": {"products": [{"type_id": 7779, "quantity": 10}]}}}
+
+
+def _free(bpcs, busy=()):
+    return DailyPlannerService._corp_bpo_free(
+        {}, set(busy), top_level_type_ids=set(), bpc_assets_by_type_id={7777: bpcs}, blueprint_data=BP)
+
+
+def test_a_free_corp_bpc_can_sub_build_but_a_pilot_or_busy_one_cannot():
+    corp = SimpleNamespace(item_id=5, character_id=None, blueprint_runs=10)
+    pilot = SimpleNamespace(item_id=6, character_id=77, blueprint_runs=10)
+    assert _free([corp])(7777, 7779, 100) is True
+    assert _free([pilot])(7777, 7779, 100) is False
+    assert _free([corp], busy=[5])(7777, 7779, 100) is False
+
+
+def test_a_corp_bpc_too_small_for_the_quantity_does_not_count_as_sub_buildable():
+    tiny = SimpleNamespace(item_id=5, character_id=None, blueprint_runs=2)   # 20 units
+    assert _free([tiny])(7777, 7779, 100) is False
+    assert _free([tiny])(7777, 7779, 20) is True

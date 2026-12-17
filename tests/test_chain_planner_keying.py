@@ -105,16 +105,6 @@ def test_malformed_entries_do_not_raise():
     assert index == {}
 
 
-def test_blueprint_for_product_requires_an_owned_bpo():
-    # Corp owns blueprint 888, which produces material 54321.
-    bpo_assets_by_blueprint_type_id = {888: [object()]}
-    planner = _planner()
-    index = build_product_to_blueprint_index(BLUEPRINT_DATA)
-
-    assert planner._blueprint_for_product(54321, index, bpo_assets_by_blueprint_type_id) == 888
-    assert planner._blueprint_for_product(12345, index, bpo_assets_by_blueprint_type_id) is None
-
-
 # --- the entry point -----------------------------------------------------------
 
 def test_entry_point_reads_the_nested_blueprint_type_id():

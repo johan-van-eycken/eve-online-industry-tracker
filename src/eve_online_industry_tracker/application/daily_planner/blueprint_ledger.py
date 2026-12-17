@@ -16,14 +16,16 @@ blueprint). ChainPlanner claims in this order:
 3. further copy BPOs for parallel copies, in score order;
 4. invention, on the BPCs no one else claimed, in score order;
 5. sub-builds, on the component BPOs left: a component type has one
-   decision and its own blueprint, so sub-builds claim nothing more.
+   decision and its own blueprint, so a BPO sub-build claims nothing more;
+   a component with no BPO left claims the corp BPCs its jobs run on
+   (ChainPlanner._sub_decisions, re-booked on every re-size).
 
 An asset without an item_id (a hand-built fixture) is keyed by its type
 and position, so two such assets of one type stay two blueprints.
 
 A pilot's own blueprint (a character asset) is booked like a
 corp one but bound to its owner (owner_of): only that pilot can install a
-job from it, which CharacterAssigner enforces. Sub-builds use corp BPOs only.
+job from it, which CharacterAssigner enforces. Sub-builds use corp BPOs, else corp BPCs.
 """
 from __future__ import annotations
 
