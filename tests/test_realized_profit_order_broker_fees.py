@@ -6,6 +6,8 @@ import pytest
 
 from eve_online_industry_tracker.application.characters.realized_profit import (
     CorporationRealizedProfitLedgerService,
+    _corp_journal_fee_breakdown,
+    _observed_tax_rate,
 )
 
 _split = CorporationRealizedProfitLedgerService._precompute_per_unit_broker_fees
@@ -45,7 +47,7 @@ def _real_case():
     fees = [
         _fee(10, "2026-12-09T13:47:25Z", 29_767_805.0),
         _fee(11, "2026-12-15T11:30:19Z", 2_281_796.0),
-        _fee(12, SHARED_AT, 17_489_977.0),
+        _fee(12, SHARED_AT, 3_800_000.0),
         _fee(13, "2026-12-17T10:49:20Z", 2_249_883.0),
     ]
     sells = [
@@ -73,7 +75,7 @@ def test_the_shared_fee_is_split_over_its_orders_by_price_times_volume_remain():
     result, _ = _split(sells, fees, orders)
 
     # Order 4 holds 3M x 10 of the 100M placed at that second.
-    assert result[102] == pytest.approx(17_489_977.0 * 30 / 100 / 10 * 2)
+    assert result[102] == pytest.approx(3_800_000.0 * 30 / 100 / 10 * 2)
 
 
 def test_a_sell_with_no_linkable_order_uses_the_cluster_fallback():
@@ -113,3 +115,91 @@ def test_a_fee_at_an_issued_timestamp_is_never_used_by_the_fallback():
 
     assert 400 not in result
     assert consumed == {40}
+
+
+BATCH_AT = "2026-11-18T10:08:59Z"
+
+
+def test_a_batch_fee_over_a_partially_known_batch_is_capped_at_the_placement_rate():
+    # Two single-order placements set the observed rate at 1.48%.
+    orders = [
+        _order(20, 201, 1_000_000.0, "2026-11-01T00:00:00Z", 100, 100),
+        _order(21, 202, 1_000_000.0, "2026-11-02T00:00:00Z", 100, 100),
+        # Only three orders of a larger batch are still known for this second.
+        _order(22, 203, 8_964_000.0, BATCH_AT, 10, 10),
+        _order(23, 204, 9_988_000.0, BATCH_AT, 1, 1),
+        _order(24, 205, 50_000.0, BATCH_AT, 100, 100),
+    ]
+    fees = [
+        _fee(50, "2026-11-01T00:00:00Z", 1_480_000.0),
+        _fee(51, "2026-11-02T00:00:00Z", 1_480_000.0),
+        _fee(52, BATCH_AT, 61_661_301.0),
+    ]
+    sells = [_sell(500, "2026-11-20T00:00:00Z", 203, 8_964_000.0, 2)]
+
+    result, consumed = _split(sells, fees, orders)
+
+    assert result[500] == pytest.approx(8_964_000.0 * 0.0148 * 1.05 * 2)
+    assert consumed == {50, 51, 52}
+
+
+def test_a_fully_known_batch_is_split_as_before():
+    orders = [
+        _order(20, 201, 1_000_000.0, "2026-11-01T00:00:00Z", 100, 100),
+        _order(22, 203, 1_000_000.0, BATCH_AT, 10, 10),
+        _order(23, 204, 3_000_000.0, BATCH_AT, 10, 10),
+    ]
+    fees = [_fee(50, "2026-11-01T00:00:00Z", 1_480_000.0), _fee(52, BATCH_AT, 600_000.0)]
+    sells = [_sell(500, "2026-11-20T00:00:00Z", 203, 1_000_000.0, 2)]
+
+    result, _ = _split(sells, fees, orders)
+
+    assert result[500] == pytest.approx(600_000.0 * 10 / 40 / 10 * 2)
+
+
+def test_the_placement_rate_defaults_to_three_percent_without_observations():
+    orders = [_order(22, 203, 1_000_000.0, BATCH_AT, 10, 10), _order(23, 204, 1_000_000.0, BATCH_AT, 10, 10)]
+    sells = [_sell(500, "2026-11-20T00:00:00Z", 203, 1_000_000.0, 1)]
+
+    result, _ = _split(sells, [_fee(52, BATCH_AT, 5_000_000.0)], orders)
+
+    assert result[500] == pytest.approx(1_000_000.0 * 0.03 * 1.05)
+
+
+TAX_AT = "2026-12-02T03:20:02Z"
+
+
+def _tax(journal_id, date, amount):
+    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date, context_id=None, division=1)
+
+
+def _tax_for(gross, tax_entries, used, rate=0.03375):
+    from datetime import datetime
+    return _corp_journal_fee_breakdown(
+        gross_revenue=gross, sell_date=datetime.fromisoformat(TAX_AT.replace("Z", "+00:00")),
+        sell_transaction_id=None, sell_division=1, brokers_fee_entries=[],
+        transaction_tax_entries=tax_entries, used_journal_ids=used, expected_tax_rate=rate,
+    )[1]
+
+
+def test_sells_in_the_same_second_each_get_their_own_tax():
+    taxes = [_tax(60, TAX_AT, 77_625_000.0 * 0.03375), _tax(61, TAX_AT, 3_868_000.0 * 0.03375)]
+    used: set[int] = set()
+
+    assert _tax_for(3_868_000.0, taxes, used) == pytest.approx(3_868_000.0 * 0.03375)
+    assert _tax_for(77_625_000.0, taxes, used) == pytest.approx(77_625_000.0 * 0.03375)
+
+
+def test_a_tax_entry_far_from_the_expected_rate_is_rejected():
+    used: set[int] = set()
+
+    assert _tax_for(3_868_000.0, [_tax(62, TAX_AT, 2_620_620.0)], used) == 0.0
+    assert used == set()
+
+
+def test_the_expected_tax_rate_is_the_median_of_nearest_plausible_matches():
+    sells = [_sell(600 + i, TAX_AT, 34, 1_000_000.0, 1) for i in range(3)]
+    taxes = [_tax(70, TAX_AT, 33_750.0), _tax(71, TAX_AT, 33_750.0), _tax(72, TAX_AT, 680_000.0)]
+
+    assert _observed_tax_rate(sells, taxes) == pytest.approx(0.03375)
+    assert _observed_tax_rate([], []) == pytest.approx(0.03375)

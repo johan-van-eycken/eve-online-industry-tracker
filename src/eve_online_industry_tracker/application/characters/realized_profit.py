@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import bisect
 import json
 import logging
+import statistics
 import threading
 from contextlib import ExitStack
 from collections import defaultdict
@@ -340,6 +342,9 @@ _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS = 120
 _CORP_BROKER_ATTRIBUTION_WINDOW_SECONDS = 4 * 3600
 # Max time gap between consecutive fills of the SAME order (larger gap → new order):
 _CORP_BROKER_CLUSTER_GAP_SECONDS = 90 * 60
+# A matched tax may differ this much (relative) from the corp's observed sales tax rate.
+_CORP_TAX_RATE_TOLERANCE = 0.25
+_DEFAULT_CORP_TAX_RATE = 0.03375
 
 
 def _parse_eve_date(date_str: Any) -> datetime | None:
@@ -353,6 +358,37 @@ def _parse_eve_date(date_str: Any) -> datetime | None:
         return None
 
 
+def _observed_tax_rate(sell_transactions: list[Any], transaction_tax_entries: list[Any]) -> float:
+    """Corp sales tax rate: median |tax| / gross over context_id matches, else over each sell's
+    nearest NULL-context tax within the fallback window when plausible (0.5%-8%)."""
+    exact_by_ctx = {e.context_id: e for e in transaction_tax_entries if getattr(e, "context_id", None) is not None}
+    null_ctx = sorted(
+        ((d.replace(tzinfo=None), e) for e in transaction_tax_entries
+         if getattr(e, "context_id", None) is None and (d := _parse_eve_date(e.date))),
+        key=lambda item: item[0],
+    )
+    null_ctx_dates = [d for d, _ in null_ctx]
+    exact: list[float] = []
+    nearest: list[float] = []
+    for tx in sell_transactions:
+        gross = (_safe_float(getattr(tx, "unit_price", None)) or 0.0) * (_safe_int(getattr(tx, "quantity", None)) or 0)
+        sell_date = _parse_eve_date(getattr(tx, "date", None))
+        if gross <= 0 or sell_date is None:
+            continue
+        entry = exact_by_ctx.get(_safe_int(getattr(tx, "transaction_id", None)))
+        if entry is not None:
+            exact.append(abs(float(entry.amount)) / gross)
+            continue
+        sd = sell_date.replace(tzinfo=None)
+        i = bisect.bisect_left(null_ctx_dates, sd)
+        best = min(null_ctx[max(0, i - 1):i + 1], key=lambda item: abs((item[0] - sd).total_seconds()), default=None)
+        if best is not None and abs((best[0] - sd).total_seconds()) <= _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS:
+            rate = abs(float(best[1].amount)) / gross
+            if 0.005 <= rate <= 0.08:
+                nearest.append(rate)
+    return statistics.median(exact or nearest) if (exact or nearest) else _DEFAULT_CORP_TAX_RATE
+
+
 def _corp_journal_fee_breakdown(
     *,
     gross_revenue: float,
@@ -363,6 +399,7 @@ def _corp_journal_fee_breakdown(
     transaction_tax_entries: list[Any],
     used_journal_ids: set[int],
     pre_computed_broker_fee: float | None = None,
+    expected_tax_rate: float | None = None,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
 
@@ -373,15 +410,16 @@ def _corp_journal_fee_breakdown(
     For brokers_fee without pre_computed_broker_fee: date-proximity within
     ±_CORP_FEE_MATCH_WINDOW_SECONDS.
     For transaction_tax: context_id exact match first; falls back to date proximity within
-    ±_CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS when context_id is NULL.
+    ±_CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS when context_id is NULL. With expected_tax_rate
+    the fallback takes the entry whose amount is closest to gross x rate, and only within
+    ±_CORP_TAX_RATE_TOLERANCE of that rate (sells in the same seconds must not swap taxes).
     Each journal entry is consumed once (via used_journal_ids) to prevent double-matching.
     """
     notes: list[str] = []
     gross = float(gross_revenue)
 
-    def _find_by_date(entries: list[Any], window: int, division: int | None) -> Any | None:
-        best_entry = None
-        best_delta: float | None = None
+    def _in_window(entries: list[Any], window: int, division: int | None) -> list[tuple[float, Any]]:
+        found: list[tuple[float, Any]] = []
         for entry in entries:
             if getattr(entry, "wallet_journal_id", None) in used_journal_ids:
                 continue
@@ -393,10 +431,12 @@ def _corp_journal_fee_breakdown(
                 sd = sell_date.replace(tzinfo=None)
                 ed = entry_date.replace(tzinfo=None)
                 delta = abs((ed - sd).total_seconds())
-                if delta <= window and (best_delta is None or delta < best_delta):
-                    best_entry = entry
-                    best_delta = delta
-        return best_entry
+                if delta <= window:
+                    found.append((delta, entry))
+        return found
+
+    def _find_by_date(entries: list[Any], window: int, division: int | None) -> Any | None:
+        return min(_in_window(entries, window, division), key=lambda item: item[0], default=(None, None))[1]
 
     def _find_tax_entry(division: int | None) -> Any | None:
         # Try exact context_id match first
@@ -418,7 +458,17 @@ def _corp_journal_fee_breakdown(
         # entries with a non-null context_id that didn't match the exact-match pass above
         # belong to a different transaction and must not be attributed here.
         null_ctx_entries = [e for e in transaction_tax_entries if getattr(e, "context_id", None) is None]
-        return _find_by_date(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)
+        if expected_tax_rate is None:
+            return _find_by_date(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)
+        if gross <= 0:
+            return None
+        expected = gross * expected_tax_rate
+        amount = lambda e: abs(float(_safe_float(getattr(e, "amount", None)) or 0.0))  # noqa: E731
+        entries = [e for _, e in _in_window(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)]
+        best = min(entries, key=lambda e: abs(amount(e) - expected), default=None)
+        if best is None or abs(amount(best) - expected) > _CORP_TAX_RATE_TOLERANCE * expected:
+            return None
+        return best
 
     broker_fee = 0.0
     has_broker = False
@@ -1909,6 +1959,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         return {
             "brokers_fee_entries": brokers_fee_entries,
             "transaction_tax_entries": transaction_tax_entries,
+            "expected_tax_rate": _observed_tax_rate(sell_transactions, transaction_tax_entries),
             "per_unit_broker_fees": per_unit_broker_fees,
             # Initialise used_journal_ids with entries already consumed by pre-computation
             # so the date-proximity fallback cannot re-match them for other sells.
@@ -1999,20 +2050,35 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             for issued in order["issues"]:
                 orders_by_issued[issued].append(order_id)
 
-        order_fee: dict[int, float] = defaultdict(float)
+        linked_fees: list[tuple[float, dict[int, float]]] = []
         for fee_entry in brokers_fee_entries:
             fee_date = _parse_date(getattr(fee_entry, "date", None))
             sharing = orders_by_issued.get(fee_date.replace(tzinfo=None)) if fee_date else None
             if not sharing:
                 continue
             fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
-            weights = {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing}
-            total_weight = sum(weights.values())
-            for oid, weight in weights.items():
-                order_fee[oid] += fee_amount * (weight / total_weight if total_weight > 0 else 1 / len(weights))
+            linked_fees.append((fee_amount, {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing}))
             journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
             if journal_id is not None:
                 consumed_journal_ids.add(int(journal_id))
+
+        # One fee often pays a whole batch placed in the same second. When only part of the
+        # batch is still known, cap each order at the corp's own placement rate; the rest
+        # belongs to orders we no longer know and stays unattributed.
+        single_rates = [
+            rate for fee_amount, weights in linked_fees
+            if len(weights) == 1 and (weight := next(iter(weights.values()))) > 0
+            and 0.006 <= (rate := fee_amount / weight) <= 0.05
+        ]
+        placement_cap = (statistics.median(single_rates) if single_rates else 0.03) * 1.05
+        order_fee: dict[int, float] = defaultdict(float)
+        for fee_amount, weights in linked_fees:
+            total_weight = sum(weights.values())
+            for oid, weight in weights.items():
+                if total_weight > 0:
+                    order_fee[oid] += min(fee_amount * weight / total_weight, weight * placement_cap)
+                else:
+                    order_fee[oid] += fee_amount / len(weights)
 
         tx_location = {
             _safe_int(getattr(tx, "transaction_id", None)): _safe_int(getattr(tx, "location_id", None))
@@ -2127,6 +2193,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             transaction_tax_entries=owner_context.get("transaction_tax_entries") or [],
             used_journal_ids=used_journal_ids,
             pre_computed_broker_fee=pre_computed_broker_fee,
+            expected_tax_rate=_safe_float(owner_context.get("expected_tax_rate")),
         )
 
 

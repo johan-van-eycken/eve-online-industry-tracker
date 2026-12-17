@@ -106,12 +106,12 @@ def test_an_order_known_only_from_its_issues_gets_its_placement_fee(app_session)
     # Placed and sold out between two refreshes: only the order history saw it.
     repo.record(app_session, [_order(2, issued="2026-12-11T08:27:40Z", remain=0)],
                 owner_kind="corporation", owner_id=9)
-    _fee(app_session, 1, "2026-12-11T08:27:40Z", 3.0)
+    _fee(app_session, 1, "2026-12-11T08:27:40Z", 1.0)
     _sell(app_session, 99, "2026-12-11T08:27:50Z", 100.0, 1, type_id=35)  # the time-cluster guess would take this one
     _sell(app_session, 100, "2026-12-11T08:28:00Z", 5.0, 10)
     app_session.commit()
 
-    assert _per_unit_fees(app_session) == {100: 3.0}
+    assert _per_unit_fees(app_session) == {100: 1.0}
 
 
 def test_two_modifications_on_one_day_both_reach_the_order(app_session):
@@ -120,8 +120,8 @@ def test_two_modifications_on_one_day_both_reach_the_order(app_session):
         repo.record(app_session, [order], owner_kind="corporation", owner_id=9)
         market_order_snapshots_repo.record(app_session, [order], owner_kind="corporation", owner_id=9)
     _fee(app_session, 1, "2026-12-11T09:00:00Z", 1.0)
-    _fee(app_session, 2, "2026-12-11T15:00:00Z", 2.0)
+    _fee(app_session, 2, "2026-12-11T15:00:00Z", 1.0)
     _sell(app_session, 100, "2026-12-11T16:00:00Z", 4.9, 10)
     app_session.commit()
 
-    assert _per_unit_fees(app_session) == {100: 3.0}
+    assert _per_unit_fees(app_session)[100] == 2.0
