@@ -13,7 +13,7 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
-from eve_online_industry_tracker.infrastructure.persistence import market_order_snapshots_repo
+from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationStructuresModel \
     , CorporationMemberModel, CorporationAssetsModel
 from eve_online_industry_tracker.infrastructure.models import Types, Groups, Categories, Factions, Races, NpcCorporations
@@ -56,6 +56,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CORP_MEMBERS_TITLES,
     ESI_CORP_TITLES,
     ESI_CORP_ORDERS,
+    ESI_CORP_ORDERS_HISTORY,
     ESI_CORP_ASSETS,
     ESI_CORP_ASSETS_NAMES,
     ESI_CORP_BLUEPRINTS,
@@ -1231,6 +1232,7 @@ class Corporation:
             )
             if not isinstance(order_list, list):
                 return
+            closed_orders = self._closed_market_orders()  # before the delete: no ESI call inside the write
 
             # Cache name lookups to avoid repeated ESI calls.
             location_name_cache: Dict[int, Optional[str]] = {}
@@ -1305,6 +1307,9 @@ class Corporation:
                 )
             market_order_snapshots_repo.record(
                 self._db_app.session, orders, owner_kind="corporation", owner_id=self.corporation_id)
+            market_order_issues_repo.record(
+                self._db_app.session, orders + closed_orders,
+                owner_kind="corporation", owner_id=self.corporation_id)
             self._db_app.session.commit()
 
             logging.debug(
@@ -1319,6 +1324,21 @@ class Corporation:
                 str(e),
             )
             return
+
+    def _closed_market_orders(self) -> List[Dict[str, Any]]:
+        """Closed and expired corp orders of the last 90 days (their last issued):
+        orders placed and filled between two refreshes are only seen here.
+        Best-effort: a failure leaves the orders refresh as it is."""
+        try:
+            history = self._default_esi_character._esi_client.esi_get(
+                ESI_CORP_ORDERS_HISTORY.format(corporation_id=self.corporation_id),
+                paginate=True,
+            )
+        except Exception as e:
+            logging.warning("Corporation order history unavailable for %s (%s): %s",
+                            self.corporation_name, self.corporation_id, e)
+            return []
+        return history if isinstance(history, list) else []
 
     # -------------------
     # Refresh Assets

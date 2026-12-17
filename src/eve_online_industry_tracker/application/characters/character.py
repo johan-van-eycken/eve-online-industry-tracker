@@ -16,7 +16,7 @@ from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS, ESIClient, esi_get_back_to_known, transaction_key
 from eve_online_industry_tracker.infrastructure.esi_service import ESIService
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
-from eve_online_industry_tracker.infrastructure.persistence import market_order_snapshots_repo
+from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CharacterModel, CharacterWalletJournalModel \
     , CharacterWalletTransactionsModel, CharacterMarketOrdersModel, CharacterAssetsModel \
     , CharacterIndustryJobsModel \
@@ -407,6 +407,8 @@ class Character:
             if model_objects:
                 self._db_app.session.bulk_save_objects(model_objects)
             market_order_snapshots_repo.record(
+                self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
+            market_order_issues_repo.record(
                 self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
             self._db_app.session.commit()
 

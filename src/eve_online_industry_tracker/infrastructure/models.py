@@ -267,6 +267,27 @@ class MarketOrderSnapshotModel(BaseApp):
     duration: Mapped[int] = mapped_column(Integer, nullable=True)
     captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
+class MarketOrderIssueModel(BaseApp):
+    """One row per (order, issued) we have seen: the placement and each price
+    modification move `issued`, and a broker fee's date equals it. Keeps the
+    first record of an issued (market_order_issues_repo), also for orders only
+    the corp order history saw."""
+    __tablename__ = "market_order_issues"
+    __table_args__ = (UniqueConstraint("order_id", "issued", name="uq_market_order_issue"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    order_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    issued: Mapped[str] = mapped_column(String, nullable=False)
+    owner_kind: Mapped[str] = mapped_column(String, nullable=False)   # "corporation" | "character"
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    type_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    location_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    is_buy_order: Mapped[bool] = mapped_column(Boolean, nullable=True)
+    price: Mapped[float] = mapped_column(Float, nullable=True)
+    volume_total: Mapped[int] = mapped_column(Integer, nullable=True)
+    volume_remain: Mapped[int] = mapped_column(Integer, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
 class MarketBuyBookSnapshotModel(BaseApp):
     """The Jita 4-4 buy book of one type per UTC day, our own buy orders left
     out: its best levels ([price, volume, min_volume?], best first, cut to the

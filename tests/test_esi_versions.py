@@ -45,6 +45,7 @@ SPEC_ROUTES = {
     "ESI_CORP_MEMBERS_TITLES": "/corporations/{corporation_id}/members/titles",
     "ESI_CORP_TITLES": "/corporations/{corporation_id}/titles",
     "ESI_CORP_ORDERS": "/corporations/{corporation_id}/orders",
+    "ESI_CORP_ORDERS_HISTORY": "/corporations/{corporation_id}/orders/history",
     "ESI_CORP_ASSETS": "/corporations/{corporation_id}/assets",
     "ESI_CORP_ASSETS_NAMES": "/corporations/{corporation_id}/assets/names",
     "ESI_CORP_BLUEPRINTS": "/corporations/{corporation_id}/blueprints",

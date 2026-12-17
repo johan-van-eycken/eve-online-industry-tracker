@@ -45,7 +45,11 @@ from eve_online_industry_tracker.db_models import (
     CorporationWalletJournalModel,
     CorporationWalletTransactionsModel,
 )
-from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel, MarketOrderSnapshotModel
+from eve_online_industry_tracker.infrastructure.models import (
+    CorporationMarketOrdersModel,
+    MarketOrderIssueModel,
+    MarketOrderSnapshotModel,
+)
 
 
 from eve_online_industry_tracker.infrastructure.sde.industry import SdeIndustryDataMissing
@@ -1887,6 +1891,13 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             self._app_session.query(CorporationMarketOrdersModel)
             .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
             .all()
+        ) + (
+            self._app_session.query(MarketOrderIssueModel)
+            .filter(
+                MarketOrderIssueModel.owner_kind == "corporation",
+                MarketOrderIssueModel.owner_id == int(owner_id),
+            )
+            .all()
         )
 
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
@@ -1914,7 +1925,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
 
         Returns (per_unit_broker_fee_by_tx_id, consumed_journal_ids).
 
-        Order-linked first (order_records: snapshot and current rows of the corp's orders):
+        Order-linked first (order_records: snapshot, current and issue rows of the corp's orders):
         a fee whose date equals a sell order's `issued` (placement or modification) belongs
         to that order, split by price x volume_remain when several orders share the second.
         A sell linked to exactly one order (type, location, a known price, after its first
@@ -1975,7 +1986,9 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
             order["prices"].add(round(float(price), 2))
             # Highest remain seen for an issue is the nearest to the fee (later daily snapshots have sold units).
-            weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None)) or 0)
+            # A filled order from the order history has volume_remain 0: weigh it by volume_total.
+            weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None))
+                                     or _safe_int(getattr(rec, "volume_total", None)) or 0)
             key = issued.replace(tzinfo=None)
             order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
 
