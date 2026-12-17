@@ -409,6 +409,14 @@ def _fallback_broker_rate(app_session: Any, owner_kind: str, owner_id: int,
     return (rates_by_character.get(int(owner_id)) or (None, _DEFAULT_BROKER_RATE))[1]
 
 
+def _broker_rate_cap(fee_entry: Any, broker_rate_by_character: dict[int, float] | None,
+                     fallback_broker_rate: float) -> float:
+    """Highest plausible fee / gross of a broker fee not linked to an order: its paying
+    character's (first_party_id) broker rate, else fallback_broker_rate, x 1.05."""
+    payer_rate = (broker_rate_by_character or {}).get(_safe_int(getattr(fee_entry, "first_party_id", None)))
+    return (payer_rate or fallback_broker_rate) * 1.05
+
+
 def order_broker_fees(app_session: Any, *, owner_kind: str, owner_id: int, admin_settings: Any) -> dict[int, float]:
     """{order_id: broker fees linked to that sell order of the corporation or character}, linked and
     capped as in Realised Profit."""
@@ -655,8 +663,7 @@ def _corp_journal_fee_breakdown(
             # Reject the match when the implied broker rate is implausible — this prevents a large
             # broker fee (placed for an expensive item simultaneously) from being attributed to a
             # cheap-item sell that happens to be the nearest timestamp in the window.
-            payer_rate = (broker_rate_by_character or {}).get(_safe_int(getattr(broker_entry, "first_party_id", None)))
-            _min_r, _max_r = 0.003, (payer_rate or fallback_broker_rate) * 1.05
+            _min_r, _max_r = 0.003, _broker_rate_cap(broker_entry, broker_rate_by_character, fallback_broker_rate)
             rate_ok = gross <= 0 or (_min_r <= candidate_fee / gross <= _max_r)
             if rate_ok:
                 eid = _safe_int(getattr(broker_entry, "wallet_journal_id", None))
@@ -2188,7 +2195,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         3. Within each group, take the first cluster of consecutive sells separated by
            at most _CORP_BROKER_CLUSTER_GAP_SECONDS (longer gaps indicate a new order).
         4. If fee_amount / (cluster units × unit_price) falls in a plausible broker-rate
-           range (0.3%–25%), split fee_amount over the cluster by each sell's share of its value.
+           range (0.3% up to the paying character's broker rate, else fallback_broker_rate, x 1.05),
+           split fee_amount over the cluster by each sell's share of its value.
         5. Try groups in order of earliest first sell (the order that started filling
            soonest after the fee was paid is the most likely match).
         """
@@ -2196,7 +2204,6 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             return {}, set()
 
         _MIN_RATE = 0.003
-        _MAX_RATE = 0.25
 
         # Index sell transactions
         sell_data: list[tuple[datetime, int, int, float, int]] = []
@@ -2251,6 +2258,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             if fee_date is None:
                 continue
             fee_date_naive = fee_date.replace(tzinfo=None)
+            # Above the cap the fee is another order's placement: not charged here, not clipped.
+            max_rate = _broker_rate_cap(fee_entry, broker_rate_by_character, fallback_broker_rate)
 
             # Unmatched sells that occurred after this fee within the attribution window
             candidates: list[tuple[datetime, int, int, float, int]] = [
@@ -2294,7 +2303,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                 if cluster_value <= 0:
                     continue
                 implied_rate = fee_amount / cluster_value
-                if _MIN_RATE <= implied_rate <= _MAX_RATE:
+                if _MIN_RATE <= implied_rate <= max_rate:
                     best_fee_by_tx_id = {s[1]: fee_amount * s[3] * s[4] / cluster_value for s in cluster}
                     break  # Take first valid group (earliest sells after the fee)
 
