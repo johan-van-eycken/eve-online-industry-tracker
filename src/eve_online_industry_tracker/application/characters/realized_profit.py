@@ -364,13 +364,16 @@ def _journal_entries(app_session: Any, owner_kind: str, owner_id: int, ref_type:
 
 def _order_records(app_session: Any, owner_kind: str, owner_id: int) -> list[Any]:
     """Every known (issued, price, volume) record of this owner's orders: a fee's date equals its order's issued."""
-    current_model, owner_column = ((CorporationMarketOrdersModel, CorporationMarketOrdersModel.corporation_id)
-                                   if owner_kind == "corporation"
-                                   else (CharacterMarketOrdersModel, CharacterMarketOrdersModel.character_id))
+    current = (app_session.query(CorporationMarketOrdersModel)
+               .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
+               if owner_kind == "corporation"
+               else app_session.query(CharacterMarketOrdersModel)
+               .filter(CharacterMarketOrdersModel.character_id == int(owner_id),
+                       CharacterMarketOrdersModel.is_corporation.isnot(True)))
     return [
         *app_session.query(MarketOrderSnapshotModel).filter(
             MarketOrderSnapshotModel.owner_kind == owner_kind, MarketOrderSnapshotModel.owner_id == int(owner_id)),
-        *app_session.query(current_model).filter(owner_column == int(owner_id)),
+        *current,
         *app_session.query(MarketOrderIssueModel).filter(
             MarketOrderIssueModel.owner_kind == owner_kind, MarketOrderIssueModel.owner_id == int(owner_id)),
     ]
@@ -491,6 +494,19 @@ def _link_order_broker_fees(
                 order_fee[oid] += fee_amount / len(weights)
 
     return orders, dict(order_fee), consumed_journal_ids
+
+
+def _matching_sell_orders(orders: dict[int, dict[str, Any]], order_ids: list[int], *, unit_price: float,
+                          location_id: int | None, date: datetime) -> list[int]:
+    """The linked sell orders (of the sale's type) a sale can have filled: same location, a known price of
+    the order, after its first issue."""
+    return [
+        oid for oid in order_ids
+        if (order := orders[oid])
+        and (location_id is None or order["location_id"] is None or order["location_id"] == location_id)
+        and round(unit_price, 2) in order["prices"]
+        and date.replace(tzinfo=None) >= min(order["issues"])
+    ]
 
 
 def _parse_eve_date(date_str: Any) -> datetime | None:
@@ -1666,7 +1682,23 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         raw_market_fees = getattr(character, "market_fees", None) if character is not None else None
         sales_tax_fraction, broker_fee_fraction, fee_reason = _character_market_fees(
             raw_market_fees, self._admin_settings)
+        records = _order_records(self._app_session, "character", owner_id)
+        rates = _character_fee_rates(self._app_session, self._admin_settings)
+        orders, order_fee, _consumed = _link_order_broker_fees(
+            _journal_entries(self._app_session, "character", owner_id, "brokers_fee"), records,
+            {cid: rate[1] for cid, rate in rates.items()},
+            fallback_broker_rate=_fallback_broker_rate(self._app_session, "character", owner_id, rates))
+        orders_by_type: dict[int | None, list[int]] = defaultdict(list)
+        for order_id, order in orders.items():
+            orders_by_type[order["type_id"]].append(order_id)
+        # The first time we saw this character's orders: before it, a sale's order may be one we never saw.
+        observed = [d for rec in records
+                    if (d := _parse_date(getattr(rec, "snapshot_date", None) or getattr(rec, "captured_at", None)))]
         return {
+            "orders": orders,
+            "order_fee": order_fee,
+            "orders_by_type": orders_by_type,
+            "order_records_since": min(d.replace(tzinfo=None) for d in observed) if observed else None,
             "sales_tax_fraction": sales_tax_fraction,
             "broker_fee_fraction": broker_fee_fraction,
             "fee_reason": fee_reason,
@@ -1679,17 +1711,47 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             gross_revenue=float(gross_revenue),
             journal=journal,
         )
-        return _apply_estimated_market_fees(
+        linked_broker_fee, broker_note = self._linked_broker_fee(owner_context)
+        if broker_note:
+            notes.append(broker_note)
+        other_fees, sales_tax, net, mode, notes = _apply_estimated_market_fees(
             gross_revenue=float(gross_revenue),
             sales_tax_amount=float(sales_tax_amount),
             other_fees_amount=float(other_fees_amount),
             fee_capture_mode=fee_capture_mode,
             notes=notes,
             sales_tax_fraction=_safe_float(owner_context.get("sales_tax_fraction")),
-            broker_fee_fraction=_safe_float(owner_context.get("broker_fee_fraction")),
+            broker_fee_fraction=(_safe_float(owner_context.get("broker_fee_fraction"))
+                                 if linked_broker_fee is None else None),
             journal=journal,
             fee_reason=owner_context.get("fee_reason"),
         )
+        if not linked_broker_fee:
+            return other_fees, sales_tax, net, mode, notes
+        return (other_fees + linked_broker_fee, sales_tax, max(0.0, net - linked_broker_fee), mode, notes)
+
+    @staticmethod
+    def _linked_broker_fee(owner_context: dict[str, Any]) -> tuple[float | None, str | None]:
+        """(the sale's broker fee from its sell order's paid fees, a note); None: estimate it from the rate."""
+        tx = owner_context.get("current_tx")
+        date = _parse_date(getattr(tx, "date", None))
+        since = owner_context.get("order_records_since")
+        if date is None or since is None or date.replace(tzinfo=None) < since:
+            return None, "No order records of this character this far back; the broker fee is estimated."
+        orders, order_fee = owner_context["orders"], owner_context["order_fee"]
+        candidates = _matching_sell_orders(
+            orders, owner_context["orders_by_type"].get(_safe_int(getattr(tx, "type_id", None)), []),
+            unit_price=float(_safe_float(getattr(tx, "unit_price", None)) or 0.0),
+            location_id=_safe_int(getattr(tx, "location_id", None)), date=date)
+        if not candidates:
+            return 0.0, "Matches none of the character's known sell orders: a sale into a buy order, no broker fee."
+        # Several open orders at that price: the most recently placed one.
+        order_id = max(candidates, key=lambda oid: min(orders[oid]["issues"]))
+        if not order_fee.get(order_id) or not orders[order_id]["volume_total"]:
+            return None, "The sell order's broker fees are not in the wallet journal; the broker fee is estimated."
+        quantity = _safe_int(getattr(tx, "quantity", None)) or 0
+        return order_fee[order_id] / orders[order_id]["volume_total"] * quantity, (
+            "Broker fees are the sell order's paid placement and modification fees per unit.")
 
 
 class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
@@ -2161,14 +2223,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             for tx in sell_transactions
         }
         for date, tx_id, type_id, unit_price, quantity in sell_data:
-            location_id = tx_location.get(tx_id)
-            candidates = [
-                oid for oid in orders_by_type.get(type_id, [])
-                if (order := orders[oid])
-                and (location_id is None or order["location_id"] is None or order["location_id"] == location_id)
-                and round(unit_price, 2) in order["prices"]
-                and date.replace(tzinfo=None) >= min(order["issues"])
-            ]
+            candidates = _matching_sell_orders(orders, orders_by_type.get(type_id, []), unit_price=unit_price,
+                                               location_id=tx_location.get(tx_id), date=date)
             # An order with no matched fee (placed before our snapshots) is left to the fallback.
             if len(candidates) == 1 and order_fee.get(candidates[0]) and orders[candidates[0]]["volume_total"] > 0:
                 order = orders[candidates[0]]
