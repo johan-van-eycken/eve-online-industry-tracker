@@ -13,11 +13,11 @@ def _bpc(item, runs, me=10, owner=None):
                            blueprint_material_efficiency=me, blueprint_time_efficiency=20, character_id=owner)
 
 
-def _chain(bpcs, *, bpos=None, busy=()):
+def _chain(bpcs, *, bpos=None, busy=(), stock=None):
     # The parent needs 100 x 54321: 10 runs of blueprint 888 (10 per run).
     row = _row(materials=_batch_materials(**{"54321": 100}))
     phase1 = {**_SUB_PHASE1, "bpo_assets_by_type_id": bpos or {}, "bpc_assets_by_type_id": {888: bpcs},
-              "busy_blueprint_item_ids": set(busy)}
+              "busy_blueprint_item_ids": set(busy), "corp_material_stock": stock or {}}
     parent = _decision(row)
     return _planner().plan_chain([parent], phase1), parent
 
@@ -128,3 +128,48 @@ def test_a_partly_covered_component_buys_only_what_the_bpc_runs_do_not_cover():
         admin_settings=_Admin(), blueprint_data=_SUB_PHASE1["blueprint_data"], meta_resolver=_NoBlueprints(),
     )
     assert sum(i.quantity for i in items if i.type_id == 54321) == 30
+
+
+_WHY = "component Widget bought: "
+
+
+def test_a_manufacturable_component_without_any_blueprint_says_so():
+    _subs, parent = _plan([])
+    assert parent.overview_row["component_buy_reasons"][54321] == _WHY + "no blueprint owned"
+
+
+def test_a_raw_material_stays_silent():
+    row = _row(materials=_batch_materials(**{"34": 5}))
+    parent = _decision(row)
+    _planner().plan_chain([parent], {**_SUB_PHASE1, "bpo_assets_by_type_id": {}})
+    assert 34 not in (parent.overview_row.get("component_buy_reasons") or {})
+
+
+def test_only_a_pilots_blueprint_says_its_output_would_not_reach_corp_stock():
+    _subs, parent = _plan([_bpc(1, 80, owner=77)])
+    assert parent.overview_row["component_buy_reasons"][54321] == (
+        _WHY + "only character 77's blueprint; its output would not reach corp stock")
+
+
+def test_blueprints_in_running_jobs_say_so():
+    _subs, parent = _plan([_bpc(1, 80)], busy=[1])
+    assert parent.overview_row["component_buy_reasons"][54321] == _WHY + "its blueprints are in running industry jobs"
+
+
+def test_bpcs_with_unknown_me_are_bought_with_a_reason():
+    _subs, parent = _plan([_bpc(1, 80, me=None)])
+    assert parent.overview_row["component_buy_reasons"][54321] == _WHY + "the ME of its BPCs is unknown"
+
+
+def test_a_component_corp_stock_covers_gets_no_reason():
+    _subs, parent = _plan([], stock={54321: 100})
+    assert 54321 not in parent.overview_row["component_buy_reasons"]
+
+
+def test_the_pilot_is_named_in_the_persisted_reason():
+    from eve_online_industry_tracker.application.daily_planner import character_assigner as ca
+    decision = SimpleNamespace(decision_reason="build", overview_row={"component_buy_reasons": {
+        54321: _WHY + "only character 77's blueprint; its output would not reach corp stock"}})
+    action = SimpleNamespace(materials={54321: 1}, notes="Build")
+    ca._component_buy_reasons(decision, action, [{"character_id": 77, "character_name": "Duke X1"}])
+    assert "only Duke X1's blueprint" in decision.decision_reason and "only Duke X1's blueprint" in action.notes

@@ -1567,7 +1567,7 @@ class CharacterAssigner:
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
                 _take_buy_exit(decision, actions[-1], row)
-                _component_buy_reasons(decision, actions[-1])
+                _component_buy_reasons(decision, actions[-1], characters)
         elif char_id is not None:
             # Both live under manufacturing_job. A top-level runs_per_batch /
             # runs / estimated_material_cost is written by no producer, so
@@ -1636,7 +1636,7 @@ class CharacterAssigner:
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
                 _take_buy_exit(decision, actions[-1], row)
-                _component_buy_reasons(decision, actions[-1])
+                _component_buy_reasons(decision, actions[-1], characters)
         else:
             logger.debug("CharacterAssigner: no free mfg slot for type_id=%s", type_id)
 
@@ -2599,7 +2599,7 @@ def _pilot_names(characters: list[dict[str, Any]], ids: list[int]) -> str:
     return ", ".join(names.get(int(i)) or f"character {i}" for i in ids)
 
 
-def _component_buy_reasons(decision: ItemDecision, action: AssignedAction) -> None:
+def _component_buy_reasons(decision: ItemDecision, action: AssignedAction, characters: list[dict[str, Any]] = ()) -> None:
     """ChainPlanner's "component X bought: ..." reasons, added to the
     persisted reason and the action's note only for a component this
     manufacture actually buys (it is in the action's materials)."""
@@ -2609,6 +2609,8 @@ def _component_buy_reasons(decision: ItemDecision, action: AssignedAction) -> No
     for type_id, reason in reasons.items():
         if not (action.materials or {}).get(int(type_id)):
             continue
+        # The planner knows the pilot by id only.
+        reason = re.sub(r"character (\d+)'s blueprint", lambda m: f"{_pilot_names(characters, [int(m[1])])}'s blueprint", reason)
         if reason not in (decision.decision_reason or ""):
             decision.decision_reason = f"{decision.decision_reason}; {reason}"
         if reason not in (action.notes or ""):

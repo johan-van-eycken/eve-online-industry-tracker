@@ -579,6 +579,9 @@ class ChainPlanner:
             if (corp := [a for a in assets if owner_character_id(a) is None])
         } for free in (free_bpo_assets_by_type_id, free_bpc_assets_by_type_id))
 
+        # Every owned blueprint type, busy ones too: tells "in a job" from "none owned".
+        owned_types = {t for d in (bpo_assets_by_type_id, bpc_assets_by_type_id) for t, a in d.items() if a}
+
         def _phase_d(decision: ItemDecision) -> None:
             # Which of this batch's materials the corp could build itself.
             # Collected across every parent first, so one material needed
@@ -594,7 +597,7 @@ class ChainPlanner:
                 product_to_blueprint=product_to_blueprint,
                 ledger=ledger, top_level_build_types=top_level_build_types,
                 stock=phase1_data.get("corp_material_stock") or {},
-                need_sink=primary_need,
+                need_sink=primary_need, owned_blueprint_type_ids=owned_types,
             )
             requests_by_parent.append((int(decision.type_id), requests))
             kept_row = self._research_first_fallback_row(decision.overview_row)
@@ -606,7 +609,7 @@ class ChainPlanner:
                     product_to_blueprint=product_to_blueprint,
                     ledger=ledger, top_level_build_types=top_level_build_types,
                     stock=phase1_data.get("corp_material_stock") or {},
-                    need_sink=fallback_need,
+                    need_sink=fallback_need, owned_blueprint_type_ids=owned_types,
                 )
             for type_id in {*primary_need, *fallback_need}:
                 bought_need[type_id] = bought_need.get(type_id, 0) + max(
@@ -1848,6 +1851,7 @@ class ChainPlanner:
         top_level_build_types: set[int] | frozenset[int] = frozenset(),
         stock: dict[int, int] | None = None,
         need_sink: dict[int, int] | None = None,
+        owned_blueprint_type_ids: set[int] | frozenset[int] = frozenset(),
     ) -> list[dict[str, Any]]:
         """This batch's materials that the corp owns a free BPO (else free
         BPCs) for, with the quantity the batch actually consumes. `row` is the parent row to
@@ -1952,7 +1956,22 @@ class ChainPlanner:
             if not (unclaimed or bpcs):
                 if bpo_assets_by_type_id.get(mat_blueprint_type_id):
                     holders = _holders(ledger.bpo_claim_labels(mat_blueprint_type_id) if ledger else [])
-                    reasons.setdefault(int(mat_type_id), f"component {name} bought: its BPO is used by {holders} today")
+                    why = f"its BPO is used by {holders} today"
+                elif corp_bpcs:
+                    why = "the ME of its BPCs is unknown"
+                elif (bpc_assets_by_type_id or {}).get(mat_blueprint_type_id):
+                    holders = _holders(ledger.bpc_claim_labels(mat_blueprint_type_id) if ledger else [])
+                    why = f"its BPCs are used by {holders} today"
+                elif pilot_owner := next((
+                    o for _kind, k, _a in (ledger.free_blueprints(mat_blueprint_type_id) if ledger else [])
+                    if (o := ledger.owner_of(k)) is not None
+                ), None):
+                    why = f"only character {pilot_owner}'s blueprint; its output would not reach corp stock"
+                elif mat_blueprint_type_id in owned_blueprint_type_ids:
+                    why = "its blueprints are in running industry jobs"
+                else:
+                    why = "no blueprint owned"
+                reasons.setdefault(int(mat_type_id), f"component {name} bought: {why}")
                 continue
             if int(mat_type_id) in top_level_build_types:
                 reasons.setdefault(
