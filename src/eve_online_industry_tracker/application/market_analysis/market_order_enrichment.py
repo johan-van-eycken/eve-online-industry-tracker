@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from eve_online_industry_tracker.application.characters.realized_profit import order_broker_fees
 from eve_online_industry_tracker.application.market_pricing.order_values import (
     NA_STATUS,
     book_comparison,
@@ -22,8 +23,29 @@ from eve_online_industry_tracker.application.market_pricing.order_values import 
 )
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
+from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
 
 Book = dict[int, list[dict[str, Any]]]
+
+
+def paid_order_broker_fees(state: Any, *, owner_kind: str, owner_id: int | None) -> dict[int, float]:
+    """{order_id: broker fees linked to that sell order of the corporation or character}; {} (priced at
+    the broker rate) when the owner or its journal cannot be read."""
+    if not owner_id:
+        return {}
+    try:
+        app_session = StateSessionProvider(state=state).app_session()
+    except RuntimeError as exc:  # no app database
+        logging.warning("%s %s: paid broker fees unavailable, broker rate used: %s", owner_kind, owner_id, exc)
+        return {}
+    try:
+        return order_broker_fees(app_session, owner_kind=owner_kind, owner_id=int(owner_id),
+                                 admin_settings=state.admin_settings)
+    except SQLAlchemyError as exc:
+        logging.warning("%s %s: paid broker fees unavailable, broker rate used: %s", owner_kind, owner_id, exc)
+        return {}
+    finally:
+        app_session.close()
 
 #: The pricing suggestion's fields copied onto an enriched sell order, as (order key, suggestion key).
 _ADVISED_FIELDS = (

@@ -72,7 +72,7 @@ def test_a_batch_fee_without_an_observed_rate_is_capped_at_the_directors_broker_
     session.add(CorporationWalletJournalModel(corporation_id=CORP, wallet_journal_id=9, amount=-4_000_000.0,
                                               balance=0.0, date=AT, ref_type="brokers_fee", first_party_id=777))
     session.commit()
-    fees = rp.corporation_order_broker_fees(session, corporation_id=CORP, admin_settings=None)
+    fees = rp.order_broker_fees(session, owner_kind="corporation", owner_id=CORP, admin_settings=None)
     broker = _director_rates()[1]
     assert fees[1] == pytest.approx(10_000_000.0 * broker * 1.05)
     assert fees[2] == pytest.approx(30_000_000.0 * broker * 1.05)

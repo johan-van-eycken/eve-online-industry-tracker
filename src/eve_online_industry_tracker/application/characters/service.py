@@ -22,6 +22,7 @@ from eve_online_industry_tracker.application.market_analysis.market_order_enrich
     enrich_market_order,
     fetch_order_books,
     order_type_ids,
+    paid_order_broker_fees,
 )
 from eve_online_industry_tracker.application.market_pricing.order_values import refresh_market_history
 from eve_online_industry_tracker.application.unknown_owner import require_known_character
@@ -155,6 +156,7 @@ class CharactersService:
             # Fetch and cache market history for sell orders
             history_unavailable = refresh_market_history(market_history_svc, sell_type_ids, label="Market orders")
 
+        paid_fees_by_owner: dict[tuple[str, int | None], dict[int, float]] = {}
         for character in refreshed_data:
             for order in (character or {}).get("market_orders", []):
                 # Best-effort: older cached orders may have region_id but no region_name
@@ -170,6 +172,10 @@ class CharactersService:
 
                 character_id = order.get("character_id") or (character or {}).get("character_id")
                 corporation_id = int((character or {}).get("corporation_id")) if order.get("is_corporation") and (character or {}).get("corporation_id") else None
+                owner = ("corporation", corporation_id) if order.get("is_corporation") else ("character", character_id)
+                if owner not in paid_fees_by_owner:
+                    paid_fees_by_owner[owner] = paid_order_broker_fees(
+                        self._state, owner_kind=owner[0], owner_id=owner[1] if isinstance(owner[1], int) else None)
                 enriched_orders.append(enrich_market_order(
                     order,
                     now=now,
@@ -187,6 +193,7 @@ class CharactersService:
                     is_corporation=order.get("is_corporation", False),
                     price_label="Market order",
                     pricing_failure_label="order",
+                    paid_broker_fees=paid_fees_by_owner[owner],
                 ))
 
         # Compute repricing priority score for sell orders

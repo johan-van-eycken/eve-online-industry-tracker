@@ -48,6 +48,7 @@ from eve_online_industry_tracker.db_models import (
     CorporationWalletTransactionsModel,
 )
 from eve_online_industry_tracker.infrastructure.models import (
+    CharacterMarketOrdersModel,
     CorporationMarketOrdersModel,
     MarketOrderIssueModel,
     MarketOrderSnapshotModel,
@@ -349,39 +350,30 @@ _DEFAULT_CORP_TAX_RATE = 0.03375
 _DEFAULT_BROKER_RATE = 0.03
 
 
-def _corp_journal_entries(app_session: Any, owner_id: int, ref_type: str) -> list[Any]:
+def _journal_entries(app_session: Any, owner_kind: str, owner_id: int, ref_type: str) -> list[Any]:
+    model, owner_column = ((CorporationWalletJournalModel, CorporationWalletJournalModel.corporation_id)
+                           if owner_kind == "corporation"
+                           else (CharacterWalletJournalModel, CharacterWalletJournalModel.character_id))
     return (
-        app_session.query(CorporationWalletJournalModel)
-        .filter(
-            CorporationWalletJournalModel.corporation_id == int(owner_id),
-            CorporationWalletJournalModel.ref_type == ref_type,
-        )
-        .order_by(CorporationWalletJournalModel.date)
+        app_session.query(model)
+        .filter(owner_column == int(owner_id), model.ref_type == ref_type)
+        .order_by(model.date)
         .all()
     )
 
 
-def _corp_order_records(app_session: Any, owner_id: int) -> list[Any]:
-    """Every known (issued, price, volume) record of this corp's orders: a fee's date equals its order's issued."""
-    return (
-        app_session.query(MarketOrderSnapshotModel)
-        .filter(
-            MarketOrderSnapshotModel.owner_kind == "corporation",
-            MarketOrderSnapshotModel.owner_id == int(owner_id),
-        )
-        .all()
-    ) + (
-        app_session.query(CorporationMarketOrdersModel)
-        .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
-        .all()
-    ) + (
-        app_session.query(MarketOrderIssueModel)
-        .filter(
-            MarketOrderIssueModel.owner_kind == "corporation",
-            MarketOrderIssueModel.owner_id == int(owner_id),
-        )
-        .all()
-    )
+def _order_records(app_session: Any, owner_kind: str, owner_id: int) -> list[Any]:
+    """Every known (issued, price, volume) record of this owner's orders: a fee's date equals its order's issued."""
+    current_model, owner_column = ((CorporationMarketOrdersModel, CorporationMarketOrdersModel.corporation_id)
+                                   if owner_kind == "corporation"
+                                   else (CharacterMarketOrdersModel, CharacterMarketOrdersModel.character_id))
+    return [
+        *app_session.query(MarketOrderSnapshotModel).filter(
+            MarketOrderSnapshotModel.owner_kind == owner_kind, MarketOrderSnapshotModel.owner_id == int(owner_id)),
+        *app_session.query(current_model).filter(owner_column == int(owner_id)),
+        *app_session.query(MarketOrderIssueModel).filter(
+            MarketOrderIssueModel.owner_kind == owner_kind, MarketOrderIssueModel.owner_id == int(owner_id)),
+    ]
 
 
 def _character_fee_rates(app_session: Any, admin_settings: Any) -> dict[int, tuple[float, float]]:
@@ -406,14 +398,23 @@ def _director_fee_rates(app_session: Any, corporation_id: int,
     return rates or (_DEFAULT_CORP_TAX_RATE, _DEFAULT_BROKER_RATE)
 
 
-def corporation_order_broker_fees(app_session: Any, *, corporation_id: int, admin_settings: Any) -> dict[int, float]:
-    """{order_id: broker fees linked to that corp sell order}, linked and capped as in Realised Profit."""
+def _fallback_broker_rate(app_session: Any, owner_kind: str, owner_id: int,
+                         rates_by_character: dict[int, tuple[float, float]]) -> float:
+    """The broker rate of a fee whose payer's rate is unknown: the corp director's, or the character's own."""
+    if owner_kind == "corporation":
+        return _director_fee_rates(app_session, owner_id, rates_by_character)[1]
+    return (rates_by_character.get(int(owner_id)) or (None, _DEFAULT_BROKER_RATE))[1]
+
+
+def order_broker_fees(app_session: Any, *, owner_kind: str, owner_id: int, admin_settings: Any) -> dict[int, float]:
+    """{order_id: broker fees linked to that sell order of the corporation or character}, linked and
+    capped as in Realised Profit."""
     rates = _character_fee_rates(app_session, admin_settings)
     return _link_order_broker_fees(
-        _corp_journal_entries(app_session, corporation_id, "brokers_fee"),
-        _corp_order_records(app_session, corporation_id),
+        _journal_entries(app_session, owner_kind, owner_id, "brokers_fee"),
+        _order_records(app_session, owner_kind, owner_id),
         {cid: rate[1] for cid, rate in rates.items()},
-        fallback_broker_rate=_director_fee_rates(app_session, corporation_id, rates)[1],
+        fallback_broker_rate=_fallback_broker_rate(app_session, owner_kind, owner_id, rates),
     )[1]
 
 
@@ -2058,8 +2059,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         Transaction tax: matched by context_id when available, with a narrow date-proximity
         fallback for entries where context_id is NULL (common for corp journal entries).
         """
-        brokers_fee_entries = _corp_journal_entries(self._app_session, owner_id, "brokers_fee")
-        transaction_tax_entries = _corp_journal_entries(self._app_session, owner_id, "transaction_tax")
+        brokers_fee_entries = _journal_entries(self._app_session, "corporation", owner_id, "brokers_fee")
+        transaction_tax_entries = _journal_entries(self._app_session, "corporation", owner_id, "transaction_tax")
 
         sell_transactions = (
             self._app_session.query(CorporationWalletTransactionsModel)
@@ -2070,7 +2071,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             .all()
         )
 
-        order_records = _corp_order_records(self._app_session, owner_id)
+        order_records = _order_records(self._app_session, "corporation", owner_id)
         rates_by_character = _character_fee_rates(self._app_session, self._admin_settings)
         director_tax, director_broker = _director_fee_rates(self._app_session, owner_id, rates_by_character)
 
