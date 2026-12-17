@@ -347,6 +347,136 @@ _CORP_TAX_RATE_TOLERANCE = 0.25
 _DEFAULT_CORP_TAX_RATE = 0.03375
 
 
+def _corp_journal_entries(app_session: Any, owner_id: int, ref_type: str) -> list[Any]:
+    return (
+        app_session.query(CorporationWalletJournalModel)
+        .filter(
+            CorporationWalletJournalModel.corporation_id == int(owner_id),
+            CorporationWalletJournalModel.ref_type == ref_type,
+        )
+        .order_by(CorporationWalletJournalModel.date)
+        .all()
+    )
+
+
+def _corp_order_records(app_session: Any, owner_id: int) -> list[Any]:
+    """Every known (issued, price, volume) record of this corp's orders: a fee's date equals its order's issued."""
+    return (
+        app_session.query(MarketOrderSnapshotModel)
+        .filter(
+            MarketOrderSnapshotModel.owner_kind == "corporation",
+            MarketOrderSnapshotModel.owner_id == int(owner_id),
+        )
+        .all()
+    ) + (
+        app_session.query(CorporationMarketOrdersModel)
+        .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
+        .all()
+    ) + (
+        app_session.query(MarketOrderIssueModel)
+        .filter(
+            MarketOrderIssueModel.owner_kind == "corporation",
+            MarketOrderIssueModel.owner_id == int(owner_id),
+        )
+        .all()
+    )
+
+
+def _character_fee_rates(app_session: Any, admin_settings: Any) -> dict[int, tuple[float, float]]:
+    """{character_id: (sales tax, broker fee)} of the characters whose stored market fees are known."""
+    # shortcut: the stored skills and standings are today's, so a fee or tax paid before a skill or
+    # standing change is judged at today's rate; keep dated fee snapshots if that matters.
+    rates_by_character: dict[int, tuple[float, float]] = {}
+    for character in app_session.query(CharacterModel).filter(CharacterModel.market_fees.isnot(None)).all():
+        sales_tax, broker_fee, reason = _character_market_fees(character.market_fees, admin_settings)
+        if reason is None:  # assumed fees are a guess, not this character's rate
+            rates_by_character[int(character.character_id)] = (sales_tax, broker_fee)
+    return rates_by_character
+
+
+def corporation_order_broker_fees(app_session: Any, *, corporation_id: int, admin_settings: Any) -> dict[int, float]:
+    """{order_id: broker fees linked to that corp sell order}, linked and capped as in Realised Profit."""
+    rates = _character_fee_rates(app_session, admin_settings)
+    return _link_order_broker_fees(
+        _corp_journal_entries(app_session, corporation_id, "brokers_fee"),
+        _corp_order_records(app_session, corporation_id),
+        {cid: rate[1] for cid, rate in rates.items()},
+    )[1]
+
+
+def _link_order_broker_fees(
+    brokers_fee_entries: list[Any],
+    order_records: list[Any] | None,
+    broker_rate_by_character: dict[int, float] | None = None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, float], set[int]]:
+    """(orders, {order_id: linked broker fee}, consumed journal ids): each
+    brokers_fee entry whose date equals a sell order's `issued` (placement or
+    modification) belongs to that order, split by price x volume_remain when
+    several orders share the second, capped per order at the paying
+    character's broker rate x 1.05."""
+    consumed_journal_ids: set[int] = set()
+    # order_id -> type, location, volume_total, prices, {issued: weight}
+    orders: dict[int, dict[str, Any]] = {}
+    for rec in order_records or []:
+        order_id = _safe_int(getattr(rec, "order_id", None))
+        issued = _parse_date(getattr(rec, "issued", None))
+        price = _safe_float(getattr(rec, "price", None))
+        if order_id is None or issued is None or not price or getattr(rec, "is_buy_order", None):
+            continue
+        order = orders.setdefault(int(order_id), {
+            "type_id": _safe_int(getattr(rec, "type_id", None)), "location_id": None,
+            "volume_total": 0, "prices": set(), "issues": {},
+        })
+        order["location_id"] = order["location_id"] or _safe_int(getattr(rec, "location_id", None))
+        order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
+        order["prices"].add(round(float(price), 2))
+        # Highest remain seen for an issue is the nearest to the fee (later daily snapshots have sold units).
+        # A filled order from the order history has volume_remain 0: weigh it by volume_total.
+        weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None))
+                                 or _safe_int(getattr(rec, "volume_total", None)) or 0)
+        key = issued.replace(tzinfo=None)
+        order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
+
+    orders_by_issued: dict[datetime, list[int]] = defaultdict(list)
+    for order_id, order in orders.items():
+        for issued in order["issues"]:
+            orders_by_issued[issued].append(order_id)
+
+    linked_fees: list[tuple[float, dict[int, float], int | None]] = []
+    for fee_entry in brokers_fee_entries:
+        fee_date = _parse_date(getattr(fee_entry, "date", None))
+        sharing = orders_by_issued.get(fee_date.replace(tzinfo=None)) if fee_date else None
+        if not sharing:
+            continue
+        fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
+        linked_fees.append((fee_amount, {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing},
+                            _safe_int(getattr(fee_entry, "first_party_id", None))))
+        journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
+        if journal_id is not None:
+            consumed_journal_ids.add(int(journal_id))
+
+    # One fee often pays a whole batch placed in the same second. When only part of the
+    # batch is still known, cap each order at the paying character's broker rate (else the
+    # corp's observed placement rate); the rest belongs to orders we no longer know.
+    single_rates = [
+        rate for fee_amount, weights, _payer in linked_fees
+        if len(weights) == 1 and (weight := next(iter(weights.values()))) > 0
+        and 0.006 <= (rate := fee_amount / weight) <= 0.05
+    ]
+    observed_rate = statistics.median(single_rates) if single_rates else 0.03
+    order_fee: dict[int, float] = defaultdict(float)
+    for fee_amount, weights, payer in linked_fees:
+        placement_cap = ((broker_rate_by_character or {}).get(payer) or observed_rate) * 1.05
+        total_weight = sum(weights.values())
+        for oid, weight in weights.items():
+            if total_weight > 0:
+                order_fee[oid] += min(fee_amount * weight / total_weight, weight * placement_cap)
+            else:
+                order_fee[oid] += fee_amount / len(weights)
+
+    return orders, dict(order_fee), consumed_journal_ids
+
+
 def _parse_eve_date(date_str: Any) -> datetime | None:
     if date_str is None:
         return None
@@ -1912,19 +2042,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         Transaction tax: matched by context_id when available, with a narrow date-proximity
         fallback for entries where context_id is NULL (common for corp journal entries).
         """
-        def _query_by_ref_type(ref_type: str) -> list[Any]:
-            return (
-                self._app_session.query(CorporationWalletJournalModel)
-                .filter(
-                    CorporationWalletJournalModel.corporation_id == int(owner_id),
-                    CorporationWalletJournalModel.ref_type == ref_type,
-                )
-                .order_by(CorporationWalletJournalModel.date)
-                .all()
-            )
-
-        brokers_fee_entries = _query_by_ref_type("brokers_fee")
-        transaction_tax_entries = _query_by_ref_type("transaction_tax")
+        brokers_fee_entries = _corp_journal_entries(self._app_session, owner_id, "brokers_fee")
+        transaction_tax_entries = _corp_journal_entries(self._app_session, owner_id, "transaction_tax")
 
         sell_transactions = (
             self._app_session.query(CorporationWalletTransactionsModel)
@@ -1935,34 +2054,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             .all()
         )
 
-        # Every known (issued, price, volume) record of this corp's orders: a fee's date equals its order's issued.
-        order_records = (
-            self._app_session.query(MarketOrderSnapshotModel)
-            .filter(
-                MarketOrderSnapshotModel.owner_kind == "corporation",
-                MarketOrderSnapshotModel.owner_id == int(owner_id),
-            )
-            .all()
-        ) + (
-            self._app_session.query(CorporationMarketOrdersModel)
-            .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
-            .all()
-        ) + (
-            self._app_session.query(MarketOrderIssueModel)
-            .filter(
-                MarketOrderIssueModel.owner_kind == "corporation",
-                MarketOrderIssueModel.owner_id == int(owner_id),
-            )
-            .all()
-        )
-
-        # shortcut: the stored skills and standings are today's, so a fee or tax paid before a skill or
-        # standing change is judged at today's rate; keep dated fee snapshots if that matters.
-        rates_by_character: dict[int, tuple[float, float]] = {}
-        for character in self._app_session.query(CharacterModel).filter(CharacterModel.market_fees.isnot(None)).all():
-            sales_tax, broker_fee, reason = _character_market_fees(character.market_fees, self._admin_settings)
-            if reason is None:  # assumed fees are a guess, not this character's rate
-                rates_by_character[int(character.character_id)] = (sales_tax, broker_fee)
+        order_records = _corp_order_records(self._app_session, owner_id)
+        rates_by_character = _character_fee_rates(self._app_session, self._admin_settings)
 
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
             sell_transactions=sell_transactions,
@@ -2035,69 +2128,13 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         sell_data.sort(key=lambda s: s[0])
 
         matched_tx_ids: set[int] = set()
-        consumed_journal_ids: set[int] = set()
         per_unit_broker_fee: dict[int, float] = {}
 
-        # order_id -> type, location, volume_total, prices, {issued: weight}
-        orders: dict[int, dict[str, Any]] = {}
-        for rec in order_records or []:
-            order_id = _safe_int(getattr(rec, "order_id", None))
-            issued = _parse_date(getattr(rec, "issued", None))
-            price = _safe_float(getattr(rec, "price", None))
-            if order_id is None or issued is None or not price or getattr(rec, "is_buy_order", None):
-                continue
-            order = orders.setdefault(int(order_id), {
-                "type_id": _safe_int(getattr(rec, "type_id", None)), "location_id": None,
-                "volume_total": 0, "prices": set(), "issues": {},
-            })
-            order["location_id"] = order["location_id"] or _safe_int(getattr(rec, "location_id", None))
-            order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
-            order["prices"].add(round(float(price), 2))
-            # Highest remain seen for an issue is the nearest to the fee (later daily snapshots have sold units).
-            # A filled order from the order history has volume_remain 0: weigh it by volume_total.
-            weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None))
-                                     or _safe_int(getattr(rec, "volume_total", None)) or 0)
-            key = issued.replace(tzinfo=None)
-            order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
-
-        orders_by_issued: dict[datetime, list[int]] = defaultdict(list)
+        orders, order_fee, consumed_journal_ids = _link_order_broker_fees(
+            brokers_fee_entries, order_records, broker_rate_by_character)
         orders_by_type: dict[int | None, list[int]] = defaultdict(list)
         for order_id, order in orders.items():
             orders_by_type[order["type_id"]].append(order_id)
-            for issued in order["issues"]:
-                orders_by_issued[issued].append(order_id)
-
-        linked_fees: list[tuple[float, dict[int, float], int | None]] = []
-        for fee_entry in brokers_fee_entries:
-            fee_date = _parse_date(getattr(fee_entry, "date", None))
-            sharing = orders_by_issued.get(fee_date.replace(tzinfo=None)) if fee_date else None
-            if not sharing:
-                continue
-            fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
-            linked_fees.append((fee_amount, {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing},
-                                _safe_int(getattr(fee_entry, "first_party_id", None))))
-            journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
-            if journal_id is not None:
-                consumed_journal_ids.add(int(journal_id))
-
-        # One fee often pays a whole batch placed in the same second. When only part of the
-        # batch is still known, cap each order at the paying character's broker rate (else the
-        # corp's observed placement rate); the rest belongs to orders we no longer know.
-        single_rates = [
-            rate for fee_amount, weights, _payer in linked_fees
-            if len(weights) == 1 and (weight := next(iter(weights.values()))) > 0
-            and 0.006 <= (rate := fee_amount / weight) <= 0.05
-        ]
-        observed_rate = statistics.median(single_rates) if single_rates else 0.03
-        order_fee: dict[int, float] = defaultdict(float)
-        for fee_amount, weights, payer in linked_fees:
-            placement_cap = ((broker_rate_by_character or {}).get(payer) or observed_rate) * 1.05
-            total_weight = sum(weights.values())
-            for oid, weight in weights.items():
-                if total_weight > 0:
-                    order_fee[oid] += min(fee_amount * weight / total_weight, weight * placement_cap)
-                else:
-                    order_fee[oid] += fee_amount / len(weights)
 
         tx_location = {
             _safe_int(getattr(tx, "transaction_id", None)): _safe_int(getattr(tx, "location_id", None))

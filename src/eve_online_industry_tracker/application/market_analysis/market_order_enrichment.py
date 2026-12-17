@@ -57,6 +57,9 @@ _ADVISED_FIELDS = (
     ("instant_sell_profit", "instant_sell_profit"),
     ("slow_mover", "slow_mover"),
     ("sell_now", "sell_now"),
+    ("broker_fee_basis", "broker_fee_basis"),
+    ("paid_broker_fee_per_unit", "paid_broker_fee_per_unit"),
+    ("relist_broker_fee_fraction", "relist_broker_fee_fraction"),
 )
 
 
@@ -141,13 +144,15 @@ def enrich_market_order(
     is_corporation: Any,
     price_label: str,
     pricing_failure_label: str,
+    paid_broker_fees: dict[int, float] | None = None,
 ) -> dict[str, Any]:
     """One enriched market order: its expiry, price status against the book
     (compare_with_books), and for a sell order with a known price and a
     pricing_character_id the pricing suggestion (its failure is a WARNING
     and `pricing_error` on the order; a stored invalid setting and a bug
     propagate). owner / station / region_name / is_corporation are the
-    caller's."""
+    caller's; paid_broker_fees ({order_id: broker fees the order paid}) prices
+    an order's broker cost from what it paid."""
     expires_in_td, expires_in, duration_days_int = _expiry(order, now)
 
     type_id = order.get("type_id")
@@ -176,6 +181,8 @@ def enrich_market_order(
                 order_duration_days=duration_days_int or 90,
                 days_remaining=days_remaining_int,
                 corporation_id=corporation_id,
+                paid_broker_fee=(paid_broker_fees or {}).get(order.get("order_id")),
+                volume_total=readable_int(order.get("volume_total")),
             )
         except AdminSettingInvalid:
             raise  # a stored invalid setting fails loudly, naming it

@@ -4,8 +4,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from eve_online_industry_tracker.application.batch import PartialResult, batch_errors
 from eve_online_industry_tracker.application.characters.realized_profit import (
+    corporation_order_broker_fees,
     CorporationRealizedProfitLedgerService,
     ledger_rebuild_lock,
     summarize_realized_profit_rows,
@@ -19,6 +22,7 @@ from eve_online_industry_tracker.application.market_analysis.market_order_enrich
 from eve_online_industry_tracker.application.market_pricing.order_values import refresh_market_history
 from eve_online_industry_tracker.application.unknown_owner import require_known_corporation
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
+from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
 from eve_online_industry_tracker.infrastructure.esi_versions import ESI_CORP_PUBLIC
 
 
@@ -158,6 +162,7 @@ class CorporationsService:
             corp_orders = (corp_data or {}).get("market_orders", [])
             corp_name = (corp_data or {}).get("corporation_name")
             corp_id = int((corp_data or {}).get("corporation_id") or 0) or corporation_id
+            paid_broker_fees = self._paid_broker_fees(corp_id) if corp_orders else {}
 
             for order in corp_orders:
                 enriched_orders.append(enrich_market_order(
@@ -176,11 +181,31 @@ class CorporationsService:
                     is_corporation=True,
                     price_label="Corporation market order",
                     pricing_failure_label="corporation order",
+                    paid_broker_fees=paid_broker_fees,
                 ))
 
         add_reprice_priority_scores(enriched_orders)
         # The corporations whose orders could not be read are named, not left out silently.
         return PartialResult(enriched_orders, batch_errors(raw_corp_data))
+
+    def _paid_broker_fees(self, corporation_id: int | None) -> dict[int, float]:
+        """{order_id: broker fees linked to that corp order}; {} (priced at the broker
+        rate) when the corporation or its journal cannot be read."""
+        if not corporation_id:
+            return {}
+        try:
+            app_session = StateSessionProvider(state=self._state).app_session()
+        except RuntimeError as exc:  # no app database
+            logging.warning("Corporation %s: paid broker fees unavailable, broker rate used: %s", corporation_id, exc)
+            return {}
+        try:
+            return corporation_order_broker_fees(
+                app_session, corporation_id=int(corporation_id), admin_settings=self._state.admin_settings)
+        except SQLAlchemyError as exc:
+            logging.warning("Corporation %s: paid broker fees unavailable, broker rate used: %s", corporation_id, exc)
+            return {}
+        finally:
+            app_session.close()
 
     def get_realized_profit_ledger(
         self,

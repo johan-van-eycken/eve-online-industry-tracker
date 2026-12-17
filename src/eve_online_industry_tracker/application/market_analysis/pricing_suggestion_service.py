@@ -74,8 +74,14 @@ class PricingSuggestionService:
         order_duration_days: int = 90,
         days_remaining: int | None = None,
         corporation_id: int | None = None,
+        paid_broker_fee: float | None = None,
+        volume_total: int | None = None,
     ) -> dict[str, Any]:
-        """Suggest a sell price with detailed breakdown, three-tier price band, and urgency signals."""
+        """Suggest a sell price with detailed breakdown, three-tier price band, and urgency signals.
+
+        paid_broker_fee: the broker fees this existing order already paid (sunk). With it the
+        broker cost per unit is paid_broker_fee / volume_total, plus the modification fee
+        for a price other than current_price; without it the broker fee rate of the price."""
         my_sales = self._sales_history.suggest_sell_price(character_id=character_id, type_id=type_id)
         market_data = self._market_history.get_price_stats(type_id=type_id, region_id=region_id)
         volume_data = self._market_history.get_volume_stats(type_id=type_id, region_id=region_id)
@@ -94,6 +100,22 @@ class PricingSuggestionService:
             type_id=type_id, region_id=region_id, trading_days=self._vwap_days(),
         )
         min_target_margin = self._get_min_target_margin()
+
+        paid_per_unit = (float(paid_broker_fee) / volume_total
+                         if paid_broker_fee and volume_total and volume_total > 0 else None)
+        relist_fraction: float | None = None
+        fee_cost = cost_basis
+        if paid_per_unit is not None:
+            # A price modification pays broker rate x (1 - (0.5 + 0.06 x Advanced Broker Relations)) of the new value.
+            abr_level = self._advanced_broker_relations_level(character_id=character_id)
+            relist_fraction = broker_fee * (1.0 - min(1.0, 0.5 + 0.06 * abr_level))
+            fee_cost = cost_basis + paid_per_unit if cost_basis and cost_basis > 0 else cost_basis
+
+        def broker_at(price: float | None) -> float:
+            """The broker fee fraction of a sell at price (None: a new price)."""
+            if relist_fraction is None:
+                return broker_fee
+            return 0.0 if price == current_price else relist_fraction
 
         fill_rate = self._get_fill_rate_velocity(
             character_id=character_id, type_id=type_id,
@@ -118,9 +140,9 @@ class PricingSuggestionService:
         confidence = self._assess_confidence(my_sales, market_data, volume_data, cost_basis)
 
         avg_daily_vol = float(volume_data.get("avg_daily_volume", 0)) if volume_data.get("has_data") else 0.0
-        break_even = self._calc_break_even(cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+        break_even = self._calc_break_even(cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(None))
         min_target_price = self._calc_min_target_price(
-            cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee,
+            cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(None),
             min_target_margin=min_target_margin,
         )
 
@@ -167,12 +189,12 @@ class PricingSuggestionService:
 
         floor = min_target_price or break_even or advised_price
 
-        net_margin_advised = self._calc_net_margin(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
-        net_margin_current = self._calc_net_margin(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+        net_margin_advised = self._calc_net_margin(price=advised_price, cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(advised_price))
+        net_margin_current = self._calc_net_margin(price=current_price, cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(current_price))
         est_days_advised = self._estimate_sell_days(target_price=advised_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
         est_days_current = self._estimate_sell_days(target_price=current_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
-        isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_advised)
-        isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_current)
+        isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(advised_price), quantity=quantity, est_days=est_days_advised)
+        isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=fee_cost, sales_tax=sales_tax, broker_fee=broker_at(current_price), quantity=quantity, est_days=est_days_current)
         instant = self._instant_sell(
             buy_levels, quantity=quantity,
             cost_basis=cost_basis if cost_source != "market_order_fallback" else None, sales_tax=sales_tax,
@@ -192,12 +214,13 @@ class PricingSuggestionService:
             orderbook_levels=orderbook_levels,
             current_price=current_price,
             market_data=market_data,
-            cost_basis=cost_basis,
+            cost_basis=fee_cost,
             sales_tax=sales_tax,
             broker_fee=broker_fee,
             quantity=quantity,
             avg_daily_vol=avg_daily_vol,
             fill_rate=fill_rate,
+            broker_at=broker_at,
         )
 
         # Expiry urgency: if the order will likely expire before selling, blend toward aggressive
@@ -245,6 +268,9 @@ class PricingSuggestionService:
             "reasoning": self._with_fee_note(self._build_reasoning(breakdown, confidence), fees_assumed_reason),
             "sales_tax_fraction": sales_tax,
             "broker_fee_fraction": broker_fee,
+            "broker_fee_basis": "rate" if paid_per_unit is None else "paid_order_fees",
+            "paid_broker_fee_per_unit": paid_per_unit,
+            "relist_broker_fee_fraction": relist_fraction,
             "fees_assumed_reason": fees_assumed_reason,
             "min_target_margin_pct": round(min_target_margin * 100, 1),
             "break_even_price": break_even,
@@ -483,6 +509,21 @@ class PricingSuggestionService:
             return char.market_fees if char is not None else None
         finally:
             app_session.close()
+
+    def _advanced_broker_relations_level(self, *, character_id: int) -> int:
+        """The character's stored Advanced Broker Relations level; 0 when unknown."""
+        app_session = self._sessions.app_session()
+        try:
+            char = app_session.query(CharacterModel).filter(CharacterModel.character_id == character_id).first()
+            raw = char.skills if char is not None else None
+        finally:
+            app_session.close()
+        try:
+            skills = (json.loads(raw) if isinstance(raw, str) else raw or {}).get("skills") or []
+            return next((int(s.get("trained_skill_level") or 0) for s in skills
+                         if str(s.get("skill_name") or "").strip().lower() == "advanced broker relations"), 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0
 
     def _get_fees(self, *, character_id: int) -> tuple[float, float, str | None]:
         """(sales tax, broker fee, None) from the character's stored skills and
@@ -1095,7 +1136,9 @@ class PricingSuggestionService:
         quantity: int,
         avg_daily_vol: float,
         fill_rate: dict[str, Any] | None = None,
+        broker_at: Any = None,
     ) -> dict[str, Any]:
+        """broker_at(price): the broker fee fraction at that price; default broker_fee."""
         floor = min_target_price or break_even_price or target_price
 
         if orderbook_levels:
@@ -1135,11 +1178,12 @@ class PricingSuggestionService:
                 orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol,
                 fill_rate=fill_rate,
             )
+            broker = broker_at(price) if broker_at else broker_fee
             isk_d = self._calc_isk_per_day(
                 price=price, cost_basis=cost_basis, sales_tax=sales_tax,
-                broker_fee=broker_fee, quantity=quantity, est_days=est_d,
+                broker_fee=broker, quantity=quantity, est_days=est_d,
             )
-            margin = self._calc_net_margin(price=price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+            margin = self._calc_net_margin(price=price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker)
             return {"estimated_sell_days": est_d, "isk_per_day": isk_d, "net_margin_pct": margin}
 
         return {
