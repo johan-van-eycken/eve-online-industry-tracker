@@ -564,6 +564,8 @@ def _corp_journal_fee_breakdown(
     pre_computed_broker_fee: float | None = None,
     expected_tax_rate: float | None = None,
     tax_rate_by_character: dict[int, float] | None = None,
+    broker_rate_by_character: dict[int, float] | None = None,
+    fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
 
@@ -572,7 +574,8 @@ def _corp_journal_fee_breakdown(
     all units in that order. It is used directly instead of date-proximity matching.
 
     For brokers_fee without pre_computed_broker_fee: date-proximity within
-    ±_CORP_FEE_MATCH_WINDOW_SECONDS.
+    ±_CORP_FEE_MATCH_WINDOW_SECONDS, only when fee / gross is at most the paying character's
+    broker rate (else fallback_broker_rate) x 1.05.
     For transaction_tax: context_id exact match first; falls back to date proximity within
     ±_CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS when context_id is NULL. With expected_tax_rate
     the fallback takes the entry whose amount is closest to gross x rate, and only within
@@ -652,7 +655,8 @@ def _corp_journal_fee_breakdown(
             # Reject the match when the implied broker rate is implausible — this prevents a large
             # broker fee (placed for an expensive item simultaneously) from being attributed to a
             # cheap-item sell that happens to be the nearest timestamp in the window.
-            _min_r, _max_r = 0.003, 0.25
+            payer_rate = (broker_rate_by_character or {}).get(_safe_int(getattr(broker_entry, "first_party_id", None)))
+            _min_r, _max_r = 0.003, (payer_rate or fallback_broker_rate) * 1.05
             rate_ok = gross <= 0 or (_min_r <= candidate_fee / gross <= _max_r)
             if rate_ok:
                 eid = _safe_int(getattr(broker_entry, "wallet_journal_id", None))
@@ -664,7 +668,7 @@ def _corp_journal_fee_breakdown(
                 notes.append(
                     f"Broker fee match rejected by rate check "
                     f"(fee={candidate_fee:.2f}, gross={gross:.2f}, "
-                    f"rate={candidate_fee / gross:.4f} outside [{_min_r},{_max_r}])."
+                    f"rate={candidate_fee / gross:.4f} outside [{_min_r},{_max_r:.4f}])."
                 )
 
     tax_entry = _find_tax_entry(sell_division)
@@ -2150,6 +2154,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             "transaction_tax_entries": transaction_tax_entries,
             "expected_tax_rate": _observed_tax_rate(sell_transactions, transaction_tax_entries, director_tax),
             "tax_rate_by_character": {cid: rates[0] for cid, rates in rates_by_character.items()},
+            "broker_rate_by_character": {cid: rates[1] for cid, rates in rates_by_character.items()},
+            "fallback_broker_rate": director_broker,
             "per_unit_broker_fees": per_unit_broker_fees,
             # Initialise used_journal_ids with entries already consumed by pre-computation
             # so the date-proximity fallback cannot re-match them for other sells.
@@ -2327,6 +2333,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             pre_computed_broker_fee=pre_computed_broker_fee,
             expected_tax_rate=_safe_float(owner_context.get("expected_tax_rate")),
             tax_rate_by_character=owner_context.get("tax_rate_by_character"),
+            broker_rate_by_character=owner_context.get("broker_rate_by_character"),
+            fallback_broker_rate=owner_context.get("fallback_broker_rate") or _DEFAULT_BROKER_RATE,
         )
 
 
