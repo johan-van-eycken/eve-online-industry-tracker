@@ -101,3 +101,30 @@ def test_a_sub_job_on_a_bpc_records_its_item():
     actions = _assign([_parent(), sub], [_char(1, mfg_slots=2)], None)
     (job,) = [a for a in actions if a.action_type == "sub_manufacture"]
     assert job.blueprint_item_id == 7 and "on BPC item 7" in job.notes
+
+
+def test_a_bpc_with_more_runs_than_one_job_allows_makes_one_job_and_the_rest_is_bought():
+    # Blueprint 888 allows at most 4 runs per job: the 9-run BPC makes one 4-run job.
+    data = {**_SUB_PHASE1["blueprint_data"], 888: {**_SUB_PHASE1["blueprint_data"][888], "max_production_limit": 4}}
+    row = _row(materials=_batch_materials(**{"54321": 100}))
+    phase1 = {**_SUB_PHASE1, "bpo_assets_by_type_id": {}, "bpc_assets_by_type_id": {888: [_bpc(1, 9)]},
+              "blueprint_data": data}
+    parent = _decision(row)
+    (sub,) = [d for d in _planner().plan_chain([parent], phase1).decisions if d.is_sub_component]
+    assert [(j["blueprint_item_id"], j["runs"]) for j in sub.overview_row["sub_job_batches"]] == [(1, 4)]
+    assert sub.overview_row["quantity_needed"] == 40
+    assert parent.overview_row["component_buy_reasons"][54321] == "component Widget partly bought: BPC runs cover 40 of 100"
+
+
+def test_a_partly_covered_component_buys_only_what_the_bpc_runs_do_not_cover():
+    from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import ShoppingListBuilder
+    from fakes import _Admin, _NoBlueprints
+
+    plan, _ = _chain([_bpc(1, 7)])  # 70 of the 100 units
+    actions = _assign(plan.decisions, [_char(1, mfg_slots=2)], None, plan=plan)
+    assert sum(a.quantity for a in actions if a.action_type == "sub_manufacture") == 70
+    items = ShoppingListBuilder().build(
+        assigned_actions=actions, corp_assets=[], market_depth_cache=_SUB_PHASE1["market_depth_cache"],
+        admin_settings=_Admin(), blueprint_data=_SUB_PHASE1["blueprint_data"], meta_resolver=_NoBlueprints(),
+    )
+    assert sum(i.quantity for i in items if i.type_id == 54321) == 30

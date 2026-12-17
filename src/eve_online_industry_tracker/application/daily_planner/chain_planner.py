@@ -2244,8 +2244,9 @@ class ChainPlanner:
         facility_bonus.sub_job_facility_reductions). A group-specific rig
         whose coverage is unknown contributes 0, so the result is then an
         upper bound, never an under-buy. Implant material bonuses are not
-        applied. `max_runs` caps the total runs (a BPC's runs): the jobs
-        then cover min(qty_to_build, max_runs x output per run).
+        applied. `max_runs` (a BPC's runs) makes it one job of at most
+        min(max_runs, the job limit) runs, covering min(qty_to_build, its
+        runs x output per run).
         None (with a WARNING) when the blueprint cannot say how to build the
         component.
         """
@@ -2308,7 +2309,8 @@ class ChainPlanner:
 
         runs = math.ceil(qty_to_build / output_per_run)
         if max_runs is not None:
-            runs = min(runs, int(max_runs))
+            # One job per BPC: its runs past the job limit wait for a later plan.
+            runs = min(runs, int(max_runs), job_limit)
             qty_to_build = min(qty_to_build, runs * output_per_run)
         full_jobs, remainder = divmod(runs, job_limit)
         job_runs = [job_limit] * full_jobs + ([remainder] if remainder else [])
