@@ -391,6 +391,13 @@ def _character_fee_rates(app_session: Any, admin_settings: Any) -> dict[int, tup
     return rates_by_character
 
 
+def _order_records_since(records: list[Any], *date_attrs: str) -> datetime | None:
+    """The earliest of the records' first set date_attrs (naive): before it a sale's order may be one we never saw."""
+    dates = [d for rec in records
+             if (d := _parse_date(next((v for a in date_attrs if (v := getattr(rec, a, None))), None)))]
+    return min(d.replace(tzinfo=None) for d in dates) if dates else None
+
+
 def _director_fee_rates(app_session: Any, corporation_id: int,
                         rates_by_character: dict[int, tuple[float, float]]) -> tuple[float, float]:
     """(sales tax, broker fee) of the corporation's director from rates_by_character; the constants without them."""
@@ -574,6 +581,7 @@ def _corp_journal_fee_breakdown(
     tax_rate_by_character: dict[int, float] | None = None,
     broker_rate_by_character: dict[int, float] | None = None,
     fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
+    estimate_broker_fee: bool = False,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
 
@@ -590,6 +598,8 @@ def _corp_journal_fee_breakdown(
     ±_CORP_TAX_RATE_TOLERANCE of that rate (sells in the same seconds must not swap taxes).
     The rate is the sales tax of the entry's paying character (first_party_id) when known.
     Each journal entry is consumed once (via used_journal_ids) to prevent double-matching.
+    With estimate_broker_fee (a sale before the corp's order records) a sale without a broker fee
+    pays gross x the seller's (the tax entry's payer) broker rate, else fallback_broker_rate.
     """
     notes: list[str] = []
     gross = float(gross_revenue)
@@ -688,7 +698,13 @@ def _corp_journal_fee_breakdown(
         tax_fee = abs(float(_safe_float(getattr(tax_entry, "amount", None)) or 0.0))
         has_tax = True
 
-    if has_broker and has_tax:
+    if not has_broker and estimate_broker_fee and gross > 0:
+        seller = _safe_int(getattr(tax_entry, "first_party_id", None)) if tax_entry is not None else None
+        broker_fee = gross * ((broker_rate_by_character or {}).get(seller) or fallback_broker_rate)
+        notes.append("No order records of the corporation this far back; the broker fee is estimated "
+                     "from the seller's broker rate.")
+        mode = "journal_plus_estimated_broker_fee" if has_tax else "estimated_market_fees"
+    elif has_broker and has_tax:
         mode = "journal_matched"
     elif has_broker or has_tax:
         mode = "journal_partial"
@@ -1702,14 +1718,12 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         orders_by_type: dict[int | None, list[int]] = defaultdict(list)
         for order_id, order in orders.items():
             orders_by_type[order["type_id"]].append(order_id)
-        # The first time we saw this character's orders: before it, a sale's order may be one we never saw.
-        observed = [d for rec in records
-                    if (d := _parse_date(getattr(rec, "snapshot_date", None) or getattr(rec, "captured_at", None)))]
         return {
             "orders": orders,
             "order_fee": order_fee,
             "orders_by_type": orders_by_type,
-            "order_records_since": min(d.replace(tzinfo=None) for d in observed) if observed else None,
+            # The first time we saw this character's orders.
+            "order_records_since": _order_records_since(records, "snapshot_date", "captured_at"),
             "sales_tax_fraction": sales_tax_fraction,
             "broker_fee_fraction": broker_fee_fraction,
             "fee_reason": fee_reason,
@@ -2164,6 +2178,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             "broker_rate_by_character": {cid: rates[1] for cid, rates in rates_by_character.items()},
             "fallback_broker_rate": director_broker,
             "per_unit_broker_fees": per_unit_broker_fees,
+            # The corp's earliest known order issue: the order history reaches back to it.
+            "order_records_since": _order_records_since(order_records, "issued"),
             # Initialise used_journal_ids with entries already consumed by pre-computation
             # so the date-proximity fallback cannot re-match them for other sells.
             "used_journal_ids": set(pre_consumed_journal_ids),
@@ -2330,6 +2346,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
 
         per_unit_broker_fees: dict[int, float] = owner_context.get("per_unit_broker_fees") or {}
         pre_computed_broker_fee = per_unit_broker_fees.get(int(sell_transaction_id)) if sell_transaction_id is not None else None
+        since = owner_context.get("order_records_since")
 
         return _corp_journal_fee_breakdown(
             gross_revenue=float(gross_revenue),
@@ -2344,6 +2361,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             tax_rate_by_character=owner_context.get("tax_rate_by_character"),
             broker_rate_by_character=owner_context.get("broker_rate_by_character"),
             fallback_broker_rate=owner_context.get("fallback_broker_rate") or _DEFAULT_BROKER_RATE,
+            # Without any order records the corp keeps its journal-only fees.
+            estimate_broker_fee=sell_date is not None and since is not None and sell_date.replace(tzinfo=None) < since,
         )
 
 
