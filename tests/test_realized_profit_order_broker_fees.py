@@ -18,8 +18,8 @@ def _sell(tx_id, date, type_id, unit_price, quantity, location_id=60003760):
                            is_buy=False, date=date, location_id=location_id)
 
 
-def _fee(journal_id, date, amount):
-    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date)
+def _fee(journal_id, date, amount, first_party_id=None):
+    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date, first_party_id=first_party_id)
 
 
 def _order(order_id, type_id, price, issued, volume_total, volume_remain, location_id=60003760):
@@ -169,16 +169,18 @@ def test_the_placement_rate_defaults_to_three_percent_without_observations():
 TAX_AT = "2026-12-02T03:20:02Z"
 
 
-def _tax(journal_id, date, amount):
-    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date, context_id=None, division=1)
+def _tax(journal_id, date, amount, first_party_id=None):
+    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date, context_id=None, division=1,
+                           first_party_id=first_party_id)
 
 
-def _tax_for(gross, tax_entries, used, rate=0.03375):
+def _tax_for(gross, tax_entries, used, rate=0.03375, tax_rate_by_character=None):
     from datetime import datetime
     return _corp_journal_fee_breakdown(
         gross_revenue=gross, sell_date=datetime.fromisoformat(TAX_AT.replace("Z", "+00:00")),
         sell_transaction_id=None, sell_division=1, brokers_fee_entries=[],
         transaction_tax_entries=tax_entries, used_journal_ids=used, expected_tax_rate=rate,
+        tax_rate_by_character=tax_rate_by_character,
     )[1]
 
 
@@ -203,3 +205,33 @@ def test_the_expected_tax_rate_is_the_median_of_nearest_plausible_matches():
 
     assert _observed_tax_rate(sells, taxes) == pytest.approx(0.03375)
     assert _observed_tax_rate([], []) == pytest.approx(0.03375)
+
+
+COUNTESS = 2124914010
+
+
+def _batch_paid_by(first_party_id):
+    orders = [
+        _order(20, 201, 1_000_000.0, "2026-11-01T00:00:00Z", 100, 100),
+        _order(22, 203, 8_964_000.0, BATCH_AT, 10, 10),
+        _order(23, 204, 9_988_000.0, BATCH_AT, 1, 1),
+    ]
+    fees = [_fee(50, "2026-11-01T00:00:00Z", 1_480_000.0), _fee(52, BATCH_AT, 61_661_301.0, first_party_id)]
+    sells = [_sell(500, "2026-11-20T00:00:00Z", 203, 8_964_000.0, 1)]
+    return _split(sells, fees, orders, broker_rate_by_character={COUNTESS: 0.03})[0][500]
+
+
+def test_a_fee_is_capped_at_the_paying_characters_broker_rate():
+    assert _batch_paid_by(COUNTESS) == pytest.approx(8_964_000.0 * 0.03 * 1.05)
+
+
+def test_a_fee_of_an_unknown_character_is_capped_at_the_observed_rate():
+    assert _batch_paid_by(12345) == pytest.approx(8_964_000.0 * 0.0148 * 1.05)
+
+
+def test_a_tax_entry_is_expected_at_its_characters_sales_tax_rate():
+    tax = [_tax(63, TAX_AT, 3_868_000.0 * 0.075, COUNTESS)]
+
+    assert _tax_for(3_868_000.0, tax, set(), tax_rate_by_character={COUNTESS: 0.075}) == pytest.approx(
+        3_868_000.0 * 0.075)
+    assert _tax_for(3_868_000.0, tax, set(), tax_rate_by_character={}) == 0.0
