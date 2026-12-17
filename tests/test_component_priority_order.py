@@ -114,3 +114,36 @@ def test_a_component_shared_by_a_high_and_a_held_back_parent_gets_one_set_of_job
     high, low = _parent(100, runs=1, crpd=0.05), _parent(200, runs=1, crpd=0.01)
     actions = _run(2.0, [high, low, _sub(parents=(100, 200))], {})
     assert len([a for a in actions if a.action_type == "sub_manufacture" and a.type_id == COMP]) == 1
+
+
+def _bpc_stock_sub():
+    sub = stock_sub()
+    sub.overview_row["sub_job_batches"][0]["blueprint_item_id"] = 9
+    return sub
+
+
+def test_a_stock_job_books_its_bpc_and_skips_one_someone_else_holds():
+    seen = []
+    for free in (True, False):
+        plan_kw = {"plan_stock_sub_builds": lambda regular, taken, busy: [_bpc_stock_sub()],
+                   "claim_sub_blueprint": lambda sub, item, free=free: seen.append(item) or free}
+        budget = WalletBudget(balance=1e12, reserve_pct=0)
+        actions = _run(2.0, [_parent(100, runs=1, crpd=0.05)], plan_kw, budget=budget, regular={100})
+        assert bool([a for a in actions if a.for_stock]) is free
+        if not free:
+            assert budget.spent == 10 * M   # the stock job's charge went back
+    assert seen == [9, 9]
+
+
+def test_a_stock_job_on_a_bpo_a_resize_needs_today_is_dropped():
+    # 200 gets no slot (no_build), so the plan re-sizes; the re-size sub-builds COMP for 100 today.
+    high, low = _parent(100, runs=1, crpd=0.05), _parent(200, runs=1, crpd=0.01)
+    budget = WalletBudget(balance=1e12, reserve_pct=0)
+    actions = _run(2.0, [high, low], {
+        "plan_stock_sub_builds": lambda regular, taken, busy: [stock_sub(type_id=COMP)],
+        "sub_request_parent_type_ids": frozenset({200}),
+        "resize_sub_components": lambda fallen, dropped=frozenset(), scale=None: [_sub(parents=(100,))],
+    }, budget=budget, regular={200})
+    assert not [a for a in actions if a.for_stock]
+    (job,) = [a for a in actions if a.action_type == "sub_manufacture"]
+    assert job.type_id == COMP and not job.for_next_batch

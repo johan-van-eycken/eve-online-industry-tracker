@@ -40,6 +40,10 @@ class WalletBudget:
         self._charged += amount
         return True
 
+    def refund(self, amount: float) -> None:
+        """Give back a charge whose job was dropped."""
+        self._charged = max(self._charged - amount, 0.0)
+
     def set_aside(self, amount: float) -> float:
         if self._blocked_reason or amount <= 0:
             return 0.0

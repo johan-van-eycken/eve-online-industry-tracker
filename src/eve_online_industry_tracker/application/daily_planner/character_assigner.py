@@ -351,6 +351,7 @@ class CharacterAssigner:
             sub-build type is busy: a BPO sub-build does not claim the ledger,
             and a held-back parent's sub job still needs its BPO. Returns the
             stock actions."""
+            claim = getattr(chain_plan, "claim_sub_blueprint", None)
             def busy() -> set[int]:
                 return {int(d.type_id) for d in chain_plan.decisions if d.is_sub_component} | {
                     int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"
@@ -363,7 +364,8 @@ class CharacterAssigner:
             if callable(ahead) and free():
                 built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
                 for sub in ahead(built, busy()) if built else []:
-                    assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+                    assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget,
+                                                                  claim))
             stock_builds = getattr(chain_plan, "plan_stock_sub_builds", None)
             stock: list[AssignedAction] = []
             if regular_products and callable(stock_builds) and free():
@@ -374,7 +376,7 @@ class CharacterAssigner:
                     for t, q in (materials or {}).items():
                         consumed[int(t)] = consumed.get(int(t), 0) + int(q)
                 for sub in component_stock.rank_stock_builds(stock_builds(set(regular_products), consumed, busy())):
-                    stock.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+                    stock.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget, claim))
                 assigned_actions.extend(stock)
             return stock
 
@@ -458,6 +460,18 @@ class CharacterAssigner:
                 "dropped those of %s (no manufacture today)",
                 sorted(fell_back), sorted(scale), sorted(no_build),
             )
+        # Held-back split: an ahead or stock job on the BPO of a component the
+        # re-size now sub-builds today gives way (one job per BPO; a BPC one
+        # is booked in the ledger, so no re-size reuses it).
+        today_subs = {int(d.type_id) for d in sub_components if d.decision == "build"}
+        for a in [a for a in assigned_actions if a.for_next_batch and a.blueprint_item_id is None
+                  and int(a.type_id) in today_subs]:
+            logger.info("CharacterAssigner: type_id=%s ahead/stock job dropped: its BPO builds today's need", a.type_id)
+            assigned_actions.remove(a)
+            stock_actions = [s for s in stock_actions if s is not a]
+            self._release_slot(char_slots, a.character_id, a.action_type)
+            if budget is not None:
+                budget.refund((a.estimated_cost_isk or 0.0) + (a.estimated_job_fee_isk or 0.0))
         for decision in sub_components:
             assigned_actions.extend(_assign_one(decision))
 
@@ -828,12 +842,14 @@ class CharacterAssigner:
 
     def _ahead_sub_build(
         self, sub: ItemDecision, char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]],
-        skill_gate: "_SkillGate", budget: WalletBudget | None,
+        skill_gate: "_SkillGate", budget: WalletBudget | None, claim: Any = None,
     ) -> list[AssignedAction]:
         """The jobs of a component built ahead (ChainPlan.plan_ahead_sub_builds):
         one per free BPO (no queued jobs), each cut to end before the next
         daily check and charged to the wallet; none when its build time is
-        unknown, no pilot has a slot or the skills, or the wallet is short."""
+        unknown, no pilot has a slot or the skills, or the wallet is short.
+        claim: ChainPlan.claim_sub_blueprint, which books a job's BPC; a BPC
+        someone else holds makes no job."""
         row, type_id = sub.overview_row, int(sub.type_id)
         seconds = row.get("sub_seconds_per_run")
         qualified, blocked = skill_gate.check(orow.get_blueprint_type_id(row), "manufacturing")
@@ -860,6 +876,13 @@ class CharacterAssigner:
                 logger.info("CharacterAssigner: type_id=%s not built ahead: %s", type_id,
                             "cost unknown" if cost is None or fee is None else budget.blocked_reason or "wallet")
                 break
+            item = job.get("blueprint_item_id")
+            if item is not None and callable(claim) and not claim(sub, item):
+                logger.info("CharacterAssigner: type_id=%s not built ahead on BPC item %s: held by another job",
+                            type_id, item)
+                if budget is not None:
+                    budget.refund(cost + fee * share)
+                continue
             self._take_slot(char_slots, char_id, "sub_manufacture")
             out.append(AssignedAction(
                 type_id=type_id, type_name=sub.type_name, action_type="sub_manufacture",

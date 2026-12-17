@@ -173,3 +173,22 @@ def test_the_pilot_is_named_in_the_persisted_reason():
     action = SimpleNamespace(materials={54321: 1}, notes="Build")
     ca._component_buy_reasons(decision, action, [{"character_id": 77, "character_name": "Duke X1"}])
     assert "only Duke X1's blueprint" in decision.decision_reason and "only Duke X1's blueprint" in action.notes
+
+
+def test_ahead_skips_bpcs_claimed_by_todays_sub_builds():
+    # Today's sub-build holds both BPCs: the next batch has none left to build on.
+    plan, _ = _chain([_bpc(1, 5), _bpc(2, 14)])
+    assert plan.plan_ahead_sub_builds({12345}, set()) == []
+
+
+def test_a_bpc_booked_for_an_ahead_or_stock_job_survives_a_resize(monkeypatch):
+    ledgers = _recorded_ledgers(monkeypatch)
+    plan, _ = _chain([_bpc(1, 5), _bpc(2, 14)])
+    (ledger,) = ledgers
+    (sub,) = [d for d in plan.resize_sub_components(set(), scale={12345: 0.5}) if d.is_sub_component]
+    assert ledger.claim_of(2) is None
+    assert plan.claim_sub_blueprint(sub, 2)
+    # A full-size re-size (or a re-plan's free_bpcs) no longer sees item 2 as free.
+    (sub,) = [d for d in plan.resize_sub_components(set()) if d.is_sub_component]
+    assert [j["blueprint_item_id"] for j in sub.overview_row["sub_job_batches"]] == [1]
+    assert ledger.claim_of(2) is not None

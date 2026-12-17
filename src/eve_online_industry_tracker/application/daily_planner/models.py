@@ -246,3 +246,7 @@ class ChainPlan:
     #: one batch of the regular products' components in corp stock.
     #: None for a hand-built plan: no component stock.
     plan_stock_sub_builds: Any = field(default=None, repr=False, compare=False)
+    #: (ahead or stock sub decision, BPC item_id) -> whether the ledger booked
+    #: that BPC for its job (False: someone else holds it). None for a
+    #: hand-built plan: nothing is booked.
+    claim_sub_blueprint: Any = field(default=None, repr=False, compare=False)

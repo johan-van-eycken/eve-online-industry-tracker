@@ -677,8 +677,9 @@ class ChainPlanner:
             for type_id in {int(r["type_id"]) for _, rs in requests_by_parent for r in rs if "bpcs" in r} | {
                 int(r["type_id"]) for rs in fallback_requests.values() for r in rs if "bpcs" in r
             }:
-                for key, _label in ledger.claims_of(type_id):
-                    if (ledger.type_of(key) or ("",))[0] == "bpc":
+                for key, label in ledger.claims_of(type_id):
+                    # An ahead or stock job's BPC stays booked: that job is planned.
+                    if (ledger.type_of(key) or ("",))[0] == "bpc" and not label.startswith(_EARLY_SUB_CLAIM):
                         ledger.release(key, type_id)
             merged = {t: _without_claimed_bpcs(r, ledger) for t, r in merged.items()}
             subs = self._resolve_sub_requests(merged, market_depth_cache, phase1_data, buy_reasons=buy_reasons)
@@ -761,6 +762,11 @@ class ChainPlanner:
                 row["for_stock"] = True
                 row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
             return subs
+
+        def _claim_sub_bpc(sub: ItemDecision, item_id: int) -> bool:
+            key = ledger.bpc_key(int(sub.overview_row["blueprint_type_id"]), int(item_id))
+            return key is not None and ledger.claim(key, int(sub.type_id),
+                                                    f"{_EARLY_SUB_CLAIM} {sub.type_name} ({sub.type_id})")
 
         all_decisions = _rebuild(_sub_decisions(set()))
 
@@ -854,6 +860,7 @@ class ChainPlanner:
             swap_to_fitting_bpc=_swap,
             plan_ahead_sub_builds=_ahead,
             plan_stock_sub_builds=_stock,
+            claim_sub_blueprint=_claim_sub_bpc,
         )
 
     @staticmethod
@@ -2952,6 +2959,10 @@ def _material_unit_prices(manufacturing_job: dict[str, Any]) -> dict[int, float]
             except (TypeError, ValueError):
                 continue
     return prices
+
+
+#: The ledger label prefix of a BPC an ahead or stock sub job uses.
+_EARLY_SUB_CLAIM = "built ahead or for stock:"
 
 
 def _without_claimed_bpcs(request: dict[str, Any], ledger: BlueprintLedger) -> dict[str, Any]:
