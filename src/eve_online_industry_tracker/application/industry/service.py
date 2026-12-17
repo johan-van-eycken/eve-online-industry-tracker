@@ -3043,9 +3043,10 @@ class IndustryService(
             *[int(tid) for tid in reaction_row_by_product_type_id.keys()],
         })
         # Resolved once: the decryptor cycle profit and the sale-proceeds step
-        # deduct the same sales tax and broker fee.
+        # deduct the same sales tax and broker fee, the seller's (the builder keeps the job costs).
         market_fee_context = self._resolve_npc_market_fee_context(
-            character_id=character_id, market_hub=normalized_market_hub,
+            character_id=self._seller_character_id(owned_blueprints_scope, character_id),
+            market_hub=normalized_market_hub,
             product_price_side=normalized_product_price_side,
         )
         decryptor_selection_enabled = bool(self._adm("industry", "invention_decryptor_selection_enabled"))

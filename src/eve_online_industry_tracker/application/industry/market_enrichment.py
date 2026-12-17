@@ -117,6 +117,28 @@ class MarketEnrichmentMixin:
         return assumed, (f"relist cost as if the broker fee is {assumed:.2%} (its own is unknown; admin setting "
                          "market_defaults/default_broker_fee)")
 
+    def _seller_character_id(self, owned_blueprints_scope: str, character_id: int | None) -> int | None:
+        """Who sells the overview's products: for a scope with a corporation the director of the character's
+        corporation (else the scope's first one), as Market Orders and Ready to sell price corp orders and
+        stock; otherwise, or without a known director, the character itself."""
+        manager = getattr(self._state, "char_manager", None)
+        try:
+            roster = [c for c in (manager.get_characters() if manager is not None else None) or []
+                      if isinstance(c, dict)]
+        except ValueError:  # no characters yet
+            return character_id
+        corporation_ids = self._resolve_scope_owner_ids(
+            owned_blueprints_scope, [int(c.get("character_id") or 0) for c in roster],
+            sorted({int(c.get("corporation_id") or 0) for c in roster} - {0}))[1]
+        if not corporation_ids:
+            return character_id
+        own_corp = next((int(c.get("corporation_id") or 0) for c in roster
+                         if character_id is not None and int(c.get("character_id") or 0) == int(character_id)), 0)
+        corp = own_corp if own_corp in corporation_ids else corporation_ids[0]
+        director = next((int(c["character_id"]) for c in roster
+                         if c.get("is_corp_director") and int(c.get("corporation_id") or 0) == corp), None)
+        return director if director is not None else character_id
+
     def _stored_hub_market_fees(self, character_id: int | None, station_id: Any) -> dict[str, Any] | None:
         """The character's stored market fees (Character.refresh_market_fees, Jita 4-4 only) when they are
         for this station and their skills are known; None otherwise (computed live then)."""

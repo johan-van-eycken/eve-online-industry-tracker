@@ -63,3 +63,45 @@ def test_another_hub_than_jita_is_computed_live():
     ctx = _service({7: _untrained(_STORED)})._resolve_npc_market_fee_context(
         character_id=7, market_hub="amarr", product_price_side="sell")
     assert ctx["skills"] == {"accounting_level": 0, "broker_relations_level": 0}
+
+
+# --- Whose fees: the corp director sells corp work -----------------------------------------------
+
+_ROSTER = [{"character_id": 1, "corporation_id": 99, "is_corp_director": False},
+           {"character_id": 2, "corporation_id": 99, "is_corp_director": True},
+           {"character_id": 3, "corporation_id": 77, "is_corp_director": False}]
+
+
+def _fee_context_character(scope, character_id=1, roster=_ROSTER):
+    from types import MethodType
+
+    from industry_service_fakes import _blueprint_row, _build_service
+
+    service = _build_service(
+        blueprint_rows=[_blueprint_row()], profile=None, character_modifiers=None, trained_skill_levels={},
+        owned_assets=([], [], {}, {}, {}), adjusted_price_map={34: {"adjusted_price": 5.0}},
+    )
+    service._state.char_manager = SimpleNamespace(get_characters=lambda: roster)
+    calls = []
+    service._resolve_npc_market_fee_context = MethodType(
+        lambda self, **kw: (calls.append(kw["character_id"]),
+                            {"rates": {"sales_tax_fraction": 0.0, "broker_fee_fraction": 0.0},
+                             "broker_fee_applies": True})[1], service)
+    service.industry_manufacturing_product_overview(
+        build_from_bpc=False, have_blueprint_source_only=False, maximize_bp_runs=False,
+        owned_blueprints_scope=scope, character_id=character_id)
+    return calls
+
+
+def test_a_corp_overview_sells_at_the_directors_fees():
+    assert _fee_context_character("corporation:99") == [2]
+    assert _fee_context_character("all") == [2]
+
+
+def test_a_personal_overview_sells_at_the_characters_own_fees():
+    assert _fee_context_character("all_characters") == [1]
+    assert _fee_context_character("character:1") == [1]
+
+
+def test_a_corp_without_a_known_director_keeps_the_characters_fees():
+    assert _fee_context_character("corporation:77", character_id=3) == [3]
