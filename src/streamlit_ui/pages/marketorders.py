@@ -640,8 +640,8 @@ def _render_pricing_analysis(selected_order: dict) -> None:
                 if selected_order.get("broker_fee_basis") == "paid_order_fees":
                     st.caption(
                         f"Broker fee: {format_isk_short(selected_order.get('paid_broker_fee_per_unit'))}/unit already "
-                        f"paid on this order, + {float(selected_order.get('relist_broker_fee_fraction') or 0):.4%} "
-                        "of a new price (modification fee)")
+                        "paid on this order (sunk, not in the break-even); a new price pays "
+                        f"{float(selected_order.get('relist_broker_fee_fraction') or 0):.4%} of it (modification fee)")
 
             hub_price = selected_order.get("hub_price")
             if hub_price and cost_basis and selected_order.get("cost_basis_source") != "market_order_fallback":

@@ -1,6 +1,7 @@
-"""The advised price of an existing sell order counts the broker fees that order
-already paid (sunk, per unit of volume_total) plus, for a new price, the
-modification fee; without linked fees the broker rate as before. Fake data."""
+"""The advised price of an existing sell order leaves out the broker fees that
+order already paid (sunk: shown per unit of volume_total, not counted) and
+counts only the future fees: the modification fee for a new price; without
+linked fees the broker rate as before. Fake data."""
 from __future__ import annotations
 
 import json
@@ -51,25 +52,25 @@ def test_the_linked_fees_per_order_are_the_realised_profit_ones():
     assert consumed == {10, 11, 12, 13}
 
 
-def test_break_even_uses_the_paid_fees_per_unit_and_a_modification_fee_not_the_rate():
+def test_break_even_leaves_out_the_sunk_paid_fees_and_uses_the_modification_fee():
     result = _suggest(_service(levels=[[3_500_000.0, 10]]), 3_807_000.0,
                       paid_broker_fee=PAID, volume_total=VOLUME_TOTAL)
     paid_per_unit = 171_497.42
     assert result["broker_fee_basis"] == "paid_order_fees"
     assert result["paid_broker_fee_per_unit"] == pytest.approx(paid_per_unit)
     assert result["relist_broker_fee_fraction"] == pytest.approx(0.002955)
-    assert result["break_even_price"] == pytest.approx((COST + paid_per_unit) / (1 - SALES_TAX - RELIST))
+    assert result["break_even_price"] == pytest.approx(COST / (1 - SALES_TAX - RELIST))
 
 
 def test_a_new_price_adds_the_modification_fee_the_current_price_does_not():
     result = _suggest(_service(levels=[[3_500_000.0, 10]]), 3_807_000.0,
                       paid_broker_fee=PAID, volume_total=VOLUME_TOTAL)
-    advised, current, paid_per_unit = result["advised_price"], 3_807_000.0, PAID / VOLUME_TOTAL
+    advised, current = result["advised_price"], 3_807_000.0
     assert advised != current
     assert result["net_margin_pct_advised"] == pytest.approx(
-        (advised * (1 - SALES_TAX - RELIST) - COST - paid_per_unit) / advised * 100)
+        (advised * (1 - SALES_TAX - RELIST) - COST) / advised * 100)
     assert result["net_margin_pct_current"] == pytest.approx(
-        (current * (1 - SALES_TAX) - COST - paid_per_unit) / current * 100)
+        (current * (1 - SALES_TAX) - COST) / current * 100)
 
 
 def test_an_advised_price_equal_to_the_current_price_adds_no_modification_fee():
@@ -115,3 +116,14 @@ def test_the_enrichment_passes_the_orders_paid_fees_and_volume_total():
         pricing_character_id=1, corporation_id=2, owner="Corp", station="Jita", region_name=None,
         is_corporation=True, price_label="x", pricing_failure_label="x", paid_broker_fees={7: 1234.0})
     assert seen["paid_broker_fee"] == 1234.0 and seen["volume_total"] == 5
+
+
+def test_keeping_the_order_listed_and_selling_now_share_the_cost_without_the_sunk_fees():
+    svc = _service(levels=[[3_900_000.0, 10]])
+    svc._get_buy_levels = lambda **k: [[3_500_000.0, 200]]
+    svc._calculate_breakdown = lambda **k: {"weighted_price": 3_807_000.0}
+    svc._find_gap_position = lambda **k: None
+    result = _suggest(svc, 3_807_000.0, paid_broker_fee=PAID, volume_total=VOLUME_TOTAL)
+    assert result["instant_sell_profit"] == pytest.approx(120 * (3_500_000.0 * (1 - SALES_TAX) - COST))
+    assert result["net_margin_pct_current"] == pytest.approx(
+        (3_807_000.0 * (1 - SALES_TAX) - COST) / 3_807_000.0 * 100)
