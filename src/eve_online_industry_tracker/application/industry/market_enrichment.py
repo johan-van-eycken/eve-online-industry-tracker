@@ -4,6 +4,7 @@ A mixin of IndustryService (service.py); it holds no state of its own."""
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -116,6 +117,23 @@ class MarketEnrichmentMixin:
         return assumed, (f"relist cost as if the broker fee is {assumed:.2%} (its own is unknown; admin setting "
                          "market_defaults/default_broker_fee)")
 
+    def _stored_hub_market_fees(self, character_id: int | None, station_id: Any) -> dict[str, Any] | None:
+        """The character's stored market fees (Character.refresh_market_fees, Jita 4-4 only) when they are
+        for this station and their skills are known; None otherwise (computed live then)."""
+        if character_id is None:
+            return None
+        raw = getattr(self._get_character(character_id=int(character_id)), "market_fees", None)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        jita = raw.get("jita_4_4") if isinstance(raw, dict) else None
+        if not isinstance(jita, dict) or self._as_float(jita.get("station_id")) != self._as_float(station_id):
+            return None
+        settings = market_fees.MarketFeeSettings.from_admin(self._admin)
+        return jita if market_fees.fees_from_stored_market_fees({"jita_4_4": jita}, settings)[2] is None else None
+
     def _resolve_npc_market_fee_context(
         self,
         *,
@@ -138,7 +156,17 @@ class MarketEnrichmentMixin:
         faction_standing = 0.0
         corp_standing = 0.0
 
-        if character_id is not None:
+        stored = self._stored_hub_market_fees(character_id, hub_context.get("station_id"))
+        if stored is not None:
+            fee_settings = market_fees.MarketFeeSettings.from_admin(self._admin)
+            sales_tax_fraction, broker_fee_fraction, _ = market_fees.fees_from_stored_market_fees(
+                {"jita_4_4": stored}, fee_settings)
+            accounting_level = int(stored["skills"]["accounting_level"])
+            broker_relations_level = int(stored["skills"]["broker_relations_level"])
+            owner_corp_id, owner_faction_id = stored.get("owner_corp_id"), stored.get("owner_faction_id")
+            faction_standing = float((stored.get("standings") or {}).get("faction_standing") or 0.0)
+            corp_standing = float((stored.get("standings") or {}).get("corp_standing") or 0.0)
+        elif character_id is not None:
             trained_skill_levels = self._get_character_trained_skill_levels(character_id=int(character_id))
             accounting_level = int(trained_skill_levels.get(self._SKILL_ID_ACCOUNTING, 0) or 0)
             broker_relations_level = int(trained_skill_levels.get(self._SKILL_ID_BROKER_RELATIONS, 0) or 0)
