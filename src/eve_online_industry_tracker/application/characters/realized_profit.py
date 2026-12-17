@@ -45,6 +45,7 @@ from eve_online_industry_tracker.db_models import (
     CorporationWalletJournalModel,
     CorporationWalletTransactionsModel,
 )
+from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel, MarketOrderSnapshotModel
 
 
 from eve_online_industry_tracker.infrastructure.sde.industry import SdeIndustryDataMissing
@@ -1874,9 +1875,24 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             .all()
         )
 
+        # Every known (issued, price, volume) record of this corp's orders: a fee's date equals its order's issued.
+        order_records = (
+            self._app_session.query(MarketOrderSnapshotModel)
+            .filter(
+                MarketOrderSnapshotModel.owner_kind == "corporation",
+                MarketOrderSnapshotModel.owner_id == int(owner_id),
+            )
+            .all()
+        ) + (
+            self._app_session.query(CorporationMarketOrdersModel)
+            .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
+            .all()
+        )
+
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
             sell_transactions=sell_transactions,
             brokers_fee_entries=brokers_fee_entries,
+            order_records=order_records,
         )
 
         return {
@@ -1892,12 +1908,20 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
     def _precompute_per_unit_broker_fees(
         sell_transactions: list[Any],
         brokers_fee_entries: list[Any],
+        order_records: list[Any] | None = None,
     ) -> tuple[dict[int, float], set[int]]:
         """Proportionally split corp market order broker fees across individual sell transactions.
 
         Returns (per_unit_broker_fee_by_tx_id, consumed_journal_ids).
 
-        For each broker_fee journal entry (processed oldest-first):
+        Order-linked first (order_records: snapshot and current rows of the corp's orders):
+        a fee whose date equals a sell order's `issued` (placement or modification) belongs
+        to that order, split by price x volume_remain when several orders share the second.
+        A sell linked to exactly one order (type, location, a known price, after its first
+        issue) pays that order's fees / volume_total per unit. Those fees and sells are
+        left out of the cluster fallback below.
+
+        Cluster fallback, for each remaining broker_fee journal entry (oldest-first):
         1. Find unmatched sell transactions that occurred AFTER the fee within
            _CORP_BROKER_ATTRIBUTION_WINDOW_SECONDS.
         2. Group those sells by (type_id, unit_price).
@@ -1935,6 +1959,67 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         consumed_journal_ids: set[int] = set()
         per_unit_broker_fee: dict[int, float] = {}
 
+        # order_id -> type, location, volume_total, prices, {issued: weight}
+        orders: dict[int, dict[str, Any]] = {}
+        for rec in order_records or []:
+            order_id = _safe_int(getattr(rec, "order_id", None))
+            issued = _parse_date(getattr(rec, "issued", None))
+            price = _safe_float(getattr(rec, "price", None))
+            if order_id is None or issued is None or not price or getattr(rec, "is_buy_order", None):
+                continue
+            order = orders.setdefault(int(order_id), {
+                "type_id": _safe_int(getattr(rec, "type_id", None)), "location_id": None,
+                "volume_total": 0, "prices": set(), "issues": {},
+            })
+            order["location_id"] = order["location_id"] or _safe_int(getattr(rec, "location_id", None))
+            order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
+            order["prices"].add(round(float(price), 2))
+            # Highest remain seen for an issue is the nearest to the fee (later daily snapshots have sold units).
+            weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None)) or 0)
+            key = issued.replace(tzinfo=None)
+            order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
+
+        orders_by_issued: dict[datetime, list[int]] = defaultdict(list)
+        orders_by_type: dict[int | None, list[int]] = defaultdict(list)
+        for order_id, order in orders.items():
+            orders_by_type[order["type_id"]].append(order_id)
+            for issued in order["issues"]:
+                orders_by_issued[issued].append(order_id)
+
+        order_fee: dict[int, float] = defaultdict(float)
+        for fee_entry in brokers_fee_entries:
+            fee_date = _parse_date(getattr(fee_entry, "date", None))
+            sharing = orders_by_issued.get(fee_date.replace(tzinfo=None)) if fee_date else None
+            if not sharing:
+                continue
+            fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
+            weights = {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing}
+            total_weight = sum(weights.values())
+            for oid, weight in weights.items():
+                order_fee[oid] += fee_amount * (weight / total_weight if total_weight > 0 else 1 / len(weights))
+            journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
+            if journal_id is not None:
+                consumed_journal_ids.add(int(journal_id))
+
+        tx_location = {
+            _safe_int(getattr(tx, "transaction_id", None)): _safe_int(getattr(tx, "location_id", None))
+            for tx in sell_transactions
+        }
+        for date, tx_id, type_id, unit_price, quantity in sell_data:
+            location_id = tx_location.get(tx_id)
+            candidates = [
+                oid for oid in orders_by_type.get(type_id, [])
+                if (order := orders[oid])
+                and (location_id is None or order["location_id"] is None or order["location_id"] == location_id)
+                and round(unit_price, 2) in order["prices"]
+                and date.replace(tzinfo=None) >= min(order["issues"])
+            ]
+            # An order with no matched fee (placed before our snapshots) is left to the fallback.
+            if len(candidates) == 1 and order_fee.get(candidates[0]) and orders[candidates[0]]["volume_total"] > 0:
+                order = orders[candidates[0]]
+                per_unit_broker_fee[tx_id] = order_fee[candidates[0]] / order["volume_total"] * quantity
+                matched_tx_ids.add(tx_id)
+
         fee_entries_sorted = sorted(
             brokers_fee_entries,
             key=lambda e: (_parse_date(getattr(e, "date", None)) or datetime.min),
@@ -1943,7 +2028,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         for fee_entry in fee_entries_sorted:
             fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
             journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
-            if fee_amount <= 0:
+            if fee_amount <= 0 or (journal_id is not None and int(journal_id) in consumed_journal_ids):
                 continue
             fee_date = _parse_date(getattr(fee_entry, "date", None))
             if fee_date is None:

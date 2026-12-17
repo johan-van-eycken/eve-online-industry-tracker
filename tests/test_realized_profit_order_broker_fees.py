@@ -1,0 +1,115 @@
+"""Corp broker fees are linked to the sell order whose `issued` equals the fee's
+date (placement and each modification) before any time-cluster guess. Fake ids."""
+from types import SimpleNamespace
+
+import pytest
+
+from eve_online_industry_tracker.application.characters.realized_profit import (
+    CorporationRealizedProfitLedgerService,
+)
+
+_split = CorporationRealizedProfitLedgerService._precompute_per_unit_broker_fees
+
+
+def _sell(tx_id, date, type_id, unit_price, quantity, location_id=60003760):
+    return SimpleNamespace(transaction_id=tx_id, type_id=type_id, unit_price=unit_price, quantity=quantity,
+                           is_buy=False, date=date, location_id=location_id)
+
+
+def _fee(journal_id, date, amount):
+    return SimpleNamespace(wallet_journal_id=journal_id, amount=-amount, date=date)
+
+
+def _order(order_id, type_id, price, issued, volume_total, volume_remain, location_id=60003760):
+    return SimpleNamespace(order_id=order_id, type_id=type_id, price=price, issued=issued, is_buy_order=False,
+                           volume_total=volume_total, volume_remain=volume_remain, location_id=location_id)
+
+
+SHARED_AT = "2026-12-17T09:24:54Z"
+CYNO = 28646
+
+
+def _real_case():
+    orders = [
+        # The cyno order: placement, then two price modifications (issued moves each time).
+        _order(1, CYNO, 3_900_000.0, "2026-12-09T13:47:25Z", 200, 200),
+        _order(1, CYNO, 3_850_000.0, "2026-12-15T11:30:19Z", 200, 150),
+        _order(1, CYNO, 3_807_000.0, "2026-12-17T10:49:20Z", 200, 120),
+        # Four orders placed at once, paying one fee.
+        _order(2, 101, 1_000_000.0, SHARED_AT, 10, 10),
+        _order(3, 102, 2_000_000.0, SHARED_AT, 10, 10),
+        _order(4, 103, 3_000_000.0, SHARED_AT, 10, 10),
+        _order(4, 103, 3_000_000.0, SHARED_AT, 10, 2),  # a later snapshot of the same issue
+        _order(5, 104, 4_000_000.0, SHARED_AT, 10, 10),
+    ]
+    fees = [
+        _fee(10, "2026-12-09T13:47:25Z", 29_767_805.0),
+        _fee(11, "2026-12-15T11:30:19Z", 2_281_796.0),
+        _fee(12, SHARED_AT, 17_489_977.0),
+        _fee(13, "2026-12-17T10:49:20Z", 2_249_883.0),
+    ]
+    sells = [
+        _sell(100, "2026-12-17T11:22:00Z", CYNO, 3_807_000.0, 11),
+        _sell(101, "2026-12-17T11:43:00Z", CYNO, 3_807_000.0, 10),
+        _sell(102, "2026-12-17T12:00:00Z", 103, 3_000_000.0, 2),
+    ]
+    return sells, fees, orders
+
+
+def test_cyno_sells_get_their_own_orders_fees_and_none_of_the_shared_fee():
+    sells, fees, orders = _real_case()
+
+    result, consumed = _split(sells, fees, orders)
+
+    per_unit = 34_299_484.0 / 200
+    assert result[100] == pytest.approx(per_unit * 11)
+    assert result[101] == pytest.approx(per_unit * 10)
+    assert consumed == {10, 11, 12, 13}
+
+
+def test_the_shared_fee_is_split_over_its_orders_by_price_times_volume_remain():
+    sells, fees, orders = _real_case()
+
+    result, _ = _split(sells, fees, orders)
+
+    # Order 4 holds 3M x 10 of the 100M placed at that second.
+    assert result[102] == pytest.approx(17_489_977.0 * 30 / 100 / 10 * 2)
+
+
+def test_a_sell_with_no_linkable_order_uses_the_cluster_fallback():
+    sell = _sell(200, "2026-10-01T00:10:00Z", 34, 1_000_000.0, 100)
+    fee = _fee(20, "2026-10-01T00:00:00Z", 3_000_000.0)
+
+    result, consumed = _split([sell], [fee], [_order(9, 35, 1_000_000.0, "2026-09-01T00:00:00Z", 100, 100)])
+
+    assert result == {200: pytest.approx(3_000_000.0)}
+    assert consumed == {20}
+
+
+def test_an_ambiguous_link_falls_back_to_the_cluster():
+    sell = _sell(300, "2026-10-01T00:10:00Z", 34, 1_000_000.0, 100)
+    orders = [
+        _order(7, 34, 1_000_000.0, "2026-09-01T00:00:00Z", 100, 100),
+        _order(8, 34, 1_000_000.0, "2026-09-02T00:00:00Z", 100, 100),
+    ]
+    fees = [
+        _fee(30, "2026-09-01T00:00:00Z", 1_000_000.0),
+        _fee(31, "2026-09-02T00:00:00Z", 1_000_000.0),
+        _fee(32, "2026-10-01T00:00:00Z", 3_000_000.0),
+    ]
+
+    result, consumed = _split([sell], fees, orders)
+
+    assert result == {300: pytest.approx(3_000_000.0)}
+    assert consumed == {30, 31, 32}
+
+
+def test_a_fee_at_an_issued_timestamp_is_never_used_by_the_fallback():
+    # The fee belongs to order 6 (another type); the unlinked sell 10 minutes later must not take it.
+    sell = _sell(400, "2026-10-01T00:10:00Z", 34, 1_000_000.0, 100)
+    order = _order(6, 99, 5_000.0, "2026-10-01T00:00:00Z", 1, 1)
+
+    result, consumed = _split([sell], [_fee(40, "2026-10-01T00:00:00Z", 3_000_000.0)], [order])
+
+    assert 400 not in result
+    assert consumed == {40}
