@@ -762,8 +762,8 @@ class MarketEnrichmentMixin:
                 broker_fee_frac, broker_fee_assumed = self._relist_broker_fee_fraction(row)
                 row["relist_broker_fee_assumed"] = broker_fee_assumed
                 if selling_days and selling_days > ORDER_DURATION_DAYS and market_price:
-                    extra_listings = int(selling_days / ORDER_DURATION_DAYS)
-                    relist_cost_per_unit = market_price * broker_fee_frac * extra_listings
+                    relist_cost_per_unit = market_price * broker_fee_frac * market_fees.relist_listings_per_unit(
+                        selling_days, ORDER_DURATION_DAYS)
                 else:
                     relist_cost_per_unit = 0.0
                 row["relist_cost_per_unit"] = relist_cost_per_unit

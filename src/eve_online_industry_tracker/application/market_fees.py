@@ -103,3 +103,10 @@ def modification_fee_fraction(broker_fraction: float, abr_level: int) -> float:
     """The broker fee fraction of a price modification: broker rate x (1 - (0.5 + 0.06 x Advanced Broker
     Relations)) of the new value."""
     return broker_fraction * (1.0 - min(1.0, 0.5 + 0.06 * abr_level))
+
+
+def relist_listings_per_unit(selling_days: float, order_duration_days: int) -> float:
+    """How often a unit is relisted on average when the stock sells evenly over selling_days: at each
+    order expiry k only the units still unsold (1 - k x duration / selling_days) are listed again."""
+    expiries = int(selling_days / order_duration_days) if selling_days > 0 else 0
+    return sum(max(0.0, 1.0 - k * order_duration_days / selling_days) for k in range(1, expiries + 1))
