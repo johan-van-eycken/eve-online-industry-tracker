@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+
+import pytest
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -182,13 +184,16 @@ def test_plan_never_exceeds_budget_with_subs_stock_and_science():
         blueprints[bp] = {"manufacturing": {"products": [{"type_id": product, "quantity": 1}],
                                             "materials": [{"type_id": 54321, "quantity": 100}]}}
     prices = {**INV.PRICES, 34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 10.0}}
-    # Two levels of a datacore, so the invent job's inputs walk deeper than its first ask.
-    books = {**flat_books(prices), INV.DATACORE_A: SellBook(((100.0, 1), (160.0, 10**9)), None, None, None)}
+    # Two levels of a datacore, so the invent job's inputs walk deeper than its first ask, and of
+    # Tritanium, which parent A buys before the sub-build's inputs walk on (deeper).
+    books = {**flat_books(prices), INV.DATACORE_A: SellBook(((100.0, 1), (160.0, 10**9)), None, None, None),
+             34: SellBook(((1.0, 100), (1.5, 10**9)), None, None, None)}
 
-    def parent(type_id, bp, runs, score, **job):
+    def parent(type_id, bp, runs, score, trit=0, **job):
         row = K._row(type_id=type_id, blueprint_type_id=bp, runs=runs, manufacturing_job_cost=100.0,
                      material_cost=1000.0 * runs, total_cost=1000.0 * runs + 100.0,
-                     materials=K._batch_materials(fee=1.0, **{"54321": 100 * runs}), **job)
+                     materials=K._batch_materials(fee=1.0, **{"54321": 100 * runs, **({"34": trit} if trit else {})}),
+                     **job)
         row["quantity"] = runs
         return K._decision(row, capital_return_per_day=score, adjusted_score=score)
 
@@ -198,7 +203,7 @@ def test_plan_never_exceeds_budget_with_subs_stock_and_science():
     t2_row["manufacturing_job"]["blueprint_sde"] = {"blueprint_type_id": 1999}
     t2_row.pop("needs_invention")
     t2 = K._decision(t2_row, meta_group_id=2, pipeline_stage="invention", adjusted_score=0.5)
-    chain = K._planner().plan_chain([parent(30001, 30002, 20, 3.0), parent(30011, 30012, 2, 2.0), researched, t2], {
+    chain = K._planner().plan_chain([parent(30001, 30002, 20, 3.0, trit=80), parent(30011, 30012, 2, 2.0), researched, t2], {
         "bpo_assets_by_type_id": {888: [K._bpo(888, me=10, te=20)], 30022: [L._bpo(31, 30022, me=0, te=20)]},
         "bpc_assets_by_type_id": {998: [L._bpc(701, 998, 10)]},
         "blueprint_data": blueprints, "material_books": books, "market_depth_cache": prices, "variant_rows_by_type_id": {},
@@ -214,7 +219,7 @@ def test_plan_never_exceeds_budget_with_subs_stock_and_science():
         repo=SimpleNamespace(), admin_settings=_StockAdmin(), session_provider=SimpleNamespace(),
     )
     svc._meta_resolver = _NoBlueprints()
-    balance = 4_790.0
+    balance = 5_020.0
     phase1 = {
         "wallet_budget": WalletBudget(balance=balance, reserve_pct=0), "corp_material_stock": {54321: 300},
         "industry_jobs": [], "material_books": books, "market_depth_cache": prices,
@@ -239,6 +244,8 @@ def test_plan_never_exceeds_budget_with_subs_stock_and_science():
     ])
     assert reserved.unpriced_purchases == 0 and reserved.unknown_fee_jobs == 0
     assert 0 < reserved.total <= balance
+    # Every purchase went through the one book: the lines cost what the wallet was charged.
+    assert reserved.total == pytest.approx(phase1["wallet_budget"].spent)
 
 
 def _stock_plan(balance):

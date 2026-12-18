@@ -398,24 +398,37 @@ def _price_lines(
 ) -> list[ShoppingItem]:
     """Cost each line, in place. A material the ledger bought costs its spend,
     split over its lines by quantity, so the lines sum to what the wallet was
-    charged; lines that differ from the ledger's quantity WARN and cost its
-    average unit price. Otherwise each line walks the untouched book. Without
-    a price the line keeps its quantity and an unknown (None) cost: dropping
-    it under-bought the material and made Capital Reserved look exact."""
+    charged (a buffer the charge bought, such as the sub rounding units, is
+    in it). Lines that buy more than the charge did WARN; their extra units
+    cost the ledger's next levels. Otherwise each line walks the untouched
+    book. Without a price the line keeps its quantity and an unknown (None)
+    cost: dropping it under-bought the material and made Capital Reserved look exact."""
     quantity: dict[int, int] = {}
     for line in lines:
         quantity[line.type_id] = quantity.get(line.type_id, 0) + line.quantity
+    # {type_id: ISK of all its lines} for the types the ledger bought; None: unknown.
+    charged: dict[int, float | None] = {}
     for type_id, total in quantity.items():
         bought = ledger.bought.get(type_id, 0.0) if ledger is not None else 0.0
-        if bought and abs(total - bought) > 1e-6:
+        if not bought:
+            continue
+        charged[type_id] = ledger.spent[type_id]
+        if total > bought + 1e-6:
             logger.warning(
                 "ShoppingListBuilder: material type_id=%s: the lines buy %s, the wallet charge bought %s; "
-                "costed at the charge's average unit price", type_id, total, f"{bought:g}",
+                "the rest is costed at the book's next levels", type_id, total, f"{bought:g}",
             )
+            extra = ledger.peek(type_id, total - bought).unit_price
+            charged[type_id] = None if extra is None else charged[type_id] + extra * (total - bought)
+        elif total < bought - 1e-6:
+            logger.info("ShoppingListBuilder: material type_id=%s: the wallet charge bought %s for lines of %s "
+                        "(a rounding buffer); the lines carry its whole cost", type_id, f"{bought:g}", total)
     for line in lines:
-        bought = ledger.bought.get(line.type_id, 0.0) if ledger is not None else 0.0
-        cost = (ledger.spent[line.type_id] / bought * line.quantity if bought
-                else book_cost(books, line.type_id, line.quantity))
+        if line.type_id in charged:
+            total = charged[line.type_id]
+            cost = None if total is None else total * line.quantity / quantity[line.type_id]
+        else:
+            cost = book_cost(books, line.type_id, line.quantity)
         if cost is None:
             logger.warning(
                 "ShoppingListBuilder: material type_id=%s has no price (no Jita 4-4 sell order or trade); "

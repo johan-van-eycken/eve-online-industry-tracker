@@ -22,7 +22,7 @@ from eve_online_industry_tracker.application.market_pricing.price_policy import 
 from fakes import _Admin, _Chars, _NoBlueprints
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from streamlit_ui.components.daily_planner.status_bar import compute_capital_reserved
-from test_daily_planner_budget_assignment import _AdminStub, _char
+from test_daily_planner_budget_assignment import COMP, SUB_INPUT, _AdminStub, _char, _sub
 from test_daily_planner_budget_assignment import _parent as _budget_parent
 from test_daily_planner_wallet_invariant import _StockAdmin
 
@@ -109,7 +109,7 @@ def test_the_deeper_levels_cut_the_later_job_for_the_wallet():
     assert budget.spent == pytest.approx(1000.0)
 
 
-def _plan(decisions, books):
+def _plan(decisions, books, *, ahead=None, stock=None, claim=None):
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(), corporations_service=SimpleNamespace(),
         characters_service=_Chars([_char(1, mfg_slots=4)]), sales_history_service=SimpleNamespace(),
@@ -117,19 +117,24 @@ def _plan(decisions, books):
         session_provider=SimpleNamespace(),
     )
     phase1 = {
-        "wallet_budget": WalletBudget(balance=1e12, reserve_pct=0), "corp_material_stock": {},
+        "wallet_budget": WalletBudget(balance=1e12, reserve_pct=0), "corp_material_stock": dict(stock or {}),
         "industry_jobs": [], "material_books": books, "market_depth_cache": {},
-        "blueprint_data": NO_SKILL_REQUIREMENTS, "corp_assets": [],
+        "blueprint_data": NO_SKILL_REQUIREMENTS,
+        "corp_assets": [{"type_id": t, "quantity": q} for t, q in (stock or {}).items()],
         "bpo_assets_by_type_id": {}, "bpc_assets_by_type_id": {},
     }
-    chain = ChainPlan(decisions=decisions)
+    svc._meta_resolver = _NoBlueprints()
+    chain = ChainPlan(decisions=decisions, claim_sub_blueprint=claim,
+                      plan_ahead_sub_builds=(lambda built, busy: [ahead]) if ahead is not None else None)
     assigned = svc._phase_6_assign(chain, phase1)
     phase1["blueprint_data"] = {}
     rows = svc._phase_8_actions(assigned, svc._phase_7_shopping(assigned, phase1), phase1, chain)
     actions = [{"action_type": r.action_type, "status": "pending", "estimated_cost_isk": r.estimated_cost_isk,
                 "estimated_job_fee_isk": r.estimated_job_fee_isk} for r in rows]
+    ledger = svc._character_assigner.material_ledger
     return SimpleNamespace(actions=actions, fees=sum(a["estimated_job_fee_isk"] or 0.0 for a in actions),
-                           ledger_spent=sum(svc._character_assigner.material_ledger.spent.values()))
+                           ledger_spent=sum(ledger.spent.values()), ledger=ledger, assigned=assigned,
+                           wallet_spent=phase1["wallet_budget"].spent)
 
 
 def test_capital_reserved_equals_the_wallet_material_charge():
@@ -205,14 +210,54 @@ def test_the_shopping_list_costs_what_the_ledger_spent():
     assert line.quantity == 120 and line.estimated_total == pytest.approx(1240.0)
 
 
-def test_a_line_quantity_the_ledger_did_not_buy_warns_and_costs_its_average(caplog):
+def test_a_buffer_the_charge_bought_is_in_the_lines_cost(caplog):
     ledger = MaterialBookLedger(BOOKS)
     ledger.take(34, 120)
     (line,) = _shopping([_job("A", 60)], ledger)
-    assert line.estimated_total == pytest.approx(60 * 1240.0 / 120)
+    assert line.estimated_total == pytest.approx(1240.0)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_lines_that_buy_more_than_the_charge_warn_and_pay_the_next_levels(caplog):
+    ledger = MaterialBookLedger(BOOKS)
+    ledger.take(34, 60)
+    (line,) = _shopping([_job("A", 120)], ledger)
+    assert line.estimated_total == pytest.approx(600 + 40 * 10 + 20 * 12)
     assert any(r.levelno == logging.WARNING and "34" in r.getMessage() for r in caplog.records)
 
 
 def test_without_a_ledger_each_line_walks_the_untouched_book():
     (line,) = _shopping([_job("A", 120)], None)
     assert line.estimated_total == pytest.approx(1240.0)
+
+
+#: The sub's input: 60 units at 1, then 2 ISK.
+SUB_BOOK = SellBook(((1.0, 60), (2.0, 10**9)), None, None, None)
+
+
+def _sub_plan(**kw):
+    parent = _parent("A", mat={SUB_INPUT: 50, COMP: 10})
+    sub = _sub(need=10, parents=(int(parent.type_id),), run_cost=10.0)   # 8 SUB_INPUT and a 2 ISK fee a run
+    return _plan([parent, sub], books={SUB_INPUT: SUB_BOOK, 34: BOOK}, **kw)
+
+
+def test_a_sub_builds_inputs_walk_the_book_after_the_parents():
+    plan = _sub_plan()
+    assert [a.action_type for a in plan.assigned] == ["manufacture", "sub_manufacture"]
+    # 50 for the parent, 80 for the sub's 10 runs, 1 rounding unit: 60 at 1, 71 at 2; plus the sub's 20 ISK of fees.
+    assert plan.ledger.bought == {SUB_INPUT: 131.0}
+    assert plan.wallet_spent == pytest.approx(60 + 71 * 2 + 20)
+
+
+def test_capital_reserved_equals_the_charge_with_a_sub_build_and_an_ahead_job_on_stock(caplog):
+    plan = _sub_plan(ahead=_ahead_sub(mat={34: 60}), stock={34: 30})
+    assert plan.ledger.bought == {SUB_INPUT: 131.0, 34: 30.0}   # the ahead job draws the 30 in stock first
+    assert compute_capital_reserved(plan.actions).total == pytest.approx(plan.wallet_spent)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "wallet charge bought" in r.getMessage()]
+
+
+def test_a_failed_bpc_claim_on_the_ahead_path_takes_nothing():
+    ahead = _ahead_sub(mat={34: 60})
+    ahead.overview_row["sub_job_batches"][0]["blueprint_item_id"] = 7
+    plan = _plan([_parent("A", mat={35: 1})], books={34: BOOK, 35: BOOK}, ahead=ahead, claim=lambda sub, item: False)
+    assert 34 not in plan.ledger.bought and plan.wallet_spent == pytest.approx(10.0)

@@ -67,6 +67,11 @@ class StockLedger:
     def available(self, type_id: int) -> int:
         return max(self._stock.get(type_id, 0), 0)
 
+    def give_back(self, drawn: dict[int, int]) -> None:
+        """Return units a dropped job drew."""
+        for type_id, units in drawn.items():
+            self._stock[type_id] = self._stock.get(type_id, 0) + units
+
     def purchase_cost(
         self,
         materials: dict[int, int],

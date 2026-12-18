@@ -883,7 +883,8 @@ class CharacterAssigner:
             per_run = job["output"] / job["runs"]
             fee = job.get("fee")
             materials = {t: math.ceil(q * share) for t, q in job["materials"].items()}
-            # On the run's shared book (peeked here, taken once charged and claimed); else the planner's estimate.
+            # After the corp stock, on the run's shared book (peeked here, taken once charged and
+            # claimed); without a charger, the planner's estimate.
             charger = getattr(self, "_charger", None)
             cost = (charger.book_purchase(materials, commit=False) if charger is not None
                     else job["cost"] * share if job.get("cost") is not None else None)
@@ -3599,8 +3600,8 @@ class _BuildCharger:
     """Charges each top-level manufacture to the wallet at its turn
     (capital-return order). The charge is the install fee plus the inputs to
     buy after the corp stock left by higher rows (StockLedger); a component
-    a sub decision builds costs its build cost per unit for the units its
-    jobs cover, booked at the parent's turn on slots reserved there, so the
+    a sub decision builds costs its install fee plus its inputs (bought with
+    the parent's, on the shared book) for the units its jobs cover, booked at the parent's turn on slots reserved there, so the
     sub pass cannot spend later what was not charged. Runs are cut to the
     market cap and to what the wallet allows.
 
@@ -3659,26 +3660,29 @@ class _BuildCharger:
         return None if quote.unit_price is None else quote.unit_price * quantity
 
     def book_purchase(self, materials: dict[int, int], *, commit: bool) -> float | None:
-        """ISK of buying all of `materials` on the shared book (no stock drawn)."""
-        return StockLedger({}).purchase_cost(materials, self._buy_cost, commit=commit)
+        """ISK of `materials` after the corp stock left, bought on the shared book."""
+        return self._ledger.purchase_cost(materials, self._buy_cost, commit=commit)
 
     def take_for(self, action: AssignedAction, materials: dict[int, int]) -> None:
         """Buy an ahead or stock job's `materials` (book_purchase), kept for give_back."""
         spent, bought = dict(self.books.spent), dict(self.books.bought)
+        held = {t: self._ledger.available(t) for t in materials}
         self.book_purchase(materials, commit=True)
         self.taken[id(action)] = (
             {t: v - spent.get(t, 0.0) for t, v in self.books.spent.items()},
             {t: v - bought.get(t, 0.0) for t, v in self.books.bought.items()},
+            {t: held[t] - self._ledger.available(t) for t in materials},
         )
 
     def give_back(self, action: AssignedAction) -> None:
-        """Take a dropped ahead or stock job's purchase out of the spend.
+        """Take a dropped ahead or stock job's purchase out of the spend and its stock back.
         shortcut: its book levels stay walked, so later takes pay deeper (never less); restore them if it matters."""
-        spent, bought = self.taken.pop(id(action), ({}, {}))
+        spent, bought, drawn = self.taken.pop(id(action), ({}, {}, {}))
         for type_id, isk in spent.items():
             self.books.spent[type_id] -= isk
         for type_id, units in bought.items():
             self.books.bought[type_id] -= units
+        self._ledger.give_back(drawn)
 
     def _invent_inputs(self, action: AssignedAction) -> dict[int, int] | None:
         """{type_id: units} an invent action buys (the shopping list's
@@ -3781,11 +3785,13 @@ class _BuildCharger:
         parent_type_id = int(decision.type_id)
         fresh = self._reserve_subs(parent_type_id)
         # {sub type_id: (cost of one run, units one run outputs)}.
+        # {sub type_id: (install fee of one run, units one run outputs, its inputs a run)}.
         sub_runs = {
             int(sub.type_id): (
-                (sub.overview_row["sub_manufacture_cost"] + sub.overview_row["sub_install_fee"])
-                / sub.overview_row["sub_runs"],
+                sub.overview_row["sub_install_fee"] / sub.overview_row["sub_runs"],
                 job["output"] / job["runs"],
+                {int(t): q / sub.overview_row["sub_runs"]
+                 for t, q in (sub.overview_row.get("sub_batch_materials") or {}).items()},
             )
             for sub in self._subs
             if int(sub.type_id) in self.covered
@@ -3799,7 +3805,7 @@ class _BuildCharger:
                 return None
             materials = {t: -(-q * runs // batch_runs) for t, q in base.items()}
             built = 0.0
-            for sub_type_id, (run_cost, out_per_run) in sub_runs.items():
+            for sub_type_id, (run_fee, out_per_run, inputs) in sub_runs.items():
                 # What ChainPlanner's re-size builds for this parent: its gross
                 # request scaled with the same float ceil (_sub_decisions), net
                 # of the corp stock still free (_resolve_sub_manufacture).
@@ -3816,9 +3822,11 @@ class _BuildCharger:
                     continue
                 new_runs = math.ceil(max(take - self.spare[sub_type_id], 0) / out_per_run)
                 if new_runs:
-                    built += new_runs * run_cost
-                    # Bought with the parent's inputs, so the book is walked once per type
-                    # (a peek then equals the take); an input without a price makes it unknown.
+                    built += new_runs * run_fee
+                    # The sub's inputs (and its rounding units) are bought with the parent's, after the
+                    # corp stock: one walk of the shared book per type, so a peek equals the take.
+                    for input_type_id, per_run in inputs.items():
+                        materials[input_type_id] = materials.get(input_type_id, 0) + math.ceil(new_runs * per_run)
                     for input_type_id, units in self.rounding[sub_type_id].items():
                         materials[input_type_id] = materials.get(input_type_id, 0) + units
                 if commit:
@@ -3908,7 +3916,10 @@ class _BuildCharger:
                                 f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
             else:
                 action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')}: {why}"
-        budget.charge(cost)
+        # cost_of(runs) never exceeds what max_affordable_runs found, unless the whole-BPC swap broke that.
+        if not budget.charge(cost):
+            raise RuntimeError(f"CharacterAssigner: type_id={decision.type_id}: the charge of {cost} ISK for "
+                               f"{runs} runs does not fit the {budget.available:,.0f} ISK left")
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
             build_per_run * runs if build_per_run else (cost or 0.0))
         return True
