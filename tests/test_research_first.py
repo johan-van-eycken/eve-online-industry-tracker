@@ -20,6 +20,7 @@ from eve_online_industry_tracker.application.daily_planner.chain_planner import 
 from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from fakes import _Admin, _AdminStub, _decision
+from pricing_fakes import flat_books
 
 BLUEPRINT_DATA = {
     # Parent 999: 1 run of 12345 needs 100 x the component 54321.
@@ -96,7 +97,7 @@ def _plan(row, *, te=0, me=10, variants=None, bpo_count=1, bpos=None):
     return planner.plan_chain([_decision(row)], {
         "bpo_assets_by_type_id": {999: bpos if bpos is not None else [bpo] * bpo_count, 888: [component_bpo]},
         "blueprint_data": BLUEPRINT_DATA,
-        "market_depth_cache": MARKET,
+        "material_books": flat_books(MARKET), "market_depth_cache": MARKET,
         "variant_rows_by_type_id": {12345: variants or []},
     })
 
@@ -469,7 +470,7 @@ def _plan5(row, *, bpos, blueprint_data=PARENT_SDE, variants=None, busy=None):
     data = {
         "bpo_assets_by_type_id": {999: bpos, 888: [component_bpo]},
         "blueprint_data": blueprint_data,
-        "market_depth_cache": MARKET,
+        "material_books": flat_books(MARKET), "market_depth_cache": MARKET,
         "variant_rows_by_type_id": {12345: variants or []},
     }
     if busy is not None:

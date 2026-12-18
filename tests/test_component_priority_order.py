@@ -7,8 +7,9 @@ from eve_online_industry_tracker.application.daily_planner.models import ChainPl
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS, blueprint, skill
-from test_daily_planner_budget_assignment import COMP, M, PRICES, _char, _parent, _sub
+from test_daily_planner_budget_assignment import COMP, M, PRICES, SUB_INPUT, _char, _parent, _sub
 from test_sub_build_wait_and_ahead import _ahead_sub
+from pricing_fakes import flat_books
 
 
 class _Admin:
@@ -20,11 +21,15 @@ class _Admin:
 
 
 def ahead_sub():
-    return _ahead_sub(seconds=60)
+    sub = _ahead_sub(seconds=60)
+    # The charge walks the book: inputs at 1 ISK, so the job costs its 2 ISK a run.
+    for job in sub.overview_row["sub_job_batches"]:
+        job["materials"] = {SUB_INPUT: q for q in job["materials"].values()}
+    return sub
 
 
 def stock_sub(type_id=54321):
-    sub = _ahead_sub(seconds=60)
+    sub = ahead_sub()
     sub.type_id = type_id
     sub.overview_row["for_stock"] = True
     sub.decision_reason = "Stock: one batch of Thing"
@@ -43,7 +48,7 @@ class _SkillFor201:
 def _run(priority, decisions, plan_kw, budget=None, regular=None, blueprint_data=NO_SKILL_REQUIREMENTS):
     plan = ChainPlan(decisions=decisions, **plan_kw)
     return CharacterAssigner().assign(plan, [], _Chars([_char(1, mfg_slots=2)]),
-                                      _Admin(planner_component_priority_return=priority), dict(PRICES),
+                                      _Admin(planner_component_priority_return=priority), flat_books(dict(PRICES)),
                                       blueprint_data=blueprint_data,
                                       budget=budget or WalletBudget(balance=1e12, reserve_pct=0),
                                       regular_products=regular)

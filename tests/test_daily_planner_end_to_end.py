@@ -37,6 +37,7 @@ import pytest
 
 from eve_online_industry_tracker.application.daily_planner.service import DailyPlannerService
 from eve_online_industry_tracker.config.admin_settings import AdminSettingsManager
+from pricing_fakes import flat_book, flat_books
 
 GOOD_ROW = {
     "type_id": 12345,
@@ -211,16 +212,16 @@ def _invention_planner(session_provider, planner_repo, tmp_path, *, prices):
     }
     asked: list[list[int]] = []
 
-    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
+    def sell_books(type_ids):
         asked.append(sorted(type_ids))
-        return {int(t): {"unit_price": prices[int(t)]} for t in type_ids if int(t) in prices}
+        return flat_books({int(t): prices[int(t)] for t in type_ids if int(t) in prices})
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [t2_row]),
         corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
-        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        market_pricing_service=SimpleNamespace(sell_books=sell_books),
         repo=planner_repo,
         admin_settings=admin,
         session_provider=session_provider,
@@ -297,16 +298,16 @@ def _material_planner(session_provider, planner_repo, tmp_path, *, prices):
     }
     asked: list[list[int]] = []
 
-    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
+    def sell_books(type_ids):
         asked.append(sorted(type_ids))
-        return {int(t): {"unit_price": prices[int(t)]} for t in type_ids if int(t) in prices}
+        return flat_books({int(t): prices[int(t)] for t in type_ids if int(t) in prices})
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [row]),
         corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
-        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        market_pricing_service=SimpleNamespace(sell_books=sell_books),
         repo=planner_repo,
         admin_settings=admin,
         session_provider=session_provider,
@@ -402,15 +403,15 @@ def _sub_manufacture_planner(session_provider, planner_repo, tmp_path, *, depth_
     }
     prices = {34: 4.0, 7778: 1_000.0}
 
-    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
-        return {int(t): {"unit_price": prices[int(t)]} for t in type_ids if int(t) in prices}
+    def sell_books(type_ids):
+        return flat_books({int(t): prices[int(t)] for t in type_ids if int(t) in prices})
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [row]),
         corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
-        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        market_pricing_service=SimpleNamespace(sell_books=sell_books),
         repo=planner_repo,
         admin_settings=admin,
         session_provider=session_provider,
@@ -464,7 +465,7 @@ def test_a_component_whose_minerals_are_not_in_depth_is_sub_manufactured(session
     items = {i.type_id: i for i in svc._phase_7_shopping([_sub_action(subs[0])], phase1)}
     assert (items[34].quantity, items[34].estimated_unit_price) == (900, 4.0)
     # Phases 2-4 and 9 still see the raw depth map, unchanged.
-    assert 34 not in phase1["market_depth_cache"] and 34 in phase1["price_map"]
+    assert 34 not in phase1["market_depth_cache"] and 34 in phase1["material_books"]
 
 
 def test_a_zero_depth_price_does_not_block_the_hub_price(session_provider, planner_repo, tmp_path):
@@ -474,17 +475,11 @@ def test_a_zero_depth_price_does_not_block_the_hub_price(session_provider, plann
         depth_extra={34: SimpleNamespace(vwap_5d=0.0, spot_sell_price=None)},
     )
     phase1 = svc._phase_1_collect()
-    assert phase1["price_map"][34] == {"spot_sell_price": 4.0}
+    assert phase1["material_books"][34] == flat_book(4.0)
     plan = svc._phase_5_chain([decision], phase1)
     (sub,) = [d for d in plan.decisions if d.is_sub_component]
     items = {i.type_id: i for i in svc._phase_7_shopping([_sub_action(sub)], phase1)}
     assert items[34].estimated_unit_price == 4.0
-
-
-def test_a_zero_vwap_falls_through_to_the_spot_price():
-    from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import ShoppingListBuilder
-
-    assert ShoppingListBuilder()._get_price(34, {34: SimpleNamespace(vwap_5d=0.0, spot_sell_price=5.0)}) == (5.0, False)
 
 
 def test_phase1_input_rows_carry_the_planner_material_price(session_provider, planner_repo, tmp_path):
@@ -496,15 +491,15 @@ def test_phase1_input_rows_carry_the_planner_material_price(session_provider, pl
         "runs": 20, "time_seconds": 3600, "material_cost": 280.0, "total_cost": 300.0, "total_job_cost": 20.0,
         "procurement_materials": {"7778": line}, "materials": {"7778": dict(line)}}}
 
-    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
-        return {int(t): {"unit_price": 40.0} for t in type_ids if int(t) == 7778}
+    def sell_books(type_ids):
+        return flat_books({int(t): 40.0 for t in type_ids if int(t) == 7778})
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [dict(cached)]),
         corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
-        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        market_pricing_service=SimpleNamespace(sell_books=sell_books),
         repo=planner_repo, admin_settings=admin, session_provider=session_provider,
     )
     svc._get_blueprint_data = lambda rows, extra_blueprint_type_ids=(): {}
@@ -537,15 +532,15 @@ def test_phase1_buys_a_sub_build_without_a_free_corp_bpo(session_provider, plann
     admin = AdminSettingsManager(file_path=str(tmp_path / "admin.json"))
     prices = {34: 4.0, 7778: 1_000.0}
 
-    def get_type_price_map(*, type_ids, hub="jita", side="sell", progress_callback=None):
-        return {int(t): {"unit_price": prices[int(t)]} for t in type_ids if int(t) in prices}
+    def sell_books(type_ids):
+        return flat_books({int(t): prices[int(t)] for t in type_ids if int(t) in prices})
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [_sub_build_row()]),
         corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
-        market_pricing_service=SimpleNamespace(get_type_price_map=get_type_price_map),
+        market_pricing_service=SimpleNamespace(sell_books=sell_books),
         repo=planner_repo, admin_settings=admin, session_provider=session_provider,
     )
     svc._get_blueprint_data = lambda rows, extra_blueprint_type_ids=(): {}

@@ -11,6 +11,7 @@ from eve_online_industry_tracker.application.daily_planner.models import Assigne
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 MAT, COMP, SUB_INPUT = 34, 777, 35
 M = 1_000_000
@@ -73,7 +74,7 @@ PRICES = {MAT: {"vwap_5d": 10.0 * M}, COMP: {"vwap_5d": 2.0 * M}, SUB_INPUT: {"v
 def _assign(decisions, chars, budget, stock=None, prices=PRICES, plan=None):
     plan = plan or ChainPlan(decisions=decisions)
     return CharacterAssigner().assign(
-        plan, [], _Chars(chars), _AdminStub(), dict(prices),
+        plan, [], _Chars(chars), _AdminStub(), flat_books(prices),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget, corp_material_stock=stock,
     )
 

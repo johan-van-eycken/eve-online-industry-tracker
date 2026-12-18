@@ -178,6 +178,7 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
     profit_at,
 )
 from eve_online_industry_tracker.application.daily_planner.profitability_scorer import ProfitabilityScorer  # noqa: E402
+from pricing_fakes import flat_books
 
 PRODUCT = 7
 
@@ -289,7 +290,7 @@ def test_phase_3_scores_on_the_plan_buy_ledger_and_the_row_sales_tax():
     svc = DailyPlannerService.__new__(DailyPlannerService)
     svc._admin, svc._profitability_scorer = None, ProfitabilityScorer()
     phase1 = {"input_rows": [input_row], "weights": {}, "margin_correlations": {},
-              "market_depth_cache": {PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}},
+              "material_books": flat_books({PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}}), "market_depth_cache": {PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}},
               "buy_ledger": BuyBookLedger({PRODUCT: [(150.0, 100, 1)]}, {}), "sales_tax_by_type": {PRODUCT: TAX}}
     [scored] = svc._phase_3_score([_make_pipeline(type_id=PRODUCT)], phase1)
     assert scored.exit_split.buy_units == 50

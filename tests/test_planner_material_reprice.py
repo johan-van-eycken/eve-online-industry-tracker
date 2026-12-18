@@ -5,6 +5,7 @@ import pytest
 
 from eve_online_industry_tracker.application.daily_planner.material_reprice import reprice_at_planner_prices
 from eve_online_industry_tracker.application.industry.market_enrichment import apply_profit_metrics
+from pricing_fakes import flat_book
 
 T1 = 47273
 PART = 11399
@@ -37,8 +38,9 @@ def _row(*, t1_take=0, t1_price=28_000_000.0, invention=None, fees=1_000_000.0):
     return row
 
 
-def _price(spot=None, vwap=None):
-    return {"spot_sell_price": spot, "vwap_5d": vwap}
+def _price(spot):
+    """A flat Jita 4-4 sell book at `spot`: the walk is spot x quantity."""
+    return flat_book(spot)
 
 
 def test_profit_metrics_from_total_cost():
@@ -61,12 +63,6 @@ def test_bought_input_is_repriced_at_the_planner_price():
     assert row["profit_amount"] == pytest.approx(before - 5 * 9_800_000.0)
     assert row["profit_margin_fraction"] < 0
     assert "overview_priced_inputs" not in mj
-
-
-def test_vwap_wins_over_spot():
-    row = _row()
-    reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0, vwap=36_000_000.0), PART: _price(spot=18_000.0)})
-    assert row["manufacturing_job"]["procurement_materials"][str(T1)]["unit_price"] == pytest.approx(36_000_000.0)
 
 
 def test_same_price_changes_nothing():
@@ -229,7 +225,7 @@ def _parent_with_sub_build(invention=None):
     return row
 
 
-PRICES = {TRIT: {"spot_sell_price": 5.0}, COMPONENT: {"spot_sell_price": 1000.0}}
+PRICES = {TRIT: flat_book(5.0), COMPONENT: flat_book(1000.0)}
 
 
 def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
@@ -267,7 +263,7 @@ def test_a_bought_sub_build_drops_its_invention_inputs():
 
 def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], {TRIT: {"spot_sell_price": 5.0}}, can_sub_build=lambda bp, t, q: False)
+    reprice_at_planner_prices([row], {TRIT: flat_book(5.0)}, can_sub_build=lambda bp, t, q: False)
     mj = row["manufacturing_job"]
     assert mj["total_cost"] == pytest.approx(88.0)
     assert mj["overview_priced_inputs"] == ["Component"]

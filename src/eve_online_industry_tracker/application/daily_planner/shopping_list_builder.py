@@ -1,7 +1,8 @@
 """ShoppingListBuilder — Phase 7: build material shopping list net of corp stock.
 
-Uses vwap_5d from market_depth_cache as the primary price estimate.
-Falls back to spot_sell_price if vwap_5d unavailable.
+A line costs what the daily plan's shared Jita 4-4 sell book ledger spent on
+its material (CharacterAssigner charged the wallet with it); without a
+ledger record, the walk of the untouched book for the line's quantity.
 
 already_allocated tracking prevents double-buying when two jobs share a material.
 """
@@ -9,15 +10,17 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any
+from typing import Any, Mapping
 
-from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr
 from eve_online_industry_tracker.application.daily_planner.chain_planner import (
     build_invention_source_index,
     build_product_to_blueprint_index,
 )
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction, ShoppingItem
 from eve_online_industry_tracker.application.industry import overview_row as orow
+from eve_online_industry_tracker.application.market_pricing.price_policy import (
+    MaterialBookLedger, SellBook, material_buy_price,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +32,17 @@ class ShoppingListBuilder:
         self,
         assigned_actions: list[AssignedAction],
         corp_assets: list[Any],
-        market_depth_cache: dict[int, Any],
+        material_books: Mapping[int, SellBook],
         admin_settings: Any,
         blueprint_data: dict[int, dict[str, Any]],
         meta_resolver: Any,
+        ledger: MaterialBookLedger | None = None,
     ) -> list[ShoppingItem]:
         """Return shopping list of net required materials.
 
         assigned_actions: from Phase 6 (includes manufacture, sub_manufacture, invent, copy, me_research, te_research)
         corp_assets: all corp asset objects
-        market_depth_cache: keyed by type_id → MarketDepthCacheModel or dict
+        material_books: phase 1's Jita 4-4 sell books, {type_id: SellBook}
         admin_settings: intentionally unused today. Kept as a required parameter
             (not dropped) because DailyPlannerService's Phase 7 call site already
             passes it, and a future "future_stock" shopping category -- buying
@@ -48,6 +52,8 @@ class ShoppingListBuilder:
         blueprint_data: type_id → blueprint manufacturing data (for material lookups)
         meta_resolver: TypeMetadataResolver, used to tell blueprints apart from
             material stock in corp_assets
+        ledger: the assign run's shared book (CharacterAssigner.material_ledger),
+            whose spend the lines cost; None prices each line on its own.
         """
         # The materials each job is short of; reset, so a rebuild does not add twice.
         for action in assigned_actions:
@@ -113,45 +119,17 @@ class ShoppingListBuilder:
                     continue
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
 
-                shopping.append(_priced_line(
+                shopping.append(_line(
                     mat_type_id, mat_name, net_required,
                     "component_stock" if getattr(action, "for_stock", False) else "current_job",
-                    market_depth_cache, self._get_price,
-                    context=f"{action.action_type} type_id={action.type_id}",
                 ))
 
         # Invention inputs: the datacores, plus the decryptor the producer chose
         # (one per attempt, AssignedAction.decryptor_type_id).
         for action in invention_actions:
-            # runs = the assigned pilot's whole attempts (CharacterAssigner).
-            # None: the datacore need is unknown (unknown odds). Nothing
-            # is bought for it, never a guessed attempt count; the reason is
-            # on the action.
-            attempts = _positive_int(action.runs)
-            if attempts is None:
-                logger.warning(
-                    "ShoppingListBuilder: skipping invention inputs for invent type_id=%s: %s",
-                    action.type_id, action.invention_chance_reason or "datacore need unknown",
-                )
-                continue
-            inv_mats = self._get_invention_materials(
-                action, blueprint_data, product_to_blueprint, invention_source
-            )
-            if action.decryptor_type_id:
-                inv_mats = [*inv_mats, {
-                    "type_id": int(action.decryptor_type_id),
-                    "type_name": action.decryptor_type_name or f"type_{action.decryptor_type_id}",
-                    "quantity": 1,
-                }]
-            # Invention inputs are consumed per attempt.
-            for mat in inv_mats:
-                mat_type_id = int(mat.get("type_id") or 0)
-                if mat_type_id <= 0:
-                    continue
-                qty_needed = int(mat.get("quantity") or 0) * attempts
-                if qty_needed <= 0:
-                    continue
-
+            for mat_type_id, mat_name, qty_needed in invention_input_needs(
+                action, blueprint_data, product_to_blueprint, invention_source,
+            ):
                 net_required = self._compute_net_required(
                     mat_type_id=mat_type_id,
                     qty_needed=qty_needed,
@@ -164,14 +142,9 @@ class ShoppingListBuilder:
                 if net_required <= 0:
                     continue
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
+                shopping.append(_line(mat_type_id, mat_name, net_required, "invention_input"))
 
-                shopping.append(_priced_line(
-                    mat_type_id, str(mat.get("type_name") or f"type_{mat_type_id}"), net_required,
-                    "invention_input", market_depth_cache, self._get_price,
-                    context=f"invent type_id={action.type_id}",
-                ))
-
-        return _merge_lines(shopping)
+        return _price_lines(_merge_lines(shopping), material_books, ledger)
 
     @staticmethod
     def _get_materials_and_output_for_action(
@@ -218,8 +191,8 @@ class ShoppingListBuilder:
 
         return materials, per_run_output
 
+    @staticmethod
     def _get_invention_materials(
-        self,
         action: AssignedAction,
         blueprint_data: dict[int, dict[str, Any]],
         product_to_blueprint: dict[int, int],
@@ -322,12 +295,6 @@ class ShoppingListBuilder:
         net = qty_needed - max(0, available - allocated)
         return max(0, net)
 
-    def _get_price(
-        self, type_id: int, market_depth_cache: dict[int, Any]
-    ) -> tuple[float | None, bool]:
-        """Return (price, is_vwap). Prefers vwap_5d over spot_sell_price."""
-        return price_map_unit_price(market_depth_cache.get(type_id))
-
 
 def action_material_needs(
     action: AssignedAction,
@@ -371,49 +338,94 @@ def action_material_needs(
     return needs
 
 
-def price_map_unit_price(entry: Any) -> tuple[float | None, bool]:
-    """(unit price, is_vwap) of one phase-1 price map entry: vwap_5d, else
-    spot_sell_price; 0 or negative is no price. Shared with the invent
-    action's cost (assigned_invention), so both price one way."""
-    if entry is None:
-        return None, False
-    vwap = _get_attr(entry, "vwap_5d")
-    if vwap is not None and float(vwap) > 0:
-        return float(vwap), True
-    spot = _get_attr(entry, "spot_sell_price")
-    if spot is not None and float(spot) > 0:
-        return float(spot), False
-    return None, False
+def invention_input_needs(
+    action: AssignedAction,
+    blueprint_data: dict[int, dict[str, Any]],
+    product_to_blueprint: dict[int, int],
+    invention_source: dict[int, int],
+) -> list[tuple[int, str, int]]:
+    """(type_id, name, units) one invent action buys: the SDE datacores x its
+    whole attempts, plus the producer's decryptor, one per attempt. [] with a
+    WARNING when unknown. Shared by the shopping list and the wallet charge."""
+    # runs = the assigned pilot's whole attempts (CharacterAssigner). None:
+    # the datacore need is unknown (unknown odds). Nothing is bought for it,
+    # never a guessed attempt count; the reason is on the action.
+    attempts = _positive_int(action.runs)
+    if attempts is None:
+        logger.warning(
+            "ShoppingListBuilder: skipping invention inputs for invent type_id=%s: %s",
+            action.type_id, action.invention_chance_reason or "datacore need unknown",
+        )
+        return []
+    mats = ShoppingListBuilder._get_invention_materials(action, blueprint_data, product_to_blueprint, invention_source)
+    if action.decryptor_type_id:
+        mats = [*mats, {
+            "type_id": int(action.decryptor_type_id),
+            "type_name": action.decryptor_type_name or f"type_{action.decryptor_type_id}",
+            "quantity": 1,
+        }]
+    out: list[tuple[int, str, int]] = []
+    # Invention inputs are consumed per attempt.
+    for mat in mats:
+        type_id = int(mat.get("type_id") or 0)
+        quantity = int(mat.get("quantity") or 0) * attempts
+        if type_id > 0 and quantity > 0:
+            out.append((type_id, str(mat.get("type_name") or f"type_{type_id}"), quantity))
+    return out
+
+
+def book_cost(books: Mapping[int, SellBook], type_id: int, quantity: float) -> float | None:
+    """ISK for `quantity` of `type_id` walked on the untouched book (no other
+    purchase shares it), None when unknown. Pricing without buying."""
+    quote = material_buy_price(quantity, books.get(int(type_id)))
+    return None if quote.unit_price is None else quote.unit_price * quantity
 
 
 #: The note on a line bought without a price.
 UNPRICED_LINE_NOTE = "no price: buy at market, cost unknown"
 
 
-def _priced_line(
-    type_id: int, type_name: str, quantity: int, category: str,
-    market_depth_cache: dict[int, Any], get_price: Any, *, context: str,
-) -> ShoppingItem:
-    """A shopping line, priced from the market depth cache. Without a price
-    the line is still emitted with its quantity and an unknown (None) cost:
-    dropping it under-bought the material and made Capital Reserved look
-    exact."""
-    unit_price, is_vwap = get_price(type_id, market_depth_cache)
-    if unit_price is None or unit_price <= 0:
-        logger.warning(
-            "ShoppingListBuilder: material type_id=%s for %s has no price in market depth cache; "
-            "bought at an unknown cost",
-            type_id, context,
-        )
-        return ShoppingItem(
-            type_id=type_id, type_name=type_name, quantity=quantity, shopping_category=category,
-            estimated_unit_price=None, estimated_total=None, notes=UNPRICED_LINE_NOTE,
-        )
+def _line(type_id: int, type_name: str, quantity: int, category: str) -> ShoppingItem:
+    """A shopping line, priced later (_price_lines)."""
     return ShoppingItem(
         type_id=type_id, type_name=type_name, quantity=quantity, shopping_category=category,
-        estimated_unit_price=unit_price, estimated_total=unit_price * quantity,
-        notes=None if is_vwap else "price: spot (no VWAP data)",
+        estimated_unit_price=None, estimated_total=None, notes=None,
     )
+
+
+def _price_lines(
+    lines: list[ShoppingItem], books: Mapping[int, SellBook], ledger: MaterialBookLedger | None,
+) -> list[ShoppingItem]:
+    """Cost each line, in place. A material the ledger bought costs its spend,
+    split over its lines by quantity, so the lines sum to what the wallet was
+    charged; lines that differ from the ledger's quantity WARN and cost its
+    average unit price. Otherwise each line walks the untouched book. Without
+    a price the line keeps its quantity and an unknown (None) cost: dropping
+    it under-bought the material and made Capital Reserved look exact."""
+    quantity: dict[int, int] = {}
+    for line in lines:
+        quantity[line.type_id] = quantity.get(line.type_id, 0) + line.quantity
+    for type_id, total in quantity.items():
+        bought = ledger.bought.get(type_id, 0.0) if ledger is not None else 0.0
+        if bought and abs(total - bought) > 1e-6:
+            logger.warning(
+                "ShoppingListBuilder: material type_id=%s: the lines buy %s, the wallet charge bought %s; "
+                "costed at the charge's average unit price", type_id, total, f"{bought:g}",
+            )
+    for line in lines:
+        bought = ledger.bought.get(line.type_id, 0.0) if ledger is not None else 0.0
+        cost = (ledger.spent[line.type_id] / bought * line.quantity if bought
+                else book_cost(books, line.type_id, line.quantity))
+        if cost is None:
+            logger.warning(
+                "ShoppingListBuilder: material type_id=%s has no price (no Jita 4-4 sell order or trade); "
+                "bought at an unknown cost", line.type_id,
+            )
+            line.notes = UNPRICED_LINE_NOTE
+            continue
+        line.estimated_total = cost
+        line.estimated_unit_price = cost / line.quantity
+    return lines
 
 
 def _merge_lines(shopping: list[ShoppingItem]) -> list[ShoppingItem]:

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from eve_online_industry_tracker.application.daily_planner import chain_planner
 from test_chain_planner_keying import _SUB_PHASE1, _batch_materials, _bpo, _decision, _planner, _row
 from test_daily_planner_budget_assignment import _assign, _char, _parent, _sub
+from pricing_fakes import flat_books
 
 
 def _bpc(item, runs, me=10, owner=None):
@@ -124,7 +125,7 @@ def test_a_partly_covered_component_buys_only_what_the_bpc_runs_do_not_cover():
     actions = _assign(plan.decisions, [_char(1, mfg_slots=2)], None, plan=plan)
     assert sum(a.quantity for a in actions if a.action_type == "sub_manufacture") == 70
     items = ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=[], market_depth_cache=_SUB_PHASE1["market_depth_cache"],
+        assigned_actions=actions, corp_assets=[], material_books=flat_books(_SUB_PHASE1["market_depth_cache"]),
         admin_settings=_Admin(), blueprint_data=_SUB_PHASE1["blueprint_data"], meta_resolver=_NoBlueprints(),
     )
     assert sum(i.quantity for i in items if i.type_id == 54321) == 30

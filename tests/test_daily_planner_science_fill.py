@@ -10,6 +10,7 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS, blueprint, skill
 from test_daily_planner_budget_assignment import MAT, M, _AdminStub, _parent
+from pricing_fakes import flat_books
 
 PRICES = {MAT: {"vwap_5d": 1.0 * M}}
 
@@ -46,7 +47,7 @@ class _RecordingBudget(WalletBudget):
 def _assign(decisions, chars, budget, blueprint_data=NO_SKILL_REQUIREMENTS, assigner=None):
     assigner = assigner or CharacterAssigner()
     actions = assigner.assign(
-        ChainPlan(decisions=decisions), [], _Chars(chars), _AdminStub(), dict(PRICES),
+        ChainPlan(decisions=decisions), [], _Chars(chars), _AdminStub(), flat_books(PRICES),
         blueprint_data=blueprint_data, budget=budget,
     )
     return assigner, actions
@@ -173,7 +174,7 @@ def _research_fill(manufactured):
     )] if manufactured else []}
     return assigner._fill_science(
         row, "me_research", [row], emitted, slots, [_pilot()], _SkillGate(NO_SKILL_REQUIREMENTS, slots), {},
-        now=datetime.now(), probability_floor=0.0, price_map={}, charger=None,
+        now=datetime.now(), probability_floor=0.0, material_books=flat_books({}), charger=None,
     )
 
 

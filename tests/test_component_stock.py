@@ -17,6 +17,7 @@ from eve_online_industry_tracker.application.daily_planner.service import DailyP
 from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import ShoppingListBuilder
 from fakes import _Admin, _Chars, _NoBlueprints
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 JOB = lambda status="active", activity=1: SimpleNamespace(corporation_id=1, activity_id=activity, status=status,  # noqa: E731
                                                           runs=2, blueprint_type_id=888, product_type_id=54321)
@@ -79,7 +80,7 @@ def test_leftover_slots_build_component_stock():
     seen = {}
     plan = ChainPlan(decisions=[_parent()], plan_stock_sub_builds=lambda regular, taken, busy: seen.update(
         regular=regular, taken=taken) or [_stock_sub()])
-    actions = CharacterAssigner().assign(plan, [], _Chars([_char(1, mfg_slots=2)]), _AdminStub(), dict(PRICES),
+    actions = CharacterAssigner().assign(plan, [], _Chars([_char(1, mfg_slots=2)]), _AdminStub(), flat_books(PRICES),
                                          blueprint_data=NO_SKILL_REQUIREMENTS, regular_products={100})
     (job,) = [a for a in actions if a.action_type == "sub_manufacture"]
     assert (job.for_stock, job.for_next_batch) == (True, True) and job.notes.startswith("Stock: 60 of 100")
@@ -88,7 +89,7 @@ def test_leftover_slots_build_component_stock():
 
 def test_no_regular_products_means_no_stock_pass():
     plan = ChainPlan(decisions=[_parent()], plan_stock_sub_builds=lambda *a: pytest.fail("called"))
-    CharacterAssigner().assign(plan, [], _Chars([_char(1, mfg_slots=2)]), _AdminStub(), dict(PRICES),
+    CharacterAssigner().assign(plan, [], _Chars([_char(1, mfg_slots=2)]), _AdminStub(), flat_books(PRICES),
                                blueprint_data=NO_SKILL_REQUIREMENTS)
 
 
@@ -99,7 +100,7 @@ def test_stock_job_inputs_go_under_component_stock():
         notes=None, materials={34: 20}, for_next_batch=True, for_stock=True,
     )
     items = ShoppingListBuilder().build(
-        assigned_actions=[action], corp_assets=[], market_depth_cache={34: {"vwap_5d": 5.0}},
+        assigned_actions=[action], corp_assets=[], material_books=flat_books({34: {"vwap_5d": 5.0}}),
         admin_settings=_Admin(), blueprint_data=K.SUB_BLUEPRINT_DATA, meta_resolver=_NoBlueprints(),
     )
     assert [(i.type_id, i.shopping_category) for i in items] == [(34, "component_stock")]
