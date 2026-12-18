@@ -11,6 +11,7 @@ import requests
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID
 from eve_online_industry_tracker.infrastructure.esi_client import (
     ESI_REQUEST_ERRORS,
     ESIClient,
@@ -57,8 +58,8 @@ class ESIService:
     This class replaces the former module-level ESI adapter functions.
     """
 
-    DEFAULT_REGION_ID = 10000002
-    DEFAULT_STATION_ID = 60003760
+    DEFAULT_REGION_ID = JITA_REGION_ID
+    DEFAULT_STATION_ID = JITA_4_4_STATION_ID
     _PUBLIC_ESI_RETRYABLE_STATUS_CODES = {420, 429, 500, 502, 503, 504}
     _PUBLIC_MARKET_ORDER_MAX_WORKERS = 10
     _PUBLIC_MARKET_HISTORY_MAX_WORKERS = 10

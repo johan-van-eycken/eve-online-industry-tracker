@@ -15,6 +15,7 @@ from eve_online_industry_tracker.application.market_analysis.market_order_enrich
     enrich_market_order,
     fetch_order_books,
     order_type_ids,
+    paid_order_broker_fees,
 )
 from eve_online_industry_tracker.application.market_pricing.order_values import refresh_market_history
 from eve_online_industry_tracker.application.unknown_owner import require_known_corporation
@@ -158,6 +159,8 @@ class CorporationsService:
             corp_orders = (corp_data or {}).get("market_orders", [])
             corp_name = (corp_data or {}).get("corporation_name")
             corp_id = int((corp_data or {}).get("corporation_id") or 0) or corporation_id
+            paid_broker_fees = (paid_order_broker_fees(self._state, owner_kind="corporation", owner_id=corp_id)
+                                if corp_orders else {})
 
             for order in corp_orders:
                 enriched_orders.append(enrich_market_order(
@@ -176,6 +179,7 @@ class CorporationsService:
                     is_corporation=True,
                     price_label="Corporation market order",
                     pricing_failure_label="corporation order",
+                    paid_broker_fees=paid_broker_fees,
                 ))
 
         add_reprice_priority_scores(enriched_orders)
@@ -198,6 +202,7 @@ class CorporationsService:
             app_session=self._state.db_app.session,
             sde_session=self._state.db_sde.session,
             market_prices=market_prices if isinstance(market_prices, list) else [],
+            admin_settings=getattr(self._state, "admin_settings", None),
         )
 
         rows = ledger_service.list_rows(corporation_id=corporation_id)

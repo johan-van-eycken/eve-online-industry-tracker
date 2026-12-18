@@ -57,6 +57,7 @@ from eve_online_industry_tracker.infrastructure.models import CorporationIndustr
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 
 from sde_industry_fakes import OVERVIEW_FIXTURE as FIXTURE
+from pricing_fakes import flat_books
 
 pytestmark = pytest.mark.needs_overview_fixture
 
@@ -237,7 +238,7 @@ def _run_phases(overview_rows, input_rows, meta, admin, *, own_bpos=True):
     chain = planner.plan_chain(
         top_level_decisions=promoted,
         phase1_data={
-            "corp_assets": [], "industry_jobs": [], "market_depth_cache": market_depth,
+            "corp_assets": [], "industry_jobs": [], "material_books": flat_books(market_depth), "market_depth_cache": market_depth,
             "bpo_assets_by_type_id": owned_bpos, "bpc_assets_by_type_id": {},
             "blueprint_data": blueprint_data, "invention_success_rates": {},
         },
@@ -474,7 +475,7 @@ def test_shopping_quantities_are_the_producers_batch_quantities(run, meta, admin
         pytest.fail("no manufacture action whose real row lists any materials")
 
     shopping = ShoppingListBuilder().build(
-        assigned_actions=[action], corp_assets=[], market_depth_cache=run.market_depth,
+        assigned_actions=[action], corp_assets=[], material_books=flat_books(run.market_depth),
         admin_settings=admin, blueprint_data=run.blueprint_data, meta_resolver=meta,
     )
     assert shopping, "the shopping list dropped every material of a priced job"
@@ -493,7 +494,7 @@ def test_the_sde_fallback_still_scales_with_the_job_run_count(run, meta, admin):
     action = dataclasses.replace(action, materials=None)
 
     shopping = ShoppingListBuilder().build(
-        assigned_actions=[action], corp_assets=[], market_depth_cache=run.market_depth,
+        assigned_actions=[action], corp_assets=[], material_books=flat_books(run.market_depth),
         admin_settings=admin, blueprint_data=run.blueprint_data, meta_resolver=meta,
     )
     assert shopping

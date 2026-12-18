@@ -17,6 +17,7 @@ from eve_online_industry_tracker.application.industry import overview_row as oro
 from eve_online_industry_tracker.application.industry.service import IndustryService
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from fakes import _fresh_once_warnings  # noqa: F401  (autouse fixture)
+from pricing_fakes import flat_books
 
 _F2 = 1 + 6 / 30 + 3 / 40  # pilot "Qual" 3/3/3: 0.30 x 1.275 = 0.3825
 _UPPER = "profit is an upper bound: job fees unknown for: invention (x)"
@@ -47,7 +48,7 @@ def test_probe_g_qualifying_pilot_busy_means_no_invent_and_a_reason():
     row = a4._row(inventor=2, best_factor=_F2, decryptor=False, multiplier=1.0)
     plan = a4._plan(row)
     actions = a4.CharacterAssigner().assign(plan, [a4._busy(2)], a4._Chars([_NO_ENC, _QUAL]), a4._Admin(),
-                                            price_map=a4.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+                                            material_books=flat_books(a4.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert [a for a in actions if a.action_type == "invent"] == []
     assert "no invention today: no free pilot with the invention skills" in plan.decisions[0].decision_reason
 
@@ -302,7 +303,7 @@ def test_first_warning_is_thread_safe():
 
 def _actions_with_jobs(row, chars, jobs):
     plan = a4._plan(row)
-    actions = a4.CharacterAssigner().assign(plan, list(jobs), a4._Chars(chars), a4._Admin(), price_map=a4.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = a4.CharacterAssigner().assign(plan, list(jobs), a4._Chars(chars), a4._Admin(), material_books=flat_books(a4.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     return plan.decisions[0], actions
 
 
@@ -356,7 +357,7 @@ def test_c_the_shopping_list_buys_the_whole_component_on_the_parent():
             return None
 
     items = ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=[], market_depth_cache={54321: {"vwap_5d": 1.0}},
+        assigned_actions=actions, corp_assets=[], material_books=flat_books({54321: {"vwap_5d": 1.0}}),
         admin_settings=a4._Admin(), blueprint_data={}, meta_resolver=_Resolver(),
     )
     assert {i.type_id: i.quantity for i in items}[54321] == 200

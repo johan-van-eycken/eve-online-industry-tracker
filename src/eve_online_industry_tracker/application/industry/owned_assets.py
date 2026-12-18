@@ -13,16 +13,11 @@ from eve_online_industry_tracker.db_models import (
     CharacterAssetHistoryModel,
     CharacterAssetsModel,
     CharacterIndustryJobsModel,
-    CharacterWalletTransactionsModel,
     CorporationAssetHistoryModel,
     CorporationAssetsModel,
     CorporationIndustryJobsModel,
-    CorporationWalletTransactionsModel,
 )
-from eve_online_industry_tracker.application.characters.asset_provenance import (
-    build_fifo_remaining_lots_by_type,
-    fifo_allocate_cost,
-)
+from eve_online_industry_tracker.application.characters.cost_basis import asset_costs, related_owner_costs
 from eve_online_industry_tracker.application.errors import ServiceError
 from eve_online_industry_tracker.infrastructure.persistence import blueprints_repo
 from eve_online_industry_tracker.application.industry.facilities import _ESI_ERRORS
@@ -30,6 +25,18 @@ from eve_online_industry_tracker.application.industry.facilities import _ESI_ERR
 
 # The service module's logger: it carries the QuietWarningsFilter (see service.py).
 logger = logging.getLogger("eve_online_industry_tracker.application.industry.service")
+
+
+class OwnedUnitCosts(dict):
+    """{type_id: unit cost of the costed units of the owned stock}; known_share[type_id] (below 1)
+    is the costed share of the on-hand units of a partly costed type: the rest has no cost.
+    related: the types part of whose cost is another owner's (related_owner_costs), a proxy."""
+
+    def __init__(self, costs: dict[int, float] | None = None, known_share: dict[int, float] | None = None,
+                 related: set[int] | None = None) -> None:
+        super().__init__(costs or {})
+        self.known_share = dict(known_share or {})
+        self.related = set(related or ())
 
 
 class OwnedAssetsMixin:
@@ -41,6 +48,27 @@ class OwnedAssetsMixin:
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    @classmethod
+    def _owned_take_unit_price(
+        cls, owned_costs: dict[int, float], type_id: int, buy_unit_price: float | None, buy_price_source: Any,
+    ) -> tuple[float | None, Any, bool]:
+        """(unit price of owned stock taken, its price source, part of it has no cost): the costed
+        share at its cost, the share without one (OwnedUnitCosts.known_share) at the buy price.
+        A partly costed take is "owned_partial_cost" and one costed at another owner's cost
+        "owned_related_cost": both estimates, unlike the certain "owned_asset_item_value"."""
+        # shortcut: pro-rata and stateless, every take of a partly costed type mixes the same share, whatever
+        # was taken before; upgrade by consuming the costed units first when the order of takes matters.
+        cost = cls._as_float(owned_costs.get(type_id))
+        if cost is None:
+            return buy_unit_price, buy_price_source, True
+        share = getattr(owned_costs, "known_share", {}).get(type_id, 1.0)
+        if share >= 1.0:
+            related = type_id in getattr(owned_costs, "related", ())
+            return cost, "owned_related_cost" if related else "owned_asset_item_value", False
+        if buy_unit_price is None:
+            return cost, "owned_partial_cost", True
+        return share * cost + (1.0 - share) * float(buy_unit_price), "owned_partial_cost", True
 
     @staticmethod
     def _optional_int(mapping: Any, key: str) -> int | None:
@@ -382,58 +410,37 @@ class OwnedAssetsMixin:
 
         return historical_character_assets, historical_corporation_assets
 
-    def _load_historical_item_unit_costs(
-        self,
-        *,
-        app_session: Any,
-        character_ids: list[int],
-        corporation_ids: list[int],
-        type_ids: list[int],
-    ) -> dict[int, float]:
-        normalized_type_ids = sorted({int(type_id) for type_id in type_ids if int(type_id) > 0})
-        if not normalized_type_ids:
+    def _ledger_market_prices(self) -> list[dict[str, Any]]:
+        """The market prices the ledger replay uses (ESI's averages), [] when unavailable."""
+        esi_service = getattr(self._state, "esi_service", None)
+        if esi_service is None:
+            return []
+        try:
+            prices = esi_service.get_market_prices()
+        except _ESI_ERRORS as exc:
+            logger.warning("Owned stock cost: market prices unavailable for the ledger FIFO: %s", exc)
+            return []
+        return prices if isinstance(prices, list) else []
+
+    @staticmethod
+    def _owner_fifo_unit_costs(
+        *, app_session: Any, sde_session: Any, owner_kind: str, owner_id: int, quantities: dict[int, int],
+        market_prices: list[dict[str, Any]], admin_settings: Any,
+    ) -> dict[int, tuple[float | None, str, int]]:
+        """The ledger FIFO cost of the owner's on-hand units (fifo_unit_costs); {} after a DB error."""
+        from eve_online_industry_tracker.application.characters.realized_profit import (
+            CharacterRealizedProfitLedgerService,
+            CorporationRealizedProfitLedgerService,
+        )
+        service_class = (CorporationRealizedProfitLedgerService if owner_kind == "corporation"
+                         else CharacterRealizedProfitLedgerService)
+        try:
+            return service_class(app_session=app_session, sde_session=sde_session, market_prices=market_prices,
+                                 admin_settings=admin_settings).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
+        except SQLAlchemyError as exc:
+            logger.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
+                           owner_kind, owner_id, exc)
             return {}
-
-        out: dict[int, float] = {}
-
-        def consume_rows(rows: list[Any]) -> None:
-            for row in sorted(
-                rows,
-                key=lambda value: (
-                    str(getattr(value, "observed_at", "") or ""),
-                    int(getattr(value, "id", 0) or 0),
-                ),
-                reverse=True,
-            ):
-                type_id = int(getattr(row, "type_id", 0) or 0)
-                if type_id <= 0 or type_id in out:
-                    continue
-                unit_cost = self._as_float(getattr(row, "acquisition_unit_cost", None))
-                if unit_cost is None or unit_cost <= 0:
-                    continue
-                out[type_id] = float(unit_cost)
-
-        normalized_character_ids = sorted({int(owner_id) for owner_id in character_ids if int(owner_id) > 0})
-        if normalized_character_ids:
-            consume_rows(
-                app_session.query(CharacterAssetHistoryModel)
-                .filter(CharacterAssetHistoryModel.character_id.in_(normalized_character_ids))
-                .filter(CharacterAssetHistoryModel.type_id.in_(normalized_type_ids))
-                .filter(CharacterAssetHistoryModel.acquisition_unit_cost.isnot(None))
-                .all()
-            )
-
-        normalized_corporation_ids = sorted({int(owner_id) for owner_id in corporation_ids if int(owner_id) > 0})
-        if normalized_corporation_ids:
-            consume_rows(
-                app_session.query(CorporationAssetHistoryModel)
-                .filter(CorporationAssetHistoryModel.corporation_id.in_(normalized_corporation_ids))
-                .filter(CorporationAssetHistoryModel.type_id.in_(normalized_type_ids))
-                .filter(CorporationAssetHistoryModel.acquisition_unit_cost.isnot(None))
-                .all()
-            )
-
-        return out
 
     @staticmethod
     def _scope_owner_id(owned_blueprints_scope: str, raw: str | None, kind: str) -> int:
@@ -615,9 +622,9 @@ class OwnedAssetsMixin:
         self,
         *,
         owned_blueprints_scope: str,
-        material_price_map: dict[int, dict[str, Any]] | None = None,
         corporation_hangar_flags: list[str] | None = None,
-    ) -> tuple[dict[int, int], dict[int, float]]:
+        fifo_cache: dict[tuple, dict] | None = None,
+    ) -> tuple[dict[int, int], OwnedUnitCosts]:
         session: Any = self._sessions.app_session()
         sde_session: Any = self._sessions.sde_session()
         try:
@@ -672,8 +679,9 @@ class OwnedAssetsMixin:
             character_assets = query_character_assets(scoped_character_ids)
             corporation_assets = query_corporation_assets(scoped_corporation_ids)
 
-            # Build on-hand quantity map (excluding blueprints)
+            # On-hand units per owner (excluding blueprints): each owner's stock costs its own ledger FIFO.
             quantity_by_type_id: dict[int, int] = {}
+            on_hand_by_owner: dict[tuple[str, int], dict[int, int]] = {}
             for asset in [*character_assets, *corporation_assets]:
                 try:
                     type_id = int(asset.type_id or 0)
@@ -688,180 +696,67 @@ class OwnedAssetsMixin:
                 if quantity <= 0:
                     continue
                 quantity_by_type_id[type_id] = int(quantity_by_type_id.get(type_id, 0)) + quantity
+                owner = (("corporation", int(asset.corporation_id)) if isinstance(asset, CorporationAssetsModel)
+                         else ("character", int(asset.character_id)))
+                owner_quantities = on_hand_by_owner.setdefault(owner, {})
+                owner_quantities[type_id] = owner_quantities.get(type_id, 0) + quantity
 
             if not quantity_by_type_id:
-                return {}, {}
+                return {}, OwnedUnitCosts()
 
-            type_ids_list = list(quantity_by_type_id.keys())
-            scoped_character_ids = sorted({int(getattr(a, "character_id")) for a in character_assets if getattr(a, "character_id", None) is not None})
-            scoped_corporation_ids = sorted({int(getattr(a, "corporation_id")) for a in corporation_assets if getattr(a, "corporation_id", None) is not None})
+            # Per owner, the ledger FIFO prices its units; the units it leaves unpriced take the owner's
+            # asset cost or asset history, else a related owner's recorded cost, else no cost (the
+            # buy price, flagged uses_unknown_owned_cost_basis). Owners are weighted by their units.
+            fifo_cache = {} if fifo_cache is None else fifo_cache
+            market_prices: list[dict[str, Any]] | None = None
+            cost_total: dict[int, float] = {}
+            costed_qty: dict[int, int] = {}
+            related_types: set[int] = set()
 
-            # Fetch wallet transactions and completed industry jobs for FIFO lot reconstruction
-            wallet_transactions: list[Any] = []
-            if scoped_character_ids:
-                wallet_transactions.extend(
-                    session.query(CharacterWalletTransactionsModel)
-                    .filter(CharacterWalletTransactionsModel.character_id.in_(scoped_character_ids))
-                    .filter(CharacterWalletTransactionsModel.type_id.in_(type_ids_list))
-                    .all()
-                )
-            if scoped_corporation_ids:
-                wallet_transactions.extend(
-                    session.query(CorporationWalletTransactionsModel)
-                    .filter(CorporationWalletTransactionsModel.corporation_id.in_(scoped_corporation_ids))
-                    .filter(CorporationWalletTransactionsModel.type_id.in_(type_ids_list))
-                    .all()
-                )
+            def add(type_id: int, unit_cost: float, quantity: int) -> None:
+                cost_total[type_id] = cost_total.get(type_id, 0.0) + float(unit_cost) * quantity
+                costed_qty[type_id] = costed_qty.get(type_id, 0) + quantity
 
-            industry_jobs: list[Any] = []
-            if scoped_character_ids:
-                industry_jobs.extend(
-                    session.query(CharacterIndustryJobsModel)
-                    .filter(CharacterIndustryJobsModel.character_id.in_(scoped_character_ids))
-                    .filter(CharacterIndustryJobsModel.product_type_id.in_(type_ids_list))
-                    .all()
-                )
-            if scoped_corporation_ids:
-                industry_jobs.extend(
-                    session.query(CorporationIndustryJobsModel)
-                    .filter(CorporationIndustryJobsModel.corporation_id.in_(scoped_corporation_ids))
-                    .filter(CorporationIndustryJobsModel.product_type_id.in_(type_ids_list))
-                    .all()
-                )
-
-            # Extract a flat {type_id: sell_price} map from the planning price map.
-            # Used to (a) estimate build costs for jobs without a persisted unit_build_cost,
-            # and (b) as a fallback before CCP type_average_price in the chain below.
-            flat_market_price_map: dict[int, float] | None = None
-            if material_price_map:
-                flat_market_price_map = {
-                    int(tid): float(v)
-                    for tid, entry in material_price_map.items()
-                    if (v := self._as_float((entry or {}).get("unit_price"))) and v > 0
-                } or None
-
-            # Build FIFO lots per type aligned to current on-hand quantity.
-            # Jobs with a persisted unit_build_cost are used directly as lots;
-            # jobs without one are estimated via flat_market_price_map when available.
-            fifo_lots_by_type = build_fifo_remaining_lots_by_type(
-                wallet_transactions=wallet_transactions,
-                industry_jobs=industry_jobs,
-                sde_session=sde_session,
-                market_prices=None,
-                market_price_map_direct=flat_market_price_map,
-                on_hand_quantities_by_type=quantity_by_type_id,
-            )
-
-            # Build a weighted-average acquisition_unit_cost per type from asset records.
-            # This is used below to back-fill FIFO gaps caused by ESI's 30-day transaction cap.
-            asset_acq_cost_total: dict[int, float] = {}
-            asset_acq_cost_qty: dict[int, int] = {}
-            for asset in [*character_assets, *corporation_assets]:
-                try:
-                    a_type_id = int(asset.type_id or 0)
-                except (TypeError, ValueError):
-                    a_type_id = 0
-                if a_type_id <= 0 or a_type_id not in quantity_by_type_id:
+            for (owner_kind, owner_id), owner_quantities in on_hand_by_owner.items():
+                # The corp walk skips pilot residuals by the pilots' on-hand stock, read in the walk.
+                key = (owner_kind, owner_id, frozenset(owner_quantities.items()))
+                if key not in fifo_cache:
+                    if market_prices is None:
+                        market_prices = self._ledger_market_prices()
+                    fifo_cache[key] = self._owner_fifo_unit_costs(
+                        app_session=session, sde_session=sde_session, owner_kind=owner_kind, owner_id=owner_id,
+                        quantities=owner_quantities, market_prices=market_prices,
+                        admin_settings=getattr(self._state, "admin_settings", None))
+                fifo = fifo_cache[key]
+                unpriced: dict[int, int] = {}
+                for type_id, quantity in owner_quantities.items():
+                    unit_cost, _label, priced = fifo.get(type_id) or (None, "", 0)
+                    if unit_cost is not None and priced > 0:
+                        add(type_id, unit_cost, priced)
+                    if quantity > priced:
+                        unpriced[type_id] = quantity - priced
+                if not unpriced:
                     continue
-                acq_cost = self._as_float(getattr(asset, "acquisition_unit_cost", None))
-                if acq_cost is None or acq_cost <= 0:
-                    continue
-                try:
-                    a_qty = int(getattr(asset, "quantity", 0) or 0)
-                except (TypeError, ValueError):
-                    a_qty = 0
-                if a_qty <= 0:
-                    continue
-                asset_acq_cost_total[a_type_id] = float(asset_acq_cost_total.get(a_type_id, 0.0)) + acq_cost * a_qty
-                asset_acq_cost_qty[a_type_id] = int(asset_acq_cost_qty.get(a_type_id, 0)) + a_qty
-
-            # Derive FIFO-weighted average unit cost per type from the aligned lots.
-            # When FIFO lots cover fewer units than are on hand (ESI transaction history gap),
-            # back-fill the unpriced units using acquisition_unit_cost from asset records.
-            unit_cost_by_type_id: dict[int, float] = {}
-            for type_id, on_hand in quantity_by_type_id.items():
-                lots = fifo_lots_by_type.get(type_id) or []
-                if not lots:
-                    continue
-                total_cost, priced_qty = fifo_allocate_cost(lots=lots, quantity=on_hand)
-                if priced_qty <= 0 or total_cost <= 0:
-                    continue
-                unpriced = on_hand - priced_qty
-                if unpriced > 0:
-                    acq_total = float(asset_acq_cost_total.get(type_id, 0.0))
-                    acq_qty = int(asset_acq_cost_qty.get(type_id, 0))
-                    if acq_qty > 0 and acq_total > 0:
-                        backfill_unit = acq_total / acq_qty
-                        total_cost += backfill_unit * unpriced
-                        priced_qty += unpriced
-                unit_cost_by_type_id[type_id] = total_cost / priced_qty
-
-            # For types the FIFO rebuild couldn't price (no transaction/job history),
-            # fall back to acquisition_unit_cost on the asset record → historical
-            # snapshot → type average/adjusted price (existing behaviour).
-            fallback_needed = [tid for tid in quantity_by_type_id if tid not in unit_cost_by_type_id]
-            if fallback_needed:
-                exact_cost_total: dict[int, float] = {}
-                exact_cost_qty: dict[int, int] = {}
-                fallback_cost_total: dict[int, float] = {}
-                fallback_cost_qty: dict[int, int] = {}
-
-                for asset in [*character_assets, *corporation_assets]:
-                    try:
-                        type_id = int(asset.type_id or 0)
-                    except (TypeError, ValueError):
-                        type_id = 0
-                    if type_id not in fallback_needed:
-                        continue
-                    try:
-                        quantity = int(getattr(asset, "quantity", 0) or 0)
-                    except (TypeError, ValueError):
-                        quantity = 0
-                    if quantity <= 0:
-                        continue
-
-                    unit_cost = self._as_float(getattr(asset, "acquisition_unit_cost", None))
-                    if unit_cost is not None and unit_cost > 0:
-                        exact_cost_total[type_id] = float(exact_cost_total.get(type_id, 0.0)) + float(unit_cost) * quantity
-                        exact_cost_qty[type_id] = int(exact_cost_qty.get(type_id, 0)) + quantity
-                        continue
-
-                    fallback_unit_cost = self._as_float(getattr(asset, "type_average_price", None))
-                    if fallback_unit_cost is None or fallback_unit_cost <= 0:
-                        fallback_unit_cost = self._as_float(getattr(asset, "type_adjusted_price", None))
-                    if fallback_unit_cost is None or fallback_unit_cost <= 0:
-                        continue
-                    fallback_cost_total[type_id] = float(fallback_cost_total.get(type_id, 0.0)) + float(fallback_unit_cost) * quantity
-                    fallback_cost_qty[type_id] = int(fallback_cost_qty.get(type_id, 0)) + quantity
-
-                for type_id, total_cost in exact_cost_total.items():
-                    qty = int(exact_cost_qty.get(type_id, 0))
-                    if qty > 0:
-                        unit_cost_by_type_id[type_id] = total_cost / qty
-
-                historical_costs = self._load_historical_item_unit_costs(
-                    app_session=session,
-                    character_ids=scoped_character_ids,
-                    corporation_ids=scoped_corporation_ids,
-                    type_ids=fallback_needed,
-                )
-                for type_id in fallback_needed:
-                    if type_id in unit_cost_by_type_id:
-                        continue
-                    hist = self._as_float(historical_costs.get(type_id))
-                    if hist is not None and hist > 0:
-                        unit_cost_by_type_id[type_id] = hist
-                        continue
-                    if flat_market_price_map:
-                        market_price_val = flat_market_price_map.get(type_id)
-                        if market_price_val is not None and market_price_val > 0:
-                            unit_cost_by_type_id[type_id] = market_price_val
-                            continue
-                    fb_total = float(fallback_cost_total.get(type_id, 0.0))
-                    fb_qty = int(fallback_cost_qty.get(type_id, 0))
-                    if fb_qty > 0:
-                        unit_cost_by_type_id[type_id] = fb_total / fb_qty
-
+                # The hangar flags filter the corp's current assets only, not its asset history.
+                owner_costs: dict[int, tuple] = asset_costs(
+                    app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=unpriced,
+                    location_flags=corporation_hangar_flags if owner_kind == "corporation" else None)
+                missing = [type_id for type_id in unpriced if type_id not in owner_costs]
+                related = related_owner_costs(
+                    app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=missing) if missing else {}
+                for type_id, quantity in unpriced.items():
+                    if type_id in owner_costs:
+                        # Current assets cost only the units of their rows with a cost; the rest stay unknown.
+                        unit_cost, _source, _kind, costed_units = owner_costs[type_id]
+                        add(type_id, unit_cost, quantity if costed_units is None else min(quantity, costed_units))
+                    elif type_id in related:
+                        add(type_id, related[type_id][0], quantity)
+                        related_types.add(type_id)
+            unit_cost_by_type_id = OwnedUnitCosts(
+                {type_id: total / costed_qty[type_id] for type_id, total in cost_total.items()},
+                {type_id: qty / quantity_by_type_id[type_id] for type_id, qty in costed_qty.items()
+                 if qty < quantity_by_type_id[type_id]},
+                related_types)
             return quantity_by_type_id, unit_cost_by_type_id
         finally:
             try:

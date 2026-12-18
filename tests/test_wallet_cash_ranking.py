@@ -10,6 +10,7 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from test_daily_planner_day_sized_jobs import _AdminStub, _char, _row_decision
+from pricing_fakes import flat_books
 
 M = 1_000_000
 STOCKED, BOUGHT = 34, 35
@@ -25,14 +26,16 @@ def _row(type_id, mat, *, fee=1.0 * M):
     return d
 
 
-def _price(type_id):
-    return {STOCKED: 1.0 * M, BOUGHT: 1.0 * M}.get(type_id)
+def _price(type_id, quantity):
+    """The book cost of `quantity` at 1M a unit (a flat book)."""
+    unit = {STOCKED: 1.0 * M, BOUGHT: 1.0 * M}.get(type_id)
+    return None if unit is None else unit * quantity
 
 
 def _value_order(decisions, budget, stock):
     assigner = CharacterAssigner()
     assigner.assign(ChainPlan(decisions=decisions), [], _Chars([_char(1, 5)]), _AdminStub(),
-                    {STOCKED: {"vwap_5d": 1.0 * M}, BOUGHT: {"vwap_5d": 1.0 * M}},
+                    flat_books({STOCKED: {"vwap_5d": 1.0 * M}, BOUGHT: {"vwap_5d": 1.0 * M}}),
                     blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget, corp_material_stock=stock)
     return assigner
 
@@ -54,13 +57,13 @@ def test_without_a_budget_ranking_is_unchanged():
         assert assigner._job_value(d) == ca._resource_value(d, 10, 5, None, 45.0)
     key = CharacterAssigner().plan_order_key(
         characters_service=_Chars([_char(1, 5)]), industry_jobs=[], budget=None, admin_settings=_AdminStub(),
-        corp_material_stock={STOCKED: 10}, price_map={STOCKED: {"vwap_5d": 1.0 * M}})
+        corp_material_stock={STOCKED: 10}, material_books=flat_books({STOCKED: {"vwap_5d": 1.0 * M}}))
     assert key(on_stock) == key(buying)
 
 
 def test_an_unpriced_stock_material_keeps_the_whole_build_cost():
     on_stock = _row(100, STOCKED)
-    assert ca._job_cash(on_stock, 10, {STOCKED: 10}, lambda _t: None) == ca._job_capital(on_stock, 10) == 11.0 * M
+    assert ca._job_cash(on_stock, 10, {STOCKED: 10}, lambda _t, _q: None) == ca._job_capital(on_stock, 10) == 11.0 * M
     # Half the batch: half the cash, the stock covers its 5 units.
     assert ca._job_cash(on_stock, 5, {STOCKED: 10}, _price) == 0.5 * M
 
@@ -76,7 +79,7 @@ def _cut_job(*, balance, room_runs=100, cap_pct=None):
 
     actions = CharacterAssigner().assign(
         ChainPlan(decisions=[_missiles(room_runs=room_runs)]), [], _Chars([_char(1, 5)]), _Admin(),
-        {MAT: {"vwap_5d": 1.0 * M}}, blueprint_data=NO_SKILL_REQUIREMENTS,
+        flat_books({MAT: {"vwap_5d": 1.0 * M}}), blueprint_data=NO_SKILL_REQUIREMENTS,
         budget=WalletBudget(balance=balance, reserve_pct=0))
     (job,) = _jobs(actions)
     return job
@@ -137,7 +140,7 @@ def test_a_wallet_cut_under_an_unknown_build_cost_cap_flags_the_wallet():
     assigner = CharacterAssigner()
     budget = WalletBudget(balance=20 * M, reserve_pct=0)
     actions = assigner.assign(ChainPlan(decisions=[product]), [], _Chars([_char(1, 5)]), _Admin(),
-                              {MAT: {"vwap_5d": 1.0 * M}}, blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget)
+                              flat_books({MAT: {"vwap_5d": 1.0 * M}}), blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget)
     (job,) = _jobs(actions)
     assert job.runs == 5
     assert "cut from 10 to 5 runs: wallet (500,000 ISK left, the next run needs 1,000,000)" in job.notes

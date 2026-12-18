@@ -17,14 +17,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from eve_online_industry_tracker.application.industry.character_slots import meets_skill_levels
+from eve_online_industry_tracker.domain.eve_constants import MAX_BLUEPRINT_ME, MAX_BLUEPRINT_TE, SCIENCE_SKILL_GROUP_ID
 
 logger = logging.getLogger(__name__)
 
 INVENTED_BASE_ME = 2
 INVENTED_BASE_TE = 4
-#: EVE's research ceilings; a blueprint's ME/TE never leaves 0..10 / 0..20.
-MAX_BLUEPRINT_ME = 10
-MAX_BLUEPRINT_TE = 20
 
 
 @dataclass(frozen=True)
@@ -114,11 +112,6 @@ class QuietWarningsFilter(logging.Filter):
 logger.addFilter(QuietWarningsFilter())
 
 
-#: SDE groups.id of the "Science" skill group: the invention science and
-#: encryption skills (verified against the 2026 SDE). Production prerequisites
-#: such as Capital Ship Construction (group 268) are not science skills.
-SCIENCE_SKILL_GROUP_ID = 270
-
 NO_CHARACTER_SKILLS = "no corp character has its skills loaded"
 #: Skills are loaded, but only for characters with industry_enabled=False.
 ALL_INVENTORS_EXCLUDED = "every corp character with loaded skills is excluded from industry"
@@ -196,10 +189,6 @@ def invention_probability(base_probability: float, skill_factor: float | None, d
     best inventor and the daily planner's assigned pilot."""
     factor = 1.0 if skill_factor is None else float(skill_factor)
     return min(1.0, float(base_probability) * factor * float(decryptor_multiplier))
-
-
-#: The schema default of industry.invention_probability_floor.
-DEFAULT_INVENTION_PROBABILITY_FLOOR = 0.01
 
 
 def effective_invention_probability(probability: float, floor: float) -> float:

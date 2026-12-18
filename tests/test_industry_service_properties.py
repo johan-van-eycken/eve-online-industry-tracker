@@ -283,8 +283,14 @@ class TestJobInstallCost:
         result = _install_cost(process_value, cost_index, reduction, surcharge)
         assert result["job_cost_before_surcharge"] <= result["base_job_cost"] + 1e-6
 
-    def test_zero_process_value_returns_none(self):
-        assert _install_cost(0.0, 0.05, 0.0, 0.0)["total_job_cost"] is None
+    def test_a_job_value_of_zero_costs_zero(self):
+        """ESI adjusted prices of 0.0 for every material (e.g. Veles: Zero-Point
+        Condensate, Crystalline Isogen-10) give a job value of 0: EVE charges 0."""
+        result = _install_cost(0.0, 0.05, 0.0, 0.04)
+        assert (result["total_job_cost"], result["fee_unknown_reason"]) == (0.0, None)
+
+    def test_a_negative_job_value_is_unknown(self):
+        assert _install_cost(-1.0, 0.05, 0.0, 0.0)["total_job_cost"] is None
 
     def test_none_process_value_returns_none(self):
         assert _install_cost(None, 0.05, 0.0, 0.0)["total_job_cost"] is None

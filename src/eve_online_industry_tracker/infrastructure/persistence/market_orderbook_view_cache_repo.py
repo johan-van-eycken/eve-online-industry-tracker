@@ -8,7 +8,8 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 
 
-_CACHE_VERSION = 1
+# 2: the full station book (1 held only the top orderbook_depth levels).
+_CACHE_VERSION = 2
 
 
 def _normalize_hub(hub: str | None) -> str:

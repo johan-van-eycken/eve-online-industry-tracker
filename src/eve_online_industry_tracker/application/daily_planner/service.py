@@ -52,24 +52,22 @@ from eve_online_industry_tracker.application.daily_planner.shopping_list_builder
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.type_metadata import TypeMetadataResolver
-from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
+from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import (
+    PricingSuggestionService, min_target_margin,
+)
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
-from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import (
     BuildPlanItemModel,
     BuildPlanModel,
 )
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID, MARKET_HUBS, TRITANIUM_TYPE_ID
 
 logger = logging.getLogger(__name__)
 
 
 #: The effect of a failed modifier read on the score, in its reason text.
 _SCORED_WITHOUT_IT = "scored without it"
-
-#: The Forge and Jita IV - Moon 4 - Caldari Navy Assembly Plant: the buy books the plan sells into.
-_JITA_REGION_ID = 10000002
-_JITA_4_4 = 60003760
 
 
 def _db_read_unavailable(label: str, exc: BaseException, effect: str) -> str:
@@ -297,28 +295,6 @@ class _ComputeStep:
         return False
 
 
-def _positive_price(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
-
-
-def _has_depth_price(entry: Any) -> bool:
-    """Whether a market-depth entry carries a usable (> 0) vwap_5d or
-    spot_sell_price; 0 or a negative value is no price."""
-    return entry is not None and (
-        _positive_price(_get_attr(entry, "vwap_5d")) or _positive_price(_get_attr(entry, "spot_sell_price"))
-    )
-
-
-def _merge_price_sources(market_depth: dict[int, Any], hub_prices: dict[int, Any]) -> dict[int, Any]:
-    """Market depth wins; a hub price fills a type depth lacks or holds
-    without any price."""
-    merged = dict(hub_prices)
-    for type_id, entry in market_depth.items():
-        if _has_depth_price(entry) or type_id not in merged:
-            merged[type_id] = entry
-    return merged
-
-
 class DailyPlannerService:
     """Orchestrate plan computation (Phases 1–9) in a background thread."""
 
@@ -332,6 +308,7 @@ class DailyPlannerService:
         repo: Any,
         admin_settings: Any,
         session_provider: Any,
+        state: Any = None,
     ) -> None:
         self._industry = industry_service
         self._corporations = corporations_service
@@ -341,6 +318,7 @@ class DailyPlannerService:
         self._repo = repo
         self._admin = admin_settings
         self._session_provider = session_provider
+        self._state = state  # the app state: the sale stock's Market Orders cost chain reads its ESI and settings
 
         # Thread-safe status tracking (no AppState dependency)
         self._lock = threading.Lock()
@@ -829,24 +807,20 @@ class DailyPlannerService:
                 overview_rows, extra_blueprint_type_ids=bpo_assets_by_type_id.keys()
             )
 
-        # The market-depth table holds the plan's product types only, so every
-        # other type the shopping list can buy (materials, components,
-        # datacores, decryptors) gets its own hub price, or the list would skip
-        # it as unpriced.
-        with _ComputeStep(self, "reading material prices"):
-            material_prices = self._get_material_prices(
-                overview_rows, blueprint_data, market_depth, hub,
-            )
-        # The ONE price source of phase 5 (build vs buy, BPO analysis) and
-        # phase 7 (shopping list). Prices only: market_depth_cache itself stays
-        # the raw depth rows for scoring, velocity, the snapshot hash and
-        # freshness, which read its other fields.
-        price_map = _merge_price_sources(market_depth, material_prices)
-        # Decide on what the buy actions pay: the overview's material prices can come from another
-        # source (plan 69). The variant rows are the same dicts, so they are re-priced too.
+        # The Jita 4-4 sell book of every type the plan can buy (materials,
+        # components, datacores, decryptors): the ONE material price source of
+        # phase 5 (build vs buy), 6 (the wallet charge walks one shared copy)
+        # and 7 (shopping list). market_depth_cache stays the raw depth rows
+        # for scoring, velocity, the BPO price, the snapshot hash and freshness.
+        with _ComputeStep(self, "reading material sell books"):
+            buyable = self._buyable_type_ids(overview_rows, blueprint_data)
+            material_books = self._market_pricing.sell_books(sorted(buyable)) if buyable else {}
+        # A check: the overview walks the same books per row, so the change is near 0
+        # (these are fresher). The variant rows are the same dicts, so they are re-priced too.
         with _ComputeStep(self, "re-pricing materials at the planner's prices"):
-            reprice_at_planner_prices(all_overview_rows, price_map, can_sub_build=self._corp_bpo_free(
-                bpo_assets_by_type_id, busy_item_ids, top_level_type_ids=set(type_ids)))
+            reprice_at_planner_prices(all_overview_rows, material_books, can_sub_build=self._corp_bpo_free(
+                bpo_assets_by_type_id, busy_item_ids, top_level_type_ids=set(type_ids),
+                bpc_assets_by_type_id=bpc_assets_by_type_id, blueprint_data=blueprint_data))
             input_rows = [PlannerInputRow.from_overview(row, meta_groups=self._meta_resolver) for row in overview_rows]
 
         buy_ledger, sales_tax_by_type = self._collect_buy_exit(input_rows, sell_velocities)
@@ -871,8 +845,7 @@ class DailyPlannerService:
             "sell_velocities": sell_velocities,
             "sell_velocity_unavailable": sell_velocity_unavailable,
             "market_depth_cache": market_depth,
-            "material_prices": material_prices,
-            "price_map": price_map,
+            "material_books": material_books,
             "margin_correlations": margin_correlations,
             "invention_success_rates": invention_rates,
             "trit_trend_7d": trit_trend_7d,
@@ -911,15 +884,17 @@ class DailyPlannerService:
             )
         ledger = BuyBookLedger(books, unknown)
         draw_sale_stock(ledger, stock, sales_tax_by_type,
-                        min_target_fraction=min_target_margin(getattr(self._market_pricing, "_state", None)))
+                        min_margin_pct=min_target_margin(getattr(self._market_pricing, "_state", None)) * 100)
         return ledger, sales_tax_by_type
 
     def _get_sale_stock(self) -> list[Any]:
-        """No error handler: without the sale stock the jobs would be handed its share of the buy books."""
+        """No error handler: without the sale stock the jobs would be handed its share of the buy books.
+        Its cost is the Market Orders chain: the same ledger FIFO, read once per owner."""
         session = self._session_provider.app_session()
+        pricing = PricingSuggestionService(state=self._state, sessions=self._session_provider)
         try:
             names = container_names(str(_adm(self._admin, "sale_stock_containers")))
-            return sale_stock(session, names, now=_now())
+            return sale_stock(session, names, now=_now(), fifo=pricing._fifo_unit_costs)
         finally:
             session.close()
 
@@ -931,9 +906,9 @@ class DailyPlannerService:
             return {}, {}
         if getattr(getattr(self._market_pricing, "_state", None), "esi_service", None) is None:
             return {}, {t: "ESI unavailable" for t in type_ids}
-        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy")
+        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=JITA_REGION_ID, side="buy")
         failed = self._market_pricing._order_book_unavailable_reasons(
-            type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy", books=raw,
+            type_ids=type_ids, region_id=JITA_REGION_ID, side="buy", books=raw,
         )
         own = self._own_buy_order_ids()
         books: dict[int, list[tuple[float, int, int]]] = {}
@@ -943,7 +918,7 @@ class DailyPlannerService:
             levels = []
             for order in reversed(raw.get(type_id) or []):  # ESI sorts ascending
                 price, volume = readable_number(order.get("price")), readable_int(order.get("volume_remain"))
-                if (readable_int(order.get("location_id")) != _JITA_4_4 or order.get("order_id") in own
+                if (readable_int(order.get("location_id")) != JITA_4_4_STATION_ID or order.get("order_id") in own
                         or price is None or price <= 0 or not volume or volume <= 0):
                     continue
                 levels.append((price, volume, readable_int(order.get("min_volume")) or 1))
@@ -1138,7 +1113,7 @@ class DailyPlannerService:
             characters_service=self._characters, industry_jobs=phase1["industry_jobs"],
             budget=phase1["wallet_budget"], admin_settings=self._admin,
             corp_material_stock=phase1["corp_material_stock"],
-            price_map=phase1.get("price_map", phase1["market_depth_cache"]),
+            material_books=phase1.get("material_books", {}),
         )
         return self._chain_planner.plan_chain(
             top_level_decisions=top_level_decisions,
@@ -1157,8 +1132,8 @@ class DailyPlannerService:
             industry_jobs=phase1["industry_jobs"],
             characters_service=self._characters,
             admin_settings=self._admin,
-            # The invent action prices a weaker pilot's extra inputs with it.
-            price_map=phase1.get("price_map", phase1["market_depth_cache"]),
+            # Every purchase takes from one shared copy; the invent action prices inputs on it.
+            material_books=phase1.get("material_books", {}),
             # The SDE skills each job's activity requires: a job goes only to
             # a pilot who has them.
             blueprint_data=phase1["blueprint_data"],
@@ -1173,7 +1148,18 @@ class DailyPlannerService:
                 "min_invented": int(_adm(self._admin, "planner_min_invented_bpc_stock")),
                 "idle_copy_target": int(_adm(self._admin, "planner_idle_copy_target")),
             },
+            # Leftover manufacturing slots keep one batch of their components in stock.
+            regular_products=self._regular_products(),
         )
+
+    def _regular_products(self) -> set[int]:
+        """The products with a top-level build in at least min_plans of the
+        last window_plans plans; empty when min_plans is 0 (or unset)."""
+        min_plans = int(_adm(self._admin, "planner_component_stock_min_plans") or 0)
+        if min_plans <= 0:
+            return set()
+        window = int(_adm(self._admin, "planner_component_stock_window_plans") or 0)
+        return {t for t, n in self._repo.manufacture_plan_counts(window).items() if n >= min_plans}
 
     def _phase_7_shopping(
         self,
@@ -1184,12 +1170,13 @@ class DailyPlannerService:
         return self._shopping_list_builder.build(
             assigned_actions=assigned_actions,
             corp_assets=phase1["corp_assets"],
-            # Phase 1's merged price map (market depth first, hub prices for
-            # the rest), the same source phase 5 priced build vs buy with.
-            market_depth_cache=phase1.get("price_map", phase1["market_depth_cache"]),
+            # Phase 1's sell books, the same source phase 5 priced build vs buy with.
+            material_books=phase1.get("material_books", {}),
             admin_settings=self._admin,
             blueprint_data=phase1["blueprint_data"],
             meta_resolver=self._meta_resolver,
+            # What the wallet charge bought: the lines cost its spend.
+            ledger=getattr(self._character_assigner, "material_ledger", None),
         )
 
     def _phase_8_actions(
@@ -1433,7 +1420,7 @@ class DailyPlannerService:
         the compute, not read as "no stock"."""
         character_ids, corporation_ids = self._known_owner_ids()
         hub = str(_adm(self._admin, "planner_market_hub"))
-        station_id = MarketPricingService._MARKET_HUBS[hub]["station_id"]
+        station_id = MARKET_HUBS[hub]["station_id"]
         session = self._session_provider.app_session()
         try:
             from eve_online_industry_tracker.infrastructure.models import CharacterAssetsModel, CorporationAssetsModel
@@ -1569,8 +1556,8 @@ class DailyPlannerService:
             try:
                 cutoff = (_now() - timedelta(days=14)).date().isoformat()
                 rows = session.query(MarketHistoryModel).filter(
-                    MarketHistoryModel.type_id == 34,
-                    MarketHistoryModel.region_id == 10000002,
+                    MarketHistoryModel.type_id == TRITANIUM_TYPE_ID,
+                    MarketHistoryModel.region_id == JITA_REGION_ID,
                     MarketHistoryModel.date >= cutoff,
                 ).order_by(MarketHistoryModel.date.desc()).limit(14).all()
             finally:
@@ -1634,15 +1621,12 @@ class DailyPlannerService:
         finally:
             sde_session.close()
 
-    def _get_material_prices(
-        self,
+    @staticmethod
+    def _buyable_type_ids(
         overview_rows: list[dict[str, Any]],
         blueprint_data: dict[int, dict[str, Any]],
-        market_depth: dict[int, Any],
-        hub: str,
-    ) -> dict[int, dict[str, Any]]:
-        """{type_id: {"spot_sell_price": hub price}} for every type the
-        shopping list can buy that market depth does not price:
+    ) -> set[int]:
+        """Every type the shopping list can buy:
 
         - the SDE manufacturing materials of every blueprint in
           blueprint_data (the overview blueprints and the owned BPOs, so
@@ -1651,11 +1635,7 @@ class DailyPlannerService:
           (manufacturing_job.invention_decryptor) and every row's expected
           invention inputs (manufacturing_job.expected_invention_materials);
         - each overview row's producer batch materials (the manufacture
-          action's materials).
-
-        A depth entry with neither vwap_5d nor spot_sell_price counts as
-        absent. A type without a hub price is left out, so the shopping list
-        still warns that it is unpriced."""
+          action's materials)."""
         type_ids: set[int] = set()
         for data in blueprint_data.values():
             for activity in ("manufacturing", "invention"):
@@ -1670,8 +1650,7 @@ class DailyPlannerService:
             if decryptor is not None:
                 type_ids.add(decryptor[0])
             # Every invention input the row's invent action buys (datacores,
-            # decryptor): the market depth table holds none of them, and a
-            # source blueprint whose BPO is not owned is not in blueprint_data.
+            # decryptor): a source blueprint whose BPO is not owned is not in blueprint_data.
             # Nested sub-builds' inputs and the later-batch plan's too: material_reprice re-prices them all.
             mj = orow.get_manufacturing_job(row)
             plan = orow.get_invention_bpc_plan(row) or {}
@@ -1685,30 +1664,34 @@ class DailyPlannerService:
                 for leaf in (child.get("leaf_materials") or []) if isinstance(child, dict) else []:
                     if isinstance(leaf, dict) and int(leaf.get("type_id") or 0) > 0:
                         type_ids.add(int(leaf["type_id"]))
-        missing = sorted(t for t in type_ids if not _has_depth_price(market_depth.get(t)))
-        if not missing:
-            return {}
-        prices = self._market_pricing.get_type_price_map(type_ids=missing, hub=hub, side="sell")
-        out: dict[int, dict[str, Any]] = {}
-        for type_id in missing:
-            unit_price = (prices.get(type_id) or {}).get("unit_price")
-            if isinstance(unit_price, (int, float)) and unit_price > 0:
-                out[type_id] = {"spot_sell_price": float(unit_price)}
-        return out
+        return type_ids
 
     @staticmethod
     def _corp_bpo_free(
         bpo_assets_by_type_id: dict[int, list], busy_item_ids: set[int], *, top_level_type_ids: set[int],
-    ) -> Callable[[int, int], bool]:
-        """Whether the planner can sub-build a component on a blueprint: a corp BPO of it in no running job
-        (ChainPlanner sub-builds only on corp BPOs), and the component is no overview row of its own
-        (ChainPlanner never sub-builds a top-level build; today's builds are not known yet, so any row
-        counts). A BPO claimed later today for research or a copy is not known yet either."""
-        def free(blueprint_type_id: int, component_type_id: int) -> bool:
+        bpc_assets_by_type_id: dict[int, list] | None = None, blueprint_data: dict[int, Any] | None = None,
+    ) -> Callable[[int, int, int], bool]:
+        """Whether the planner can sub-build `quantity` of a component on a blueprint: a corp BPO of it in
+        no running job, else free corp BPCs whose runs x output per run cover the quantity (ChainPlanner
+        sub-builds only on corp blueprints, BPOs first; an unknown output per run counts as no cover), and
+        the component is no overview row of its own (ChainPlanner never sub-builds a top-level build;
+        today's builds are not known yet, so any row counts). A blueprint claimed later today for research,
+        a copy or invention is not known yet either."""
+        def _free(assets: list) -> list:
+            return [a for a in assets or [] if owner_character_id(a) is None
+                    and int(_get_attr(a, "item_id") or 0) not in busy_item_ids]
+
+        def free(blueprint_type_id: int, component_type_id: int, quantity: int) -> bool:
             if int(component_type_id) in top_level_type_ids:
                 return False
-            return any(owner_character_id(a) is None and int(_get_attr(a, "item_id") or 0) not in busy_item_ids
-                       for a in bpo_assets_by_type_id.get(int(blueprint_type_id)) or [])
+            if _free(bpo_assets_by_type_id.get(int(blueprint_type_id))):
+                return True
+            products = (((blueprint_data or {}).get(int(blueprint_type_id)) or {}).get("manufacturing") or {}).get("products")
+            per_run = next((int(p.get("quantity") or 0) for p in products or []
+                            if isinstance(p, dict) and int(p.get("type_id") or 0) == int(component_type_id)), 0)
+            runs = sum(int(_get_attr(a, "blueprint_runs") or 0)
+                       for a in _free((bpc_assets_by_type_id or {}).get(int(blueprint_type_id))))
+            return per_run > 0 and runs * per_run >= int(quantity)
         return free
 
     def _blueprint_copy_flags(self, item_ids: set[int]) -> dict[int, bool]:

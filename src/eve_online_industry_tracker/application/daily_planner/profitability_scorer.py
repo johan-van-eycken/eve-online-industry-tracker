@@ -8,6 +8,7 @@ import logging
 from functools import partial
 from typing import Any
 
+from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (
     BuyBookLedger,
     ExitSplit,
@@ -17,6 +18,7 @@ from eve_online_industry_tracker.application.daily_planner.input_row import Plan
 from eve_online_industry_tracker.application.daily_planner.learning_weights import read_weight
 from eve_online_industry_tracker.application.daily_planner.models import PipelineState, ScoredItem
 from eve_online_industry_tracker.application.industry import overview_row as orow
+from eve_online_industry_tracker.application.market_pricing.price_policy import product_sell_price
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -248,7 +250,7 @@ def _split_over_exits(
     if split.buy_units:
         proceeds = split.buy_net + split.sell_units * sell_unit_net
         out["profit"] = proceeds - total_cost
-        out["margin_pct"] = (proceeds - total_cost) / proceeds * 100.0
+        out["margin_pct"] = market_fees.margin(proceeds, total_cost) * 100.0
     return out
 
 
@@ -283,10 +285,8 @@ def _depth_price(market_depth: Any | None, key: str) -> float | None:
 
 
 def _sell_price(market_depth: Any | None) -> float | None:
-    """What a batch sells at: the lower of the recent trade price (vwap_5d)
-    and the cheapest sell order without our own (spot_sell_price), either
-    when the other is unknown. The trade average alone missed a market
-    undercut below our cost (Mobile Large Warp Disruptor I, 2026-11-23)."""
-    prices = [p for p in (_depth_price(market_depth, "vwap_5d"), _depth_price(market_depth, "spot_sell_price"))
-              if p is not None]
-    return min(prices) if prices else None
+    """What a batch sells at: product_sell_price of the recent trade price
+    (vwap_5d) and the cheapest Jita 4-4 competitor ask (spot_sell_price). The
+    trade average alone missed a market undercut below our cost (Mobile Large
+    Warp Disruptor I, 2026-11-23)."""
+    return product_sell_price(_depth_price(market_depth, "vwap_5d"), _depth_price(market_depth, "spot_sell_price"))[0]

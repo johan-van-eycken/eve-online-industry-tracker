@@ -16,6 +16,7 @@ from eve_online_industry_tracker.application.daily_planner.chain_planner import 
 from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 COPIER = A.COPIER_ID   # one manufacturing slot, two research slots
 
@@ -32,7 +33,7 @@ def _built_t1():
 
 
 def _assign(plan, chars, stock, jobs=(), admin=None, blueprint_data=BLUEPRINTS):
-    return CharacterAssigner().assign(plan, list(jobs), _Chars(chars), admin or A._Admin(), dict(A.PRICES),
+    return CharacterAssigner().assign(plan, list(jobs), _Chars(chars), admin or A._Admin(), flat_books(A.PRICES),
                                       blueprint_data=blueprint_data, blueprint_stock=stock)
 
 
@@ -54,7 +55,7 @@ def _copies_with(n_bpos):
     bpcs = {998: [L._bpc(701, 998, 10)]}
     plan = L._planner().plan_chain([_built_t1()], {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": bpcs,
-        "blueprint_data": L.BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": L.BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
     actions = _assign(plan, [A._copier()], _stock(bpos, bpcs))
     assert [a.action_type for a in actions if a.action_type == "manufacture"] == ["manufacture"]
@@ -137,7 +138,7 @@ def test_no_idle_pass_without_free_research_slots():
     bpos = {998: [L._bpo(i, 998) for i in (77, 78, 79)]}
     plan = L._planner().plan_chain([_built_t1()], {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": {},
-        "blueprint_data": L.BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": L.BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
     actions = _assign(plan, [A._copier()], _stock(bpos), jobs=_research_busy(COPIER, 2))
     assert [a for a in actions if a.action_type == "copy"] == []
@@ -162,7 +163,7 @@ def _money_run(balance, *, cap_pct=None, jobs=()):
     from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
     plan, decision = _research_plan(200)
     actions = CharacterAssigner().assign(
-        plan, list(jobs), _Chars([_researcher()]), _MoneyAdmin(cap_pct), {34: {"vwap_5d": 1.0}},
+        plan, list(jobs), _Chars([_researcher()]), _MoneyAdmin(cap_pct), flat_books({34: {"vwap_5d": 1.0}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=balance, reserve_pct=0))
     return decision, [a.action_type for a in actions]
 

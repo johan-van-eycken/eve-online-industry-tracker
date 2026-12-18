@@ -16,6 +16,7 @@ Priority rules, among the qualifying pilots:
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import math
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta
 from collections.abc import Callable
 from typing import Any
 
+from eve_online_industry_tracker.infrastructure.sde.blueprints import reduced_batch_quantity
 from eve_online_industry_tracker.application.daily_planner.values import attr as _job_attr, utc_now as _now
 from eve_online_industry_tracker.application.daily_planner.assigned_invention import (
     assigned_invention,
@@ -31,6 +33,7 @@ from eve_online_industry_tracker.application.daily_planner.assigned_invention im
     invention_probability_floor,
 )
 from eve_online_industry_tracker.application.daily_planner import blueprint_stock as _stock
+from eve_online_industry_tracker.application.daily_planner import component_stock
 from eve_online_industry_tracker.application.daily_planner import research_first
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import BlueprintLedger
 from eve_online_industry_tracker.application.daily_planner.chain_planner import (
@@ -57,7 +60,9 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction, ItemDecision
 from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import (
     action_material_needs,
-    price_map_unit_price,
+    book_cost,
+    build_invention_source_index,
+    invention_input_needs,
 )
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import (
     StockLedger,
@@ -66,6 +71,7 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.research_time import research_skill_time_multiplier
+from eve_online_industry_tracker.application.market_pricing.price_policy import MaterialBookLedger
 # The slot model and skill readers are shared with the producer's parallel
 # invention lanes, so both count the same slots.
 from eve_online_industry_tracker.application.industry.character_slots import (
@@ -128,18 +134,21 @@ class CharacterAssigner:
         industry_jobs: list[Any],            # active corp + character industry jobs
         characters_service: Any,             # CharactersService
         admin_settings: Any,
-        price_map: dict[int, Any] | None = None,
+        material_books: dict[int, Any] | None = None,
         *,
         blueprint_data: Any,
         # shortcut: None = unlimited for the 57 existing test calls; the service always passes a budget
         budget: WalletBudget | None = None,
         corp_material_stock: dict[int, int] | None = None,
         blueprint_stock: dict[str, Any] | None = None,
+        regular_products: set[int] | None = None,
     ) -> list[AssignedAction]:
         """Return list of AssignedAction for all planned jobs.
 
-        price_map: phase 1's merged price map, the market price of the extra
-        invention inputs a weaker assigned inventor needs.
+        material_books: phase 1's Jita 4-4 sell books. Every purchase of the
+        run takes from one shared copy (_BuildCharger.books, after the run
+        material_ledger) in the order the wallet is charged; pricing without
+        buying (ranking, invention inputs) walks the untouched books.
         blueprint_data: phase 1's SDE blueprint map
         (get_blueprint_manufacturing_data): the skills each job's activity
         requires (_SkillGate). Required: no caller may skip the check.
@@ -148,10 +157,15 @@ class CharacterAssigner:
         (consumed in assignment order), its runs cut to what is affordable
         (_BuildCharger).
         blueprint_stock: phase 1's blueprint indexes and the two stock
-        minimums, for the stock pass (_stock_pass); None skips it."""
+        minimums, for the stock pass (_stock_pass); None skips it.
+        regular_products: the products built often enough to keep one batch
+        of their components in corp stock (ChainPlan.plan_stock_sub_builds),
+        on the manufacturing slots the ahead pass leaves; None or empty skips it."""
         now = _now()
         self.free_slots_after = {}
         self.slot_order = None
+        self.material_ledger = None
+        self._charger = None
         self.science_drops = []
         self._stock_drops: list[dict[str, Any]] = []
 
@@ -200,7 +214,7 @@ class CharacterAssigner:
         self._min_margin_pct = float(
             schema_default("daily_planner", "planner_min_margin_pct") if min_margin is None else min_margin)
 
-        cash = _cash_of(budget, corp_material_stock, price_map)
+        cash = _cash_of(budget, corp_material_stock, material_books)
 
         def value(d: ItemDecision, prior_jobs: int = 0) -> float:
             runs = self._job_runs(d)
@@ -226,7 +240,7 @@ class CharacterAssigner:
         }
         sub_components = [d for d in build_decisions if d.is_sub_component]
         charger = None if budget is None else _BuildCharger(
-            self, budget, StockLedger(corp_material_stock or {}), price_map or {}, blueprint_data,
+            self, budget, StockLedger(corp_material_stock or {}), material_books or {}, blueprint_data,
             sub_components, char_slots, characters, skill_gate,
         )
         # None (no settings store): no cap. The app's settings always carry one (default 25%).
@@ -236,6 +250,8 @@ class CharacterAssigner:
         if charger is not None:
             charger.swap_bpc = getattr(chain_plan, "swap_to_fitting_bpc", None)
             charger.max_sell_days = max_sell_days
+            # The shopping list costs its lines from it (phase 7).
+            self.material_ledger, self._charger = charger.books, charger
 
         resize = getattr(chain_plan, "resize_sub_components", None)
         # Research-first parents that got no research slot and build from
@@ -252,10 +268,10 @@ class CharacterAssigner:
         # The rows that got a research / copy / invent action (the fill pass skips them).
         with_science: set[int] = set()
 
-        def _candidates() -> list[tuple[ItemDecision, str, float | None]]:
+        def _candidates(fits: Callable[[float | None], bool] | None = None) -> list[tuple[ItemDecision, str, float | None]]:
             return self._science_candidates(
                 top_level, char_slots, characters, skill_gate, bpc_pool,
-                probability_floor=probability_floor, price_map=price_map or {},
+                probability_floor=probability_floor, material_books=material_books or {}, fits=fits,
             )
 
         if budget is not None:
@@ -264,12 +280,16 @@ class CharacterAssigner:
             # Greedy in rank order: a job the wallet cannot pay reserves nothing.
             # Its own name: `slots` (manufacturing) is read by value() and _with_extras.
             science_slots = sum(int(s.get("free_research", 0)) for s in char_slots.values())
-            total, taken = 0.0, 0
-            for _d, _kind, cost in _candidates():
-                if taken >= science_slots:
-                    break
-                if cost is not None and total + cost <= budget.available:
-                    total, taken = total + cost, taken + 1
+            reserved: list[float] = []
+
+            def _fits(cost: float | None) -> bool:
+                if len(reserved) >= science_slots or cost is None or sum(reserved) + cost > budget.available:
+                    return False
+                reserved.append(cost)
+                return True
+
+            _candidates(_fits)
+            total = sum(reserved)
             # At least planner_science_budget_pct of the budget stays for science
             # (copies, research, invention), so the builds cannot take it all
             # (plan 41: 2.69B of 2.73B built, 8 science slots idle on "wallet").
@@ -286,7 +306,7 @@ class CharacterAssigner:
                 characters=characters,
                 now=now,
                 probability_floor=probability_floor,
-                price_map=price_map or {},
+                material_books=material_books or {},
                 fell_back=fell_back,
                 can_resize=callable(resize),
                 bpc_pool=bpc_pool,
@@ -300,82 +320,18 @@ class CharacterAssigner:
         # Extra (parallel) jobs of a product: {id(decision): lane}, see _parallel_step.
         claim_parallel = getattr(chain_plan, "claim_parallel_blueprint", None)
         lanes: dict[int, dict[str, Any] | None] = {}
-        for pass_decisions in (top_level, None):
-            if pass_decisions is None:
-                # Blueprints claimed for a job that
-                # got no action go back; rows not built for them are planned
-                # again, before any sub-component takes a slot.
-                replan = getattr(chain_plan, "replan_released", None)
-                undo = getattr(chain_plan, "undo_replan", None)
-                tried: set[int] = set()
-                for _pass in range(MAX_REPLAN_PASSES if callable(replan) else 0):
-                    release, used_by = _unused_claims(top_level, emitted, bpc_pool)
-                    eligible = {int(d.type_id) for d in top_level if not emitted.get(id(d)) and id(d) not in tried}
-                    revived = replan(release, used_by, eligible)
-                    if not revived:
-                        break
-                    for decision in revived:
-                        tried.add(id(decision))
-                        actions = _assign_one(decision)
-                        if not actions and callable(undo):
-                            # Still nothing to do today: back to its
-                            # not-built plan, saying why.
-                            undo(decision, _replan_cause(decision, char_slots))
-                            bpc_pool["releases"] = [e for e in bpc_pool.get("releases") or [] if e[0] is not decision]
-                            continue
-                        logger.info("CharacterAssigner: type_id=%s re-planned after a blueprint release", decision.type_id)
-                        emitted[id(decision)] = actions
-                        assigned_actions.extend(actions)
-                else:
-                    if callable(replan):
-                        # The last pass may have undone a re-plan: reword
-                        # the rows still not built from the final ledger,
-                        # once the BPCs rows took from the pool are booked,
-                        # so a taken BPC is not called free.
-                        _release, used_by = _unused_claims(top_level, emitted, bpc_pool)
-                        replan({}, used_by, set())
-                # A parent with no manufacture action
-                # (owner binding, no slot) gets no sub-builds either: a
-                # component's quantity is its parents' need.
-                # Every parent with sub-manufacture requests (the plan's
-                # requests_by_parent), not only those a current sub decision
-                # names: a later re-size would otherwise revive the
-                # sub-builds of a parent not built today.
-                requesters = {
-                    int(p) for d in sub_components for p in d.overview_row.get("requested_by_type_ids") or []
-                } | {int(p) for p in getattr(chain_plan, "sub_request_parent_type_ids", None) or ()}
-                no_build = {
-                    int(d.type_id) for d in top_level
-                    if d.decision == "build" and int(d.type_id) in requesters
-                    and not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
-                }
-                scale = charger.scale if charger is not None else {}
-                if (fell_back or no_build or scale) and callable(resize):
-                    # Their components were sized for the research-first
-                    # batch, or the whole batch of a parent cut to the
-                    # wallet: re-plan them for the batch actually built,
-                    # before any sub-component takes a slot.
-                    resized = (
-                        resize(set(fell_back), dropped=no_build, scale=scale) if scale
-                        else resize(set(fell_back), dropped=no_build) if no_build else resize(set(fell_back))
-                    )
-                    sub_components = [d for d in resized if d.decision in ("build", "pause")]
-                    if charger is not None:
-                        charger.carry_reservations(sub_components)
-                    rebuild = getattr(chain_plan, "rebuild_decisions", None)
-                    # One ItemDecision per type_id: the planner's own merge.
-                    chain_plan.decisions[:] = rebuild(resized) if callable(rebuild) else [
-                        *(d for d in chain_plan.decisions if not d.is_sub_component), *sub_components,
-                    ]
-                    logger.info(
-                        "CharacterAssigner: re-sized the sub-components for type_id(s) %s (built from "
-                        "their kept BPO row), scaled those of %s (cut to the wallet or market) and "
-                        "dropped those of %s (no manufacture today)",
-                        sorted(fell_back), sorted(scale), sorted(no_build),
-                    )
-                pass_decisions = sub_components
-            for decision, extra in (_with_extras(top_level, slots, self._job_runs, self._job_value) if pass_decisions is top_level
-                                    else ((d, False) for d in pass_decisions)):
+        # Held back: build rows under this return on capital per day get cash
+        # and slots after build-ahead and component stock (0 turns it off).
+        threshold = float(_adm(admin_settings, "planner_component_priority_return") or 0.0)
+        low = [
+            d for d in top_level
+            if threshold > 0 and d.decision == "build" and d.capital_return_per_day is not None
+            and 100 * d.capital_return_per_day < threshold
+        ]
+        high = [d for d in top_level if all(d is not h for h in low)]
+
+        def _first_jobs(segment: list[ItemDecision]) -> None:
+            for decision, extra in _with_extras(segment, slots, self._job_runs, self._job_value):
                 if extra:
                     if callable(claim_parallel):
                         job = self._parallel_step(
@@ -386,34 +342,175 @@ class CharacterAssigner:
                             assigned_actions.append(job)
                     continue
                 actions = _assign_one(decision)
-                if pass_decisions is top_level:
-                    emitted[id(decision)] = actions
+                emitted[id(decision)] = actions
                 # Slots are consumed inside _assign_decision, as each action is
                 # created -- two research actions on one item must not share a slot.
                 assigned_actions.extend(actions)
 
-        # Leftover pass: manufacturing slots still free after every row (a
-        # first job that failed, an extra job without a blueprint) go to more
-        # jobs of the top-level products, best per slot-day first.
-        if callable(claim_parallel):
-            for decision in top_level:
-                while (job := self._parallel_step(
-                    lanes, decision, emitted, claim_parallel, char_slots, characters, skill_gate,
-                    bpc_pool, charger,
-                )) is not None:
-                    assigned_actions.append(job)
+        def _leftover(rows: list[ItemDecision]) -> None:
+            # Manufacturing slots still free after every row (a first job
+            # that failed, an extra job without a blueprint) go to more jobs
+            # of the top-level products, best per slot-day first.
+            if callable(claim_parallel):
+                for decision in rows:
+                    while (job := self._parallel_step(
+                        lanes, decision, emitted, claim_parallel, char_slots, characters, skill_gate,
+                        bpc_pool, charger,
+                    )) is not None:
+                        assigned_actions.append(job)
+
+        def _ahead_and_stock(held_back: list[ItemDecision]) -> list[AssignedAction]:
+            """Ahead pass: free manufacturing slots build the components of
+            the next batch of today's parents. Then the component stock pass:
+            one batch of the regular products' components. Every current
+            sub-build type is busy: a BPO sub-build does not claim the ledger,
+            and a held-back parent's sub job still needs its BPO. Returns the
+            stock actions."""
+            claim = getattr(chain_plan, "claim_sub_blueprint", None)
+            def busy() -> set[int]:
+                return {int(d.type_id) for d in chain_plan.decisions if d.is_sub_component} | {
+                    int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"
+                }
+
+            def free() -> bool:
+                return any(int(s.get("free_mfg", 0)) > 0 for s in char_slots.values())
+
+            ahead = getattr(chain_plan, "plan_ahead_sub_builds", None)
+            if callable(ahead) and free():
+                built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
+                for sub in ahead(built, busy()) if built else []:
+                    assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget,
+                                                                  claim))
+            stock_builds = getattr(chain_plan, "plan_stock_sub_builds", None)
+            stock: list[AssignedAction] = []
+            if regular_products and callable(stock_builds) and free():
+                # Held-back rows may still take that stock today.
+                consumed: dict[int, int] = {}
+                for materials in [a.materials for a in assigned_actions if a.action_type == "manufacture"] + [
+                        orow.get_batch_materials(d.overview_row) for d in held_back]:
+                    for t, q in (materials or {}).items():
+                        consumed[int(t)] = consumed.get(int(t), 0) + int(q)
+                for sub in component_stock.rank_stock_builds(stock_builds(set(regular_products), consumed, busy())):
+                    stock.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget, claim))
+                assigned_actions.extend(stock)
+            return stock
+
+        stock_actions: list[AssignedAction] = []
+        if low:
+            _first_jobs(high)
+            _leftover(high)
+            stock_actions = _ahead_and_stock(low)
+            _first_jobs(low)
+        else:
+            _first_jobs(top_level)
+
+        # Blueprints claimed for a job that
+        # got no action go back; rows not built for them are planned
+        # again, before any sub-component takes a slot.
+        replan = getattr(chain_plan, "replan_released", None)
+        undo = getattr(chain_plan, "undo_replan", None)
+        tried: set[int] = set()
+        for _pass in range(MAX_REPLAN_PASSES if callable(replan) else 0):
+            release, used_by = _unused_claims(top_level, emitted, bpc_pool)
+            eligible = {int(d.type_id) for d in top_level if not emitted.get(id(d)) and id(d) not in tried}
+            revived = replan(release, used_by, eligible)
+            if not revived:
+                break
+            for decision in revived:
+                tried.add(id(decision))
+                actions = _assign_one(decision)
+                if not actions and callable(undo):
+                    # Still nothing to do today: back to its
+                    # not-built plan, saying why.
+                    undo(decision, _replan_cause(decision, char_slots))
+                    bpc_pool["releases"] = [e for e in bpc_pool.get("releases") or [] if e[0] is not decision]
+                    continue
+                logger.info("CharacterAssigner: type_id=%s re-planned after a blueprint release", decision.type_id)
+                emitted[id(decision)] = actions
+                assigned_actions.extend(actions)
+        else:
+            if callable(replan):
+                # The last pass may have undone a re-plan: reword
+                # the rows still not built from the final ledger,
+                # once the BPCs rows took from the pool are booked,
+                # so a taken BPC is not called free.
+                _release, used_by = _unused_claims(top_level, emitted, bpc_pool)
+                replan({}, used_by, set())
+        # A parent with no manufacture action
+        # (owner binding, no slot) gets no sub-builds either: a
+        # component's quantity is its parents' need.
+        # Every parent with sub-manufacture requests (the plan's
+        # requests_by_parent), not only those a current sub decision
+        # names: a later re-size would otherwise revive the
+        # sub-builds of a parent not built today.
+        requesters = {
+            int(p) for d in sub_components for p in d.overview_row.get("requested_by_type_ids") or []
+        } | {int(p) for p in getattr(chain_plan, "sub_request_parent_type_ids", None) or ()}
+        no_build = {
+            int(d.type_id) for d in top_level
+            if d.decision == "build" and int(d.type_id) in requesters
+            and not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
+        }
+        scale = charger.scale if charger is not None else {}
+        if (fell_back or no_build or scale) and callable(resize):
+            # Their components were sized for the research-first
+            # batch, or the whole batch of a parent cut to the
+            # wallet: re-plan them for the batch actually built,
+            # before any sub-component takes a slot.
+            resized = (
+                resize(set(fell_back), dropped=no_build, scale=scale) if scale
+                else resize(set(fell_back), dropped=no_build) if no_build else resize(set(fell_back))
+            )
+            sub_components = [d for d in resized if d.decision in ("build", "pause")]
+            if charger is not None:
+                charger.carry_reservations(sub_components)
+            rebuild = getattr(chain_plan, "rebuild_decisions", None)
+            # One ItemDecision per type_id: the planner's own merge.
+            chain_plan.decisions[:] = rebuild(resized) if callable(rebuild) else [
+                *(d for d in chain_plan.decisions if not d.is_sub_component), *sub_components,
+            ]
+            logger.info(
+                "CharacterAssigner: re-sized the sub-components for type_id(s) %s (built from "
+                "their kept BPO row), scaled those of %s (cut to the wallet or market) and "
+                "dropped those of %s (no manufacture today)",
+                sorted(fell_back), sorted(scale), sorted(no_build),
+            )
+        # Held-back split: an ahead or stock job on the BPO of a component the
+        # re-size now sub-builds today gives way (one job per BPO; a BPC one
+        # is booked in the ledger, so no re-size reuses it).
+        today_subs = {int(d.type_id) for d in sub_components if d.decision == "build"}
+        for a in [a for a in assigned_actions if a.for_next_batch and a.blueprint_item_id is None
+                  and int(a.type_id) in today_subs]:
+            logger.info("CharacterAssigner: type_id=%s ahead/stock job dropped: its BPO builds today's need", a.type_id)
+            assigned_actions.remove(a)
+            stock_actions = [s for s in stock_actions if s is not a]
+            self._release_slot(char_slots, a.character_id, a.action_type)
+            if budget is not None:
+                budget.refund((a.estimated_cost_isk or 0.0) + (a.estimated_job_fee_isk or 0.0))
+            if charger is not None:
+                charger.give_back(a)
+        for decision in sub_components:
+            assigned_actions.extend(_assign_one(decision))
+
+        _leftover(top_level)
 
         # A parent whose components are sub-built today waits for them: it
         # starts at the next daily check (ChainPlanner counted that wait).
         _note_waiting_parents(chain_plan.decisions, assigned_actions)
-        # Ahead pass: manufacturing slots still free build the components of
-        # the next batch of today's parents, so that batch need not wait.
-        ahead = getattr(chain_plan, "plan_ahead_sub_builds", None)
-        if callable(ahead) and any(int(s.get("free_mfg", 0)) > 0 for s in char_slots.values()):
-            built = {int(a.type_id) for a in assigned_actions if a.action_type == "manufacture"}
-            busy = {int(a.type_id) for a in assigned_actions if a.action_type == "sub_manufacture"}
-            for sub in ahead(built, busy) if built else []:
-                assigned_actions.extend(self._ahead_sub_build(sub, char_slots, characters, skill_gate, budget))
+        if not low:
+            stock_actions = _ahead_and_stock([])
+        if low and stock_actions:
+            # Only a row the wallet cut, or that got no slot or cash; not one
+            # blocked by its blueprint's owner or by skills.
+            names = ", ".join(dict.fromkeys(a.type_name for a in stock_actions))
+            scale = charger.scale if charger is not None else {}
+            money = charger.money_dropped if charger is not None else set()
+            for d in low:
+                tid = int(d.type_id)
+                if scale.get(tid, 1.0) < 1 or tid in money or (
+                        not any(a.action_type == "manufacture" for a in emitted.get(id(d)) or [])
+                        and _replan_cause(d, char_slots) == "no free manufacturing slot"):
+                    _append_reason(d, f"wallet used for component stock: {names}")
 
         # Fill pass: research slots still free go to the candidates with no
         # science job yet, in rank order.
@@ -424,7 +521,7 @@ class CharacterAssigner:
                 continue
             actions = self._fill_science(
                 decision, kind, top_level, emitted, char_slots, characters, skill_gate, bpc_pool,
-                now=now, probability_floor=probability_floor, price_map=price_map or {}, charger=charger,
+                now=now, probability_floor=probability_floor, material_books=material_books or {}, charger=charger,
             )
             if actions:
                 with_science.add(id(decision))
@@ -436,7 +533,7 @@ class CharacterAssigner:
             assigned_actions.extend(self._stock_pass(
                 chain_plan, industry_jobs, blueprint_stock, assigned_actions, char_slots, characters,
                 skill_gate, bpc_pool, blueprint_data=blueprint_data, budget=budget,
-                probability_floor=probability_floor, price_map=price_map or {}, stock_dropped=stock_dropped,
+                probability_floor=probability_floor, material_books=material_books or {}, stock_dropped=stock_dropped,
             ))
         # Idle science (plan 62): research slots still free copy the BPOs of
         # today's builds up to the idle target, then take slower research.
@@ -445,7 +542,7 @@ class CharacterAssigner:
                 chain_plan, industry_jobs, {**blueprint_stock, "min_bpc": blueprint_stock["idle_copy_target"],
                                             "min_invented": 0, "idle": True},
                 assigned_actions, char_slots, characters, skill_gate, bpc_pool, blueprint_data=blueprint_data,
-                budget=budget, probability_floor=probability_floor, price_map=price_map or {},
+                budget=budget, probability_floor=probability_floor, material_books=material_books or {},
                 stock_dropped=stock_dropped,
             ))
         assigned_actions.extend(self._idle_research(
@@ -475,7 +572,7 @@ class CharacterAssigner:
 
     def plan_order_key(
         self, *, characters_service: Any, industry_jobs: list[Any], budget: WalletBudget | None, admin_settings: Any,
-        corp_material_stock: dict[int, int] | None = None, price_map: dict[int, Any] | None = None,
+        corp_material_stock: dict[int, int] | None = None, material_books: dict[int, Any] | None = None,
     ) -> Any:
         """The slot order's value (_resource_value) for ChainPlanner to book
         blueprints in, so the plan reserves them in the order assign() fills
@@ -489,7 +586,7 @@ class CharacterAssigner:
         max_sell_days = float(_adm(admin_settings, "planner_max_days_to_sell") or schema_default(
             "daily_planner", "planner_max_days_to_sell"))
         money = None if budget is None else budget.available
-        cash = _cash_of(budget, corp_material_stock, price_map)
+        cash = _cash_of(budget, corp_material_stock, material_books)
 
         def key(decision: ItemDecision) -> float:
             batch = orow.get_manufacturing_job(decision.overview_row).get("runs")
@@ -627,14 +724,27 @@ class CharacterAssigner:
     def _science_candidates(
         self, decisions: list[ItemDecision], char_slots: dict[int, dict[str, Any]],
         characters: list[dict[str, Any]], skill_gate: _SkillGate, bpc_pool: dict[str, Any], *,
-        probability_floor: float, price_map: dict[int, Any],
+        probability_floor: float, material_books: dict[int, Any],
+        fits: Callable[[float | None], bool] | None = None,
     ) -> list[tuple[ItemDecision, str, float | None]]:
         """(row, job kind, estimated science_cost) of every science job a
         pilot could run today, in `decisions`' (rank) order: ME / TE research
         the row needs, a copy of its free T1 BPO when it has no T1 BPC, an
         invention from the T1 BPCs it has. A job no pilot has the skills for,
-        or whose blueprint another job took, is no candidate. Nothing is assigned."""
+        or whose blueprint another job took, is no candidate. Nothing is assigned.
+        fits(cost), called per candidate in that order: whether the caller reserves it;
+        only then do its invents' draws carry to the later candidates."""
         out: list[tuple[ItemDecision, str, float | None]] = []
+        # Invents are priced in rank order on one trial stock and book, so jobs that share corp stock
+        # are not each priced as if they had all of it; a candidate not reserved draws nothing.
+        charger = getattr(self, "_charger", None)
+        pricer = charger.trial() if charger is not None else None
+
+        def add(decision: ItemDecision, kind: str, cost: float | None, trial: _BuildCharger | None = None) -> None:
+            nonlocal pricer
+            out.append((decision, kind, cost))
+            if (fits is None or fits(cost)) and trial is not None:
+                pricer = trial
         for decision in decisions:
             if decision.decision != "build":
                 continue
@@ -645,7 +755,7 @@ class CharacterAssigner:
                 ("te_research", "needs_te_research", "research_time", "te_current", "te_research_target"),
             ):
                 if row.get(flag) and bp_type_id is not None and skill_gate.check(bp_type_id, activity)[1] is None:
-                    out.append((decision, kind, _research_fee(row, activity, current, target)[0]))
+                    add(decision, kind, _research_fee(row, activity, current, target)[0])
             t1 = int(row.get("t1_blueprint_type_id") or 0)
             if not row.get("needs_invention") or t1 <= 0:
                 continue
@@ -656,19 +766,21 @@ class CharacterAssigner:
             if bpcs:
                 planned = self._planned_invents(
                     decision, char_slots, characters, bpcs, self._owners(decision, bpc_pool), inv_qualified,
-                    probability_floor=probability_floor, price_map=price_map,
+                    probability_floor=probability_floor, material_books=material_books,
                 )
-                costs = [science_cost(action) for action, _bpc in planned]
-                out.append((decision, "invent", None if not costs or None in costs else sum(costs)))
+                trial = pricer.trial() if pricer is not None else None
+                costs = [science_cost(action) if trial is None else trial.trial_science_cost(action)
+                         for action, _bpc in planned]
+                add(decision, "invent", None if not costs or None in costs else sum(costs), trial)
             elif (
                 row.get("has_t1_bpo") and _row_copy_bpos(row, t1, bpc_pool.get("bpos") or set())
                 and skill_gate.check(t1, "copying")[1] is None
             ):
                 _jobs, needed, _sizes = self._copy_jobs_for(
                     char_slots, characters, row, 0, 1, None,
-                    probability_floor=probability_floor, price_map=price_map, qualified=inv_qualified,
+                    probability_floor=probability_floor, material_books=material_books, qualified=inv_qualified,
                 )
-                out.append((decision, "copy", _times_runs(orow.get_source_copy_fee_per_run(row), needed)))
+                add(decision, "copy", _times_runs(orow.get_source_copy_fee_per_run(row), needed))
         return out
 
     @staticmethod
@@ -678,13 +790,13 @@ class CharacterAssigner:
     def _planned_invents(
         self, decision: ItemDecision, char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]],
         bpcs: list[tuple[Any, int | None, int]], owner_by_item: dict[int, int], qualified: frozenset[int], *,
-        probability_floor: float, price_map: dict[int, Any],
+        probability_floor: float, material_books: dict[int, Any],
     ) -> list[tuple[AssignedAction, tuple[Any, int | None, int]]]:
         """The invent actions the free lanes would run on these T1 BPCs, one
         per BPC, as the build pass sizes them. No slot is taken."""
         row = decision.overview_row
         results, _free = self._invention_results(
-            char_slots, characters, row, probability_floor=probability_floor, price_map=price_map,
+            char_slots, characters, row, probability_floor=probability_floor, material_books=material_books,
             max_lanes=len(bpcs), bpc_owners=[owner_by_item.get(e[1]) if e[1] is not None else None for e in bpcs],
             qualified=qualified,
         )
@@ -705,7 +817,7 @@ class CharacterAssigner:
         self, decision: ItemDecision, kind: str, top_level: list[ItemDecision],
         emitted: dict[int, list[AssignedAction]], char_slots: dict[int, dict[str, Any]],
         characters: list[dict[str, Any]], skill_gate: _SkillGate, bpc_pool: dict[str, Any], *,
-        now: datetime, probability_floor: float, price_map: dict[int, Any], charger: _BuildCharger | None,
+        now: datetime, probability_floor: float, material_books: dict[int, Any], charger: _BuildCharger | None,
     ) -> list[AssignedAction]:
         """One fill-pass candidate's science actions on the free research
         slots, through the build pass's helpers, each charged to the wallet."""
@@ -727,7 +839,7 @@ class CharacterAssigner:
             actions = []
             for action, bpc in self._planned_invents(
                 decision, char_slots, characters, bpcs, owner_by_item, inv_qualified,
-                probability_floor=probability_floor, price_map=price_map,
+                probability_floor=probability_floor, material_books=material_books,
             ):
                 if charger is None or charger.charge_science(decision, action):
                     used_bpcs.add(bpc[0])
@@ -742,7 +854,7 @@ class CharacterAssigner:
         max_runs_per_copy = _max_runs_per_copy(row, decision.type_id)
         jobs, _needed, lane_sizes = self._copy_jobs_for(
             char_slots, characters, row, 0, len(reserved), max_runs_per_copy,
-            probability_floor=probability_floor, price_map=price_map, qualified=inv_qualified,
+            probability_floor=probability_floor, material_books=material_books, qualified=inv_qualified,
         )
         keep = len(reserved) if jobs is None else len(jobs)
         for char_id, _name in reserved[keep:]:
@@ -762,12 +874,14 @@ class CharacterAssigner:
 
     def _ahead_sub_build(
         self, sub: ItemDecision, char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]],
-        skill_gate: "_SkillGate", budget: WalletBudget | None,
+        skill_gate: "_SkillGate", budget: WalletBudget | None, claim: Any = None,
     ) -> list[AssignedAction]:
         """The jobs of a component built ahead (ChainPlan.plan_ahead_sub_builds):
         one per free BPO (no queued jobs), each cut to end before the next
         daily check and charged to the wallet; none when its build time is
-        unknown, no pilot has a slot or the skills, or the wallet is short."""
+        unknown, no pilot has a slot or the skills, or the wallet is short.
+        claim: ChainPlan.claim_sub_blueprint, which books a job's BPC; a BPC
+        someone else holds makes no job."""
         row, type_id = sub.overview_row, int(sub.type_id)
         seconds = row.get("sub_seconds_per_run")
         qualified, blocked = skill_gate.check(orow.get_blueprint_type_id(row), "manufacturing")
@@ -789,11 +903,30 @@ class CharacterAssigner:
             share = runs / int(job["runs"])
             per_run = job["output"] / job["runs"]
             fee = job.get("fee")
-            cost = job["cost"] * share if job.get("cost") is not None else None
+            if job.get("base_materials"):
+                # A cut job is one batch of its own: rounded once for its runs, like the planner's.
+                materials = {t: reduced_batch_quantity(q, runs, job["material_reduction"])
+                             for t, q in job["base_materials"].items()}
+            else:
+                # shortcut: a job without base_materials scales the full job's rounded quantities,
+                # up to 1 unit over per material; upgrade when every job carries base_materials.
+                materials = {t: math.ceil(q * share) for t, q in job["materials"].items()}
+            # After the corp stock, on the run's shared book (peeked here, taken once charged and
+            # claimed); without a charger, the planner's estimate.
+            charger = getattr(self, "_charger", None)
+            cost = (charger.book_purchase(materials, commit=False) if charger is not None
+                    else job["cost"] * share if job.get("cost") is not None else None)
             if cost is None or fee is None or (budget is not None and not budget.charge(cost + fee * share)):
                 logger.info("CharacterAssigner: type_id=%s not built ahead: %s", type_id,
                             "cost unknown" if cost is None or fee is None else budget.blocked_reason or "wallet")
                 break
+            item = job.get("blueprint_item_id")
+            if item is not None and callable(claim) and not claim(sub, item):
+                logger.info("CharacterAssigner: type_id=%s not built ahead on BPC item %s: held by another job",
+                            type_id, item)
+                if budget is not None:
+                    budget.refund(cost + fee * share)
+                continue
             self._take_slot(char_slots, char_id, "sub_manufacture")
             out.append(AssignedAction(
                 type_id=type_id, type_name=sub.type_name, action_type="sub_manufacture",
@@ -802,18 +935,23 @@ class CharacterAssigner:
                 estimated_cost_isk=cost, estimated_profit_isk=None, estimated_completion=None,
                 notes=(f"{sub.decision_reason}; cheaper to build than buy (market: "
                        f"{(row.get('market_buy_cost') or 0) / 1e6:.1f}M ISK); ends before the next daily check"
-                       + (f"; cut from {job['runs']} to {runs} runs" if runs < int(job["runs"]) else "")),
-                materials={t: math.ceil(q * share) for t, q in job["materials"].items()},
+                       + (f"; cut from {job['runs']} to {runs} runs" if runs < int(job["runs"]) else "")
+                       + _on_bpc_note(job)),
+                materials=materials,
                 for_next_batch=True,
+                for_stock=bool(row.get("for_stock")),
+                blueprint_item_id=job.get("blueprint_item_id"),
                 **_job_fee(fee * share, None, "sub_manufacture", type_id),
             ))
+            if charger is not None:
+                charger.take_for(out[-1], materials)
         return out
 
     def _stock_pass(
         self, chain_plan: Any, industry_jobs: list[Any], stock: dict[str, Any], planned: list[AssignedAction],
         char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]], skill_gate: _SkillGate,
         bpc_pool: dict[str, Any], *, blueprint_data: Any, budget: WalletBudget | None, probability_floor: float,
-        price_map: dict[int, Any], stock_dropped: dict[int, str],
+        material_books: dict[int, Any], stock_dropped: dict[int, str],
     ) -> list[AssignedAction]:
         """Copy and invent jobs on the research slots still free (design
         section 7): owned BPOs with fewer than `min_bpc` BPCs, and T2
@@ -977,7 +1115,7 @@ class CharacterAssigner:
             row = decision.overview_row
             owners = {e[1]: o for e in entries if e[1] is not None and (o := ledger.owner_of(e[0])) is not None}
             results, _free = self._invention_results(
-                char_slots, characters, row, probability_floor=probability_floor, price_map=price_map,
+                char_slots, characters, row, probability_floor=probability_floor, material_books=material_books,
                 max_lanes=len(entries), bpc_owners=[owners.get(e[1]) if e[1] is not None else None for e in entries],
                 qualified=qualified,
             )
@@ -1063,12 +1201,15 @@ class CharacterAssigner:
         keeps is for exactly these jobs; budget.charge left it unused, plan 42);
         False (nothing charged, the pilot's reason set) when its cost is
         unknown or does not fit. No budget: unlimited, but never unknown."""
-        cost = science_cost(action)
+        charger = getattr(self, "_charger", None)
+        cost = science_cost(action) if charger is None else charger.science_cost(action)
         cid = int(action.character_id)
         if cost is None:
             why = f"{action.action_type} cost unknown ({_science_cost_cause(action)})"
             stock_dropped.setdefault(cid, f"no science today: {why}")
         elif budget is None or budget.charge_science(cost):
+            if charger is not None:
+                charger.take_science(action)
             return True
         else:
             why = stock_dropped[cid] = budget.blocked_reason or "wallet"
@@ -1097,7 +1238,7 @@ class CharacterAssigner:
         characters: list[dict[str, Any]],
         now: datetime,
         probability_floor: float,
-        price_map: dict[int, Any],
+        material_books: dict[int, Any],
         fell_back: set[int] | None = None,
         can_resize: bool = False,
         bpc_pool: dict[str, Any] | None = None,
@@ -1234,7 +1375,7 @@ class CharacterAssigner:
                 max_runs_per_copy = _max_runs_per_copy(row, type_id) if copy_bpos else None
                 jobs, needed, lane_sizes = self._copy_jobs_for(
                     char_slots, characters, row, on_hand, len(reserved), max_runs_per_copy,
-                    probability_floor=probability_floor, price_map=price_map, qualified=inv_qualified,
+                    probability_floor=probability_floor, material_books=material_books, qualified=inv_qualified,
                 )
                 # 3. Give back the slots no copy job needs; a returned slot can
                 #    free an invent lane, so the lanes AND the copies are re-sized
@@ -1246,7 +1387,7 @@ class CharacterAssigner:
                     reserved_bpos = reserved_bpos[:len(jobs)]
                     jobs, needed, lane_sizes = self._copy_jobs_for(
                         char_slots, characters, row, on_hand, len(reserved), max_runs_per_copy,
-                        probability_floor=probability_floor, price_map=price_map, qualified=inv_qualified,
+                        probability_floor=probability_floor, material_books=material_books, qualified=inv_qualified,
                     )
                 if copy_bpos and not reserved and (jobs is None or jobs):
                     logger.info("CharacterAssigner: type_id=%s: no free research slot for its copy", type_id)
@@ -1275,7 +1416,7 @@ class CharacterAssigner:
                 # Today's lanes: at most one per T1 BPC, the best pilots first.
                 bpc_owners = [owner_by_item.get(e[1]) if e[1] is not None else None for e in bpcs or []]
                 results, free_lanes = self._invention_results(
-                    char_slots, characters, row, probability_floor=probability_floor, price_map=price_map,
+                    char_slots, characters, row, probability_floor=probability_floor, material_books=material_books,
                     max_lanes=len(bpcs) if bpcs is not None else None, bpc_owners=bpc_owners,
                     qualified=inv_qualified,
                 )
@@ -1424,8 +1565,9 @@ class CharacterAssigner:
                     estimated_completion=None,
                     notes=_sub_manufacture_notes(row, job, index, len(jobs)) + (
                         f"; sequential on the same BPO (later): starts after job {after}" if queued else ""
-                    ),
+                    ) + _on_bpc_note(job),
                     materials=job["materials"],
+                    blueprint_item_id=job.get("blueprint_item_id"),
                     # The component's fee per run x this job's runs (ChainPlanner).
                     **_job_fee(job.get("fee"), job.get("fee_unknown_reason"), "sub_manufacture", type_id),
                 ))
@@ -1564,7 +1706,7 @@ class CharacterAssigner:
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
                 _take_buy_exit(decision, actions[-1], row)
-                _component_buy_reasons(decision, actions[-1])
+                _component_buy_reasons(decision, actions[-1], characters)
         elif char_id is not None:
             # Both live under manufacturing_job. A top-level runs_per_batch /
             # runs / estimated_material_cost is written by no producer, so
@@ -1633,7 +1775,7 @@ class CharacterAssigner:
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
                 _take_buy_exit(decision, actions[-1], row)
-                _component_buy_reasons(decision, actions[-1])
+                _component_buy_reasons(decision, actions[-1], characters)
         else:
             logger.debug("CharacterAssigner: no free mfg slot for type_id=%s", type_id)
 
@@ -1945,7 +2087,7 @@ class CharacterAssigner:
 
     def _invention_results(
         self, char_slots: dict[int, dict], characters: list[dict], row: dict[str, Any], *,
-        probability_floor: float, price_map: dict[int, Any], max_lanes: int | None = None,
+        probability_floor: float, material_books: dict[int, Any], max_lanes: int | None = None,
         bpc_owners: list[int | None] | None = None, qualified: frozenset[int],
     ) -> tuple[list[tuple[int, Any]], int]:
         """(the invent actions' (pilot, figures), the free lanes today): over
@@ -1968,7 +2110,7 @@ class CharacterAssigner:
         if len(lanes) > 1:
             return assigned_invention_lanes(
                 row, lanes=[(cid, char_slots[cid].get("skills_by_id")) for cid in lanes],
-                probability_floor=probability_floor, price_map=price_map,
+                probability_floor=probability_floor, material_books=material_books,
             ), len(lanes)
         # One lane or none: the single best free pilot with the SDE
         # invention skills, among the owners when every BPC is a pilot's own.
@@ -1980,7 +2122,7 @@ class CharacterAssigner:
             row, character_id=char_id,
             # None: this pilot's skills are not loaded (not level 0).
             skill_levels_by_id=char_slots[char_id].get("skills_by_id"),
-            probability_floor=probability_floor, price_map=price_map,
+            probability_floor=probability_floor, material_books=material_books,
         ))], 1
 
     @staticmethod
@@ -2011,7 +2153,7 @@ class CharacterAssigner:
 
     def _copy_jobs_for(
         self, char_slots: dict[int, dict], characters: list[dict], row: dict[str, Any], on_hand: int,
-        job_count: int, max_runs_per_copy: int | None, *, probability_floor: float, price_map: dict[int, Any],
+        job_count: int, max_runs_per_copy: int | None, *, probability_floor: float, material_books: dict[int, Any],
         qualified: frozenset[int],
     ) -> tuple[list[dict[str, int]] | None, int | None, list[int] | None]:
         """(copy jobs, the attempts needed, the lane sizes the copies match)
@@ -2020,11 +2162,11 @@ class CharacterAssigner:
         over at most `job_count` BPOs (_shape_copy_jobs). (None, None, None)
         when the attempts are unknown."""
         results, _free = self._invention_results(
-            char_slots, characters, row, probability_floor=probability_floor, price_map=price_map,
+            char_slots, characters, row, probability_floor=probability_floor, material_books=material_books,
             qualified=qualified,
         )
         needed = self._copy_need(
-            results, char_slots, row, probability_floor=probability_floor, price_map=price_map, qualified=qualified,
+            results, char_slots, row, probability_floor=probability_floor, material_books=material_books, qualified=qualified,
         )
         if needed is None:
             return None, None, None
@@ -2113,7 +2255,7 @@ class CharacterAssigner:
 
     def _copy_need(
         self, results: list[tuple[int, Any]], char_slots: dict[int, dict], row: dict[str, Any], *,
-        probability_floor: float, price_map: dict[int, Any], qualified: frozenset[int],
+        probability_floor: float, material_books: dict[int, Any], qualified: frozenset[int],
     ) -> int | None:
         """The T1 BPC runs the invention needs (one per attempt): today's
         free invent lanes' total; with none free, the weakest qualifying
@@ -2132,7 +2274,7 @@ class CharacterAssigner:
             wholes = [
                 assigned_invention(
                     row, character_id=cid, skill_levels_by_id=char_slots[cid]["skills_by_id"],
-                    probability_floor=probability_floor, price_map=price_map,
+                    probability_floor=probability_floor, material_books=material_books,
                 ).whole_attempts
                 for cid in qualifying
             ]
@@ -2596,7 +2738,7 @@ def _pilot_names(characters: list[dict[str, Any]], ids: list[int]) -> str:
     return ", ".join(names.get(int(i)) or f"character {i}" for i in ids)
 
 
-def _component_buy_reasons(decision: ItemDecision, action: AssignedAction) -> None:
+def _component_buy_reasons(decision: ItemDecision, action: AssignedAction, characters: list[dict[str, Any]] = ()) -> None:
     """ChainPlanner's "component X bought: ..." reasons, added to the
     persisted reason and the action's note only for a component this
     manufacture actually buys (it is in the action's materials)."""
@@ -2606,6 +2748,8 @@ def _component_buy_reasons(decision: ItemDecision, action: AssignedAction) -> No
     for type_id, reason in reasons.items():
         if not (action.materials or {}).get(int(type_id)):
             continue
+        # The planner knows the pilot by id only.
+        reason = re.sub(r"character (\d+)'s blueprint", lambda m: f"{_pilot_names(characters, [int(m[1])])}'s blueprint", reason)
         if reason not in (decision.decision_reason or ""):
             decision.decision_reason = f"{decision.decision_reason}; {reason}"
         if reason not in (action.notes or ""):
@@ -3206,6 +3350,12 @@ def _note_waiting_parents(decisions: list[ItemDecision], actions: list[AssignedA
             action.notes = f"{action.notes}; starts at the next daily check, after the sub-build of {subs}"
 
 
+def _on_bpc_note(job: dict[str, Any]) -> str:
+    """Names the BPC a sub job runs on (ChainPlanner), else nothing."""
+    item_id = job.get("blueprint_item_id")
+    return f"; on BPC item {item_id}" if item_id is not None else ""
+
+
 def _sub_manufacture_notes(
     row: dict[str, Any], job: dict[str, Any], index: int, job_count: int
 ) -> str:
@@ -3321,7 +3471,7 @@ def _job_capital(decision: ItemDecision, runs: int | None) -> float:
 
 
 def _job_cash(
-    decision: ItemDecision, runs: int | None, stock: dict[int, int], unit_price: Callable[[int], float | None],
+    decision: ItemDecision, runs: int | None, stock: dict[int, int], value_of: Callable[[int, float], float | None],
     *, prior_runs: int = 0,
 ) -> float:
     """What the job takes from the wallet: its build cost less the market value
@@ -3340,20 +3490,20 @@ def _job_cash(
         held = min(max(stock.get(type_id, 0) - quantity * prior, 0.0), quantity * fraction)
         if held <= 0:
             continue
-        price = unit_price(type_id)
-        if price is None:
+        value = value_of(type_id, held)
+        if value is None:
             return capital
-        covered += held * price
+        covered += value
     return max(capital - covered, max(cost - material_cost, 0.0) * fraction)
 
 
-def _cash_of(budget: WalletBudget | None, stock: dict[int, int] | None, price_map: dict[int, Any] | None):
+def _cash_of(budget: WalletBudget | None, stock: dict[int, int] | None, material_books: dict[int, Any] | None):
     """The ranking's cash share (_job_cash) on the corp stock, or None without a
     budget (then the capital share is 0 anyway)."""
     if budget is None:
         return None
     return lambda decision, runs, prior_runs=0: _job_cash(
-        decision, runs, stock or {}, lambda t: price_map_unit_price((price_map or {}).get(t))[0],
+        decision, runs, stock or {}, lambda t, q: book_cost(material_books or {}, t, q),
         prior_runs=prior_runs)
 
 
@@ -3478,8 +3628,8 @@ class _BuildCharger:
     """Charges each top-level manufacture to the wallet at its turn
     (capital-return order). The charge is the install fee plus the inputs to
     buy after the corp stock left by higher rows (StockLedger); a component
-    a sub decision builds costs its build cost per unit for the units its
-    jobs cover, booked at the parent's turn on slots reserved there, so the
+    a sub decision builds costs its install fee plus its inputs (bought with
+    the parent's, on the shared book) for the units its jobs cover, booked at the parent's turn on slots reserved there, so the
     sub pass cannot spend later what was not charged. Runs are cut to the
     market cap and to what the wallet allows.
 
@@ -3490,11 +3640,16 @@ class _BuildCharger:
 
     def __init__(
         self, assigner: CharacterAssigner, budget: WalletBudget, ledger: StockLedger,
-        price_map: dict[int, Any], blueprint_data: Any, subs: list[ItemDecision],
+        material_books: dict[int, Any], blueprint_data: Any, subs: list[ItemDecision],
         char_slots: dict[int, dict[str, Any]], characters: list[dict[str, Any]], skill_gate: _SkillGate,
     ) -> None:
         self._assigner, self._budget, self._ledger = assigner, budget, ledger
-        self._price_map, self._blueprint_data, self._subs = price_map, blueprint_data, subs
+        self._blueprint_data, self._subs = blueprint_data, subs
+        #: The run's one shared sell book: every purchase takes from it when the wallet is charged.
+        self.books = MaterialBookLedger(material_books)
+        #: {id(action): ({type_id: ISK}, {type_id: units})} an ahead or stock job took, for its refund.
+        self.taken: dict[int, tuple[dict[int, float], dict[int, float]]] = {}
+        self._invention_index: tuple[dict[int, int], dict[int, int]] | None = None
         self._char_slots, self._characters, self._skill_gate = char_slots, characters, skill_gate
         self._product_to_blueprint: dict[int, int] | None = None
         #: {sub type_id: pilot per reserved job} and the units those jobs
@@ -3504,8 +3659,8 @@ class _BuildCharger:
         self.covered: dict[int, int] = {}
         #: {sub type_id: units of the runs already paid that no parent took yet}.
         self.spare: dict[int, int] = {}
-        #: {sub type_id: one unit of each input per reserved job, at market}, charged with its first paid run.
-        self.rounding: dict[int, float | None] = {}
+        #: {sub type_id: {input: one unit per reserved job}}, bought with its first paid run.
+        self.rounding: dict[int, dict[int, int]] = {}
         #: {parent type_id: runs built / batch runs} for the sub re-size.
         self.scale: dict[int, float] = {}
         #: {pilot: why a science job of theirs was dropped} (free_slots_after's reason).
@@ -3527,8 +3682,77 @@ class _BuildCharger:
         #: {parent type_id: ISK its jobs took so far}.
         self.product_spent: dict[int, float] = {}
 
-    def _unit_price(self, type_id: int) -> float | None:
-        return price_map_unit_price(self._price_map.get(type_id))[0]
+    def _buy_cost(self, type_id: int, quantity: int, commit: bool = False) -> float | None:
+        """ISK of `quantity` on the shared book: a take on commit, else a peek."""
+        quote = (self.books.take if commit else self.books.peek)(type_id, quantity)
+        return None if quote.unit_price is None else quote.unit_price * quantity
+
+    def book_purchase(self, materials: dict[int, int], *, commit: bool) -> float | None:
+        """ISK of `materials` after the corp stock left, bought on the shared book."""
+        return self._ledger.purchase_cost(materials, self._buy_cost, commit=commit)
+
+    def take_for(self, action: AssignedAction, materials: dict[int, int]) -> None:
+        """Buy an ahead or stock job's `materials` (book_purchase), kept for give_back."""
+        spent, bought = dict(self.books.spent), dict(self.books.bought)
+        held = {t: self._ledger.available(t) for t in materials}
+        self.book_purchase(materials, commit=True)
+        self.taken[id(action)] = (
+            {t: v - spent.get(t, 0.0) for t, v in self.books.spent.items()},
+            {t: v - bought.get(t, 0) for t, v in self.books.bought.items()},
+            {t: held[t] - self._ledger.available(t) for t in materials},
+        )
+
+    def give_back(self, action: AssignedAction) -> None:
+        """Take a dropped ahead or stock job's purchase out of the spend and its stock back.
+        shortcut: its book levels stay walked, so later takes pay deeper (never less); restore them if it matters."""
+        spent, bought, drawn = self.taken.pop(id(action), ({}, {}, {}))
+        for type_id, isk in spent.items():
+            self.books.spent[type_id] -= isk
+        for type_id, units in bought.items():
+            self.books.bought[type_id] -= units
+        self._ledger.give_back(drawn)
+
+    def _invent_inputs(self, action: AssignedAction) -> dict[int, int] | None:
+        """{type_id: units} an invent action buys (the shopping list's
+        invention_input_needs), or None: not an invent job, or unknown."""
+        if action.action_type != "invent" or not isinstance(self._blueprint_data, dict):
+            return None
+        if self._invention_index is None:
+            self._invention_index = (build_product_to_blueprint_index(self._blueprint_data),
+                                     build_invention_source_index(self._blueprint_data))
+        needs: dict[int, int] = {}
+        for type_id, _name, units in invention_input_needs(action, self._blueprint_data, *self._invention_index):
+            needs[type_id] = needs.get(type_id, 0) + units
+        return needs or None
+
+    def science_cost(self, action: AssignedAction) -> float | None:
+        """science_cost, but an invent job with known inputs pays its fee plus
+        those inputs after the corp stock, walked on the shared book."""
+        inputs = self._invent_inputs(action)
+        if inputs is None:
+            return science_cost(action)
+        bought = self._ledger.purchase_cost(inputs, self._buy_cost, commit=False)
+        fee = action.estimated_job_fee_isk
+        return None if fee is None or bought is None else fee + bought
+
+    def trial(self) -> "_BuildCharger":
+        """This charger on a copy of the stock and the book: purchases through it change neither."""
+        twin = copy.copy(self)
+        twin._ledger, twin.books = self._ledger.copy(), self.books.copy()
+        return twin
+
+    def trial_science_cost(self, action: AssignedAction) -> float | None:
+        """science_cost, then buy the inputs: on a trial(), each later job prices after the earlier ones' draws."""
+        cost = self.science_cost(action)
+        if cost is not None:
+            self.take_science(action)
+        return cost
+
+    def take_science(self, action: AssignedAction) -> None:
+        """Buy what science_cost charged: an invent job's inputs."""
+        inputs = self._invent_inputs(action)
+        if inputs is not None:
+            self._ledger.purchase_cost(inputs, self._buy_cost, commit=True)
 
     def _materials(self, action: AssignedAction) -> dict[int, int] | None:
         if action.materials is None and self._product_to_blueprint is None:
@@ -3564,8 +3788,8 @@ class _BuildCharger:
                 units += int(job["quantity"])
             self.reserved[sub_type_id], self.covered[sub_type_id] = pilots, units
             self.spare[sub_type_id] = 0
-            inputs = [self._unit_price(int(t)) for t in row.get("sub_batch_materials") or {}]
-            self.rounding[sub_type_id] = None if None in inputs else jobs_covered * sum(inputs)
+            self.rounding[sub_type_id] = {
+                int(t): jobs_covered for t in row.get("sub_batch_materials") or {} if jobs_covered}
             row["reserved_sub_pilots"] = list(pilots)
             fresh.append(sub_type_id)
         return fresh
@@ -3602,11 +3826,13 @@ class _BuildCharger:
         parent_type_id = int(decision.type_id)
         fresh = self._reserve_subs(parent_type_id)
         # {sub type_id: (cost of one run, units one run outputs)}.
+        # {sub type_id: (install fee of one run, units one run outputs, its inputs a run)}.
         sub_runs = {
             int(sub.type_id): (
-                (sub.overview_row["sub_manufacture_cost"] + sub.overview_row["sub_install_fee"])
-                / sub.overview_row["sub_runs"],
+                sub.overview_row["sub_install_fee"] / sub.overview_row["sub_runs"],
                 job["output"] / job["runs"],
+                {int(t): q / sub.overview_row["sub_runs"]
+                 for t, q in (sub.overview_row.get("sub_batch_materials") or {}).items()},
             )
             for sub in self._subs
             if int(sub.type_id) in self.covered
@@ -3618,9 +3844,10 @@ class _BuildCharger:
         def cost_of(runs: int, commit: bool = False) -> float | None:
             if base is None or fee is None:
                 return None
+            # shortcut: a cut parent scales its full batch (up to 1 unit over per material), upgrade with per-run bases.
             materials = {t: -(-q * runs // batch_runs) for t, q in base.items()}
             built = 0.0
-            for sub_type_id, (run_cost, out_per_run) in sub_runs.items():
+            for sub_type_id, (run_fee, out_per_run, inputs) in sub_runs.items():
                 # What ChainPlanner's re-size builds for this parent: its gross
                 # request scaled with the same float ceil (_sub_decisions), net
                 # of the corp stock still free (_resolve_sub_manufacture).
@@ -3637,17 +3864,20 @@ class _BuildCharger:
                     continue
                 new_runs = math.ceil(max(take - self.spare[sub_type_id], 0) / out_per_run)
                 if new_runs:
-                    rounding = self.rounding[sub_type_id]
-                    if rounding is None:  # an input without a price: unknown, never cheap
-                        return None
-                    built += new_runs * run_cost + rounding
+                    built += new_runs * run_fee
+                    # The sub's inputs (and its rounding units) are bought with the parent's, after the
+                    # corp stock: one walk of the shared book per type, so a peek equals the take.
+                    for input_type_id, per_run in inputs.items():
+                        materials[input_type_id] = materials.get(input_type_id, 0) + math.ceil(new_runs * per_run)
+                    for input_type_id, units in self.rounding[sub_type_id].items():
+                        materials[input_type_id] = materials.get(input_type_id, 0) + units
                 if commit:
                     self.covered[sub_type_id] -= take
                     paid = self.spare[sub_type_id] + math.floor(new_runs * out_per_run)
                     self.spare[sub_type_id] = max(paid - take, 0)
                     if new_runs:
-                        self.rounding[sub_type_id] = 0.0  # charged once, with the sub's first paid run
-            bought = self._ledger.purchase_cost(materials, self._unit_price, commit=commit)
+                        self.rounding[sub_type_id] = {}  # bought once, with the sub's first paid run
+            bought = self._ledger.purchase_cost(materials, self._buy_cost, commit=commit)
             return None if bought is None else fee * runs / batch_runs + built + bought
 
         budget = self._budget
@@ -3728,7 +3958,10 @@ class _BuildCharger:
                                 f"{batch_runs} to {_count(cut_to, 'run', 'runs')}")
             else:
                 action.notes = f"{action.notes}; cut from {batch_runs} to {_count(runs, 'run', 'runs')}: {why}"
-        budget.charge(cost)
+        # cost_of(runs) never exceeds what max_affordable_runs found, unless the whole-BPC swap broke that.
+        if not budget.charge(cost):
+            raise RuntimeError(f"CharacterAssigner: type_id={decision.type_id}: the charge of {cost} ISK for "
+                               f"{runs} runs does not fit the {budget.available:,.0f} ISK left")
         self.product_spent[parent_type_id] = self.product_spent.get(parent_type_id, 0.0) + (
             build_per_run * runs if build_per_run else (cost or 0.0))
         return True
@@ -3766,8 +3999,9 @@ class _BuildCharger:
         """Charge a research / copy / invent action (science_cost) to the
         science pot, then the wallet; False (nothing charged, reason on the
         decision) when it does not fit or its cost is unknown."""
-        cost = science_cost(action)
+        cost = self.science_cost(action)
         if self._budget.charge_science(cost):
+            self.take_science(action)
             return True
         if cost is None:
             why = f"{action.action_type} cost unknown ({_science_cost_cause(action)})"
@@ -3787,5 +4021,5 @@ class _BuildCharger:
             return f"install fee unknown: {action.estimated_job_fee_unknown_reason or 'no reason recorded'}"
         if base is None:
             return "batch materials unknown"
-        unpriced = sorted(t for t in base if self._unit_price(t) is None)
+        unpriced = sorted(t for t in base if self.books.peek(t, 1).unit_price is None)
         return f"no market price for type_id(s) {unpriced}"

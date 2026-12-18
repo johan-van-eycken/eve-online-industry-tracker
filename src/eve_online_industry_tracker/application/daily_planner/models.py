@@ -175,6 +175,9 @@ class AssignedAction:
     # sub_manufacture only: built ahead for the parent's next batch, so the
     # shopping list does not subtract it from today's parent purchase.
     for_next_batch: bool = False
+    # sub_manufacture only: one batch of a regular product's components kept
+    # in corp stock (for_next_batch too); its inputs shop as component_stock.
+    for_stock: bool = False
     # invent only: the T1 BPC this invention job runs on (one job
     # per BPC, at most its runs); None when the row does not name it.
     blueprint_item_id: int | None = None
@@ -195,7 +198,7 @@ class ShoppingItem:
     type_id: int
     type_name: str
     quantity: int
-    shopping_category: str   # 'current_job' | 'invention_input'
+    shopping_category: str   # 'current_job' | 'component_stock' | 'invention_input'
     # None = no price (unknown, never 0): the line is still bought, and
     # Capital Reserved reads "unknown".
     estimated_unit_price: float | None
@@ -238,3 +241,12 @@ class ChainPlan:
     #: decisions for the parents' next batch, net of the stock today leaves.
     #: None for a hand-built plan: nothing is built ahead.
     plan_ahead_sub_builds: Any = field(default=None, repr=False, compare=False)
+    #: (regular product type_ids, {type_id: units today's manufactures take},
+    #: component types sub-built today or ahead) -> sub-component decisions for
+    #: one batch of the regular products' components in corp stock.
+    #: None for a hand-built plan: no component stock.
+    plan_stock_sub_builds: Any = field(default=None, repr=False, compare=False)
+    #: (ahead or stock sub decision, BPC item_id) -> whether the ledger booked
+    #: that BPC for its job (False: someone else holds it). None for a
+    #: hand-built plan: nothing is booked.
+    claim_sub_blueprint: Any = field(default=None, repr=False, compare=False)

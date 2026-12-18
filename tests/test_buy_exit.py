@@ -1,6 +1,5 @@
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (
     ExitSplit,
-    advice_margin_ok,
     planner_margin_ok,
     split_exits,
 )
@@ -38,12 +37,11 @@ def test_book_smaller_than_the_batch():
     assert abs(r.buy_net - 57.6) < 1e-9 and r.unknown_reason is None
 
 
-def test_the_advice_margin_is_on_gross():
-    # net 11.52, cost 10: 13.2% of net, but only 12.67% of gross
+def test_the_margin_is_on_net_proceeds():
+    # net 11.52, cost 10: 13.2% of net
     args = (3, 10, [(12, 5)])
-    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 3
-    assert split_exits(*args, sales_tax=TAX, keep=advice_margin_ok(0.13, TAX, 0.0)).buy_units == 0
-    assert split_exits(*args, sales_tax=TAX, keep=advice_margin_ok(0.12, TAX, 0.0)).buy_units == 3
+    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(13)).buy_units == 3
+    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(13.5)).buy_units == 0
 
 
 # --- the plan-wide ledger and the buy books at plan time ------------------------------
@@ -97,6 +95,7 @@ def _planner(app_engine, pricing):
     svc._market_pricing = pricing
     svc._session_provider = SimpleNamespace(app_session=sessionmaker(bind=app_engine, future=True))
     svc._admin = None
+    svc._state = getattr(pricing, "_state", None)
     return svc
 
 
@@ -155,14 +154,14 @@ def _stock(units, cost):
 
 def test_sale_stock_draws_the_book_first():
     ledger = BuyBookLedger({34: [(12.0, 30, 1)]}, {})
-    draw_sale_stock(ledger, [_stock(25, 10.0)], {34: TAX}, min_target_fraction=0.08)
+    draw_sale_stock(ledger, [_stock(25, 10.0)], {34: TAX}, min_margin_pct=8.0)
     assert ledger.take(34, 20, 10.0, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 5
 
 
 def test_sale_stock_with_unknown_cost_or_tax_claims_the_book_regardless_of_margin():
     ledger = BuyBookLedger({34: [(12.0, 30, 1)]}, {})
-    draw_sale_stock(ledger, [_stock(10, None)], {34: TAX}, min_target_fraction=0.08)
-    draw_sale_stock(ledger, [_stock(15, 100.0)], {}, min_target_fraction=0.08)  # tax unknown: margin not tested
+    draw_sale_stock(ledger, [_stock(10, None)], {34: TAX}, min_margin_pct=8.0)
+    draw_sale_stock(ledger, [_stock(15, 100.0)], {}, min_margin_pct=8.0)  # tax unknown: margin not tested
     assert ledger.take(34, 20, 10.0, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 5
 
 
@@ -180,6 +179,7 @@ from eve_online_industry_tracker.application.daily_planner.item_decision_engine 
     profit_at,
 )
 from eve_online_industry_tracker.application.daily_planner.profitability_scorer import ProfitabilityScorer  # noqa: E402
+from pricing_fakes import flat_books
 
 PRODUCT = 7
 
@@ -291,7 +291,7 @@ def test_phase_3_scores_on_the_plan_buy_ledger_and_the_row_sales_tax():
     svc = DailyPlannerService.__new__(DailyPlannerService)
     svc._admin, svc._profitability_scorer = None, ProfitabilityScorer()
     phase1 = {"input_rows": [input_row], "weights": {}, "margin_correlations": {},
-              "market_depth_cache": {PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}},
+              "material_books": flat_books({PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}}), "market_depth_cache": {PRODUCT: {"vwap_5d": sell_price, "spot_sell_price": sell_price}},
               "buy_ledger": BuyBookLedger({PRODUCT: [(150.0, 100, 1)]}, {}), "sales_tax_by_type": {PRODUCT: TAX}}
     [scored] = svc._phase_3_score([_make_pipeline(type_id=PRODUCT)], phase1)
     assert scored.exit_split.buy_units == 50

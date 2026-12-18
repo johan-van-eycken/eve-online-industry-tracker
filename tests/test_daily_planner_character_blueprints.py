@@ -19,6 +19,7 @@ import test_daily_planner_release_replan as T  # noqa: E402
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import BlueprintLedger  # noqa: E402
 from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner  # noqa: E402
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 OWNER_ID, OTHER_ID = 5, 6
 
@@ -56,9 +57,9 @@ def _busy(character_id, activity_id):
 def _run(decisions, bpos, bpcs, chars, jobs=()):
     plan = L._planner(0).plan_chain(decisions, {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": bpcs,
-        "blueprint_data": L.BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": L.BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
-    actions = CharacterAssigner().assign(plan, list(jobs), A._Chars(chars), A._Admin(), price_map=A.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, list(jobs), A._Chars(chars), A._Admin(), material_books=flat_books(A.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     return plan, actions
 
 
@@ -180,7 +181,7 @@ def test_a_component_with_only_a_character_bpo_is_bought_not_sub_built():
     parent = L._dec(L.R._row(**L.R.BPO_ROW), 12345, "Thing", 2.0, 1)
     plan = L._planner().plan_chain([parent], {
         "bpo_assets_by_type_id": {999: [L._bpo(1, 999)], 888: [_owned_bpo(2, 888)]},
-        "blueprint_data": L.R.BLUEPRINT_DATA, "market_depth_cache": L.R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": L.R.BLUEPRINT_DATA, "material_books": flat_books(L.R.MARKET), "market_depth_cache": L.R.MARKET, "variant_rows_by_type_id": {},
     })
     assert [d.type_id for d in plan.decisions if d.is_sub_component] == []
 

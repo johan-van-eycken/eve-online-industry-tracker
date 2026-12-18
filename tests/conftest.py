@@ -33,6 +33,15 @@ def pytest_runtest_setup(item):
 
 
 @pytest.fixture(autouse=True)
+def restore_product_prices():
+    """industry_service_fakes._build_service stubs MarketPricingService.product_prices on the class."""
+    from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
+    original = MarketPricingService.product_prices
+    yield
+    MarketPricingService.product_prices = original
+
+
+@pytest.fixture(autouse=True)
 def fake_sde_industry_data():
     """The SDE data the app reads through a process-wide cache, installed for
     every test from the small fake tables in tests/sde_industry_fakes.py:

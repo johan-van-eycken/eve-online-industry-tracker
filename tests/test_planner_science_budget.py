@@ -3,7 +3,6 @@ slots idle on "wallet"), every invention input gets a hub price, and an
 unknown invent cost names its cause. Fake data."""
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner, _BuildCharger
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction, ChainPlan, ItemDecision
@@ -11,6 +10,7 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
 from fakes import _Chars, _bare_service
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from test_daily_planner_budget_assignment import PRICES, _char, _of, _parent
+from pricing_fakes import flat_books
 
 M = 1_000_000
 
@@ -23,7 +23,7 @@ class _Admin:
 def test_builds_leave_the_science_budget_untouched():
     budget = WalletBudget(balance=100 * M, reserve_pct=0)
     actions = CharacterAssigner().assign(
-        ChainPlan(decisions=[_parent(runs=30)]), [], _Chars([_char(1)]), _Admin(), dict(PRICES),
+        ChainPlan(decisions=[_parent(runs=30)]), [], _Chars([_char(1)]), _Admin(), flat_books(PRICES),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget,
     )
     (mfg,) = _of(actions, "manufacture")
@@ -31,20 +31,16 @@ def test_builds_leave_the_science_budget_untouched():
     assert budget.spent == 90 * M
 
 
-def test_every_invention_input_of_a_row_gets_a_hub_price():
-    asked = []
-    svc = _bare_service()
-    svc._market_pricing = SimpleNamespace(get_type_price_map=lambda type_ids, hub, side: (
-        asked.extend(type_ids) or {t: {"unit_price": 100.0} for t in type_ids}))
+def test_every_invention_input_of_a_row_gets_a_sell_book():
     row = {"type_id": 1, "manufacturing_job": {"expected_invention_materials": {
         "20410": {"type_id": 20410, "quantity": 2.4}, "20171": {"type_id": 20171, "quantity": 2.4}}}}
-    prices = svc._get_material_prices([row], {}, {}, "jita")
-    assert {20410, 20171} <= set(asked) and prices[20410] == {"spot_sell_price": 100.0}
+    assert {20410, 20171} <= _bare_service()._buyable_type_ids([row], {})
 
 
 def test_an_unknown_invent_cost_names_the_input_without_a_price():
     charger = object.__new__(_BuildCharger)
     charger._budget = WalletBudget(balance=100 * M, reserve_pct=0)
+    charger._blueprint_data = None   # no SDE inputs: the action's own (unknown) cost
     charger.science_dropped, charger.science_drops = {}, []
     decision = ItemDecision(type_id=5, type_name="Thing II", decision="build", decision_reason="r",
                             adjusted_score=1, absolute_profit_per_batch=1, isk_per_hour=1, margin_pct=1,
@@ -80,15 +76,10 @@ def test_the_stock_pass_draws_on_the_science_pot():
     assert dropped == {2: "wallet"} and assigner._stock_drops[0]["pass"] == "stock"
 
 
-def test_nested_and_later_batch_invention_inputs_get_a_hub_price():
+def test_nested_and_later_batch_invention_inputs_get_a_sell_book():
     # A nested sub-build's datacore and the later-batch plan's decryptor: the planner re-prices them,
-    # so it asks the hub for them too (else they read "no hub price").
-    asked = []
-    svc = _bare_service()
-    svc._market_pricing = SimpleNamespace(get_type_price_map=lambda type_ids, hub, side: (
-        asked.extend(type_ids) or {t: {"unit_price": 100.0} for t in type_ids}))
+    # so it reads their sell books too (else they read "no price").
     row = {"type_id": 1, "manufacturing_job": {
         "expected_invention_materials": {"20410": {"type_id": 20410, "quantity": 2.4, "invented_blueprint_type_id": 9}},
         "invention_bpc_plan": {"per_attempt_materials": {"34201": {"type_id": 34201, "quantity": 1}}}}}
-    svc._get_material_prices([row], {}, {}, "jita")
-    assert {20410, 34201} <= set(asked)
+    assert {20410, 34201} <= _bare_service()._buyable_type_ids([row], {})

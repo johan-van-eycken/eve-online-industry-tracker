@@ -40,7 +40,7 @@ CONFIG_SCHEMA = {
         "market_pricing": {
             "material_price_source_default": "Jita Sell",
             "product_price_source_default": "Jita Sell",
-            "orderbook_smoothing": "median_best_n",
+            "orderbook_smoothing": "volume_weighted_mean_best_n",
             # orderbook_depth and the material price cache TTL are admin settings
             # (market_defaults/orderbook_depth, cache_ttl/material_price_cache_ttl_seconds);
             # the sales tax and broker fee come from the character (industry/*).

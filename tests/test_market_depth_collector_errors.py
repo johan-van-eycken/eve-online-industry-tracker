@@ -23,7 +23,7 @@ REASON = "ESI sell order book unavailable: fake 503"
 
 class _Esi:
     def __init__(self, book=None, failed=None, raise_exc=None):
-        self.book = {TYPE_A: [{"price": 5.0, "volume_remain": 100}], TYPE_B: [{"price": 7.0, "volume_remain": 50}]} \
+        self.book = {TYPE_A: [{"price": 5.0, "volume_remain": 100, "location_id": 60003760}], TYPE_B: [{"price": 7.0, "volume_remain": 50, "location_id": 60003760}]} \
             if book is None else book
         self.failed = failed or {}
         self.raise_exc = raise_exc
@@ -111,8 +111,8 @@ def test_a_db_error_in_one_type_warns_with_its_id_keeps_its_row_stale_and_goes_o
             _db_error()
         return real_vwap(type_id, region_id, days=days)
     monkeypatch.setattr(c, "_compute_vwap_5d", _vwap)
-    state.esi_service = _Esi(book={TYPE_A: [{"price": 9.0, "volume_remain": 1}],
-                                   TYPE_B: [{"price": 8.0, "volume_remain": 2}]})
+    state.esi_service = _Esi(book={TYPE_A: [{"price": 9.0, "volume_remain": 1, "location_id": 60003760}],
+                                   TYPE_B: [{"price": 8.0, "volume_remain": 2, "location_id": 60003760}]})
     with caplog.at_level(logging.WARNING):
         c.run()
     rows = _rows(app_engine)
@@ -123,8 +123,8 @@ def test_a_db_error_in_one_type_warns_with_its_id_keeps_its_row_stale_and_goes_o
 
 
 def test_an_order_with_an_unreadable_price_is_skipped_not_a_type_error(app_engine, monkeypatch, caplog):
-    esi = _Esi(book={TYPE_A: [{"price": None, "volume_remain": 100}, {"price": 6.0, "volume_remain": 10}],
-                     TYPE_B: [{"price": 7.0, "volume_remain": "lots"}]})
+    esi = _Esi(book={TYPE_A: [{"price": None, "volume_remain": 100, "location_id": 60003760}, {"price": 6.0, "volume_remain": 10, "location_id": 60003760}],
+                     TYPE_B: [{"price": 7.0, "volume_remain": "lots", "location_id": 60003760}]})
     c = _collector(monkeypatch, _state(app_engine, esi))
     with caplog.at_level(logging.WARNING):
         c.run()
@@ -164,7 +164,7 @@ def test_a_failed_order_book_without_a_previous_row_writes_nothing(app_engine, m
 
 
 def test_a_type_with_a_real_empty_book_is_still_written(app_engine, monkeypatch):
-    c = _collector(monkeypatch, _state(app_engine, _Esi(book={TYPE_B: [{"price": 7.0, "volume_remain": 50}]})))
+    c = _collector(monkeypatch, _state(app_engine, _Esi(book={TYPE_B: [{"price": 7.0, "volume_remain": 50, "location_id": 60003760}]})))
     c.run()
     rows = _rows(app_engine)
     assert rows[TYPE_A]["competitor_units"] == 0 and rows[TYPE_A]["stale_reason"] is None
@@ -239,7 +239,7 @@ def test_a_malformed_value_in_one_types_depth_skips_that_type_only(app_engine, m
         db_app=SimpleNamespace(Session=sessionmaker(bind=app_engine, future=True)),
         corp_manager=None, char_manager=None,
         esi_service=SimpleNamespace(get_sell_order_book=lambda ids, region_id=None: {
-            t: [{"price": 5.0, "volume_remain": 10}] for t in ids}),
+            t: [{"price": 5.0, "volume_remain": 10, "location_id": 60003760}] for t in ids}),
     )
     c = MarketDepthCollector(state=state)
     monkeypatch.setattr(c, "_get_type_ids_from_active_plan", lambda: [34, 35])

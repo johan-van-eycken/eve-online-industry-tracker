@@ -7,6 +7,8 @@ from typing import Any, Callable, cast
 
 import streamlit as st
 
+from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS
+
 from streamlit_ui.api.characters import (
     build_character_options,
     build_owned_blueprint_character_corporation_scope_options,
@@ -37,7 +39,7 @@ from streamlit_ui.state.industry_builder_page import (
 )
 from streamlit_ui.api.industry_profiles import build_industry_profile_options
 from streamlit_ui.state.session_state import ensure_valid_state_value, ensure_state_defaults
-from streamlit_ui.state.industry_builder_ui import get_meta_group_name, meta_group_label, meta_group_toggle_key, ordered_meta_group_names
+from streamlit_ui.state.industry_builder_ui import meta_group_label, meta_group_toggle_key, ordered_meta_group_names
 from streamlit_ui.components.webpage_ui import render_job_status_panel
 
 logger = logging.getLogger(__name__)
@@ -59,14 +61,8 @@ class SharedIndustrySnapshotContext:
     scope_last_refreshed_at: dict[str, str | None]
 
 
-_MARKET_HUB_OPTIONS = ["jita", "amarr", "dodixie", "rens", "hek"]
-_MARKET_HUB_LABELS = {
-    "jita": "Jita 4-4",
-    "amarr": "Amarr VIII (Oris)",
-    "dodixie": "Dodixie IX - Moon 20",
-    "rens": "Rens VI - Moon 8",
-    "hek": "Hek VIII - Moon 12",
-}
+_MARKET_HUB_OPTIONS = sorted(MARKET_HUBS)
+_MARKET_HUB_LABELS = {hub: spec["label"] for hub, spec in MARKET_HUBS.items()}
 _MARKET_ORDER_SIDE_OPTIONS = ["sell", "buy"]
 _INPUT_ORDER_SIDE_LABELS = {
     "sell": "Buy from Sell Orders",

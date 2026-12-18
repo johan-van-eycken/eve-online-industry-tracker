@@ -44,11 +44,10 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting
-from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import price_map_unit_price
+from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting, schema_default
+from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import book_cost
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.invention_model import (
-    DEFAULT_INVENTION_PROBABILITY_FLOOR,
     InventionSkillSet,
     effective_invention_probability,
     invention_attempts,
@@ -58,6 +57,7 @@ from eve_online_industry_tracker.application.industry.invention_model import (
 )
 
 logger = logging.getLogger(__name__)
+_WARNED_FLOORS: set[str] = set()
 
 DATACORE_NEED_UNKNOWN = "datacore need unknown"
 NO_INVENTION_PLAN_REASON = "the row carries no sized invention plan"
@@ -90,16 +90,21 @@ def invention_probability_floor(admin_settings: Any) -> float:
     """industry.invention_probability_floor, the producer's floor. The
     default when there is no settings store; a WARNING and the default for a
     value that is not a chance in (0, 1]."""
+    default = schema_default("industry", "invention_probability_floor")
     value = admin_setting(admin_settings, "industry", "invention_probability_floor", None)
     if value is None:
-        return DEFAULT_INVENTION_PROBABILITY_FLOOR
+        return default
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < float(value) <= 1:
         return float(value)
-    logger.warning(
-        "Daily planner: industry.invention_probability_floor=%r is not a chance in (0, 1]; using %s",
-        value, DEFAULT_INVENTION_PROBABILITY_FLOOR,
-    )
-    return DEFAULT_INVENTION_PROBABILITY_FLOOR
+    # shortcut: deduplicated per process, so a bad value warns once until restart; upgrade to once per
+    # compute if a fixed-then-broken-again setting must warn again.
+    if repr(value) not in _WARNED_FLOORS:  # one compute assigns several times
+        _WARNED_FLOORS.add(repr(value))
+        logger.warning(
+            "Daily planner: industry.invention_probability_floor=%r is not a chance in (0, 1]; using %s",
+            value, default,
+        )
+    return default
 
 
 def _pct(probability: float) -> str:
@@ -181,8 +186,13 @@ def _sizing(row: dict[str, Any], best_probability: float | None) -> tuple[_Sizin
     return None, orow.get_invention_datacore_need_unknown(row) or NO_INVENTION_PLAN_REASON
 
 
+def _book_unit_price(books: Mapping[int, Any], type_id: int, quantity: float) -> float | None:
+    cost = book_cost(books, type_id, quantity) if quantity > 0 else None
+    return None if cost is None else cost / quantity
+
+
 def _input_cost(
-    row: dict[str, Any], ratio: float, price_map: Mapping[int, Any], *, attempts: float | None = None,
+    row: dict[str, Any], ratio: float, material_books: Mapping[int, Any], *, attempts: float | None = None,
 ) -> tuple[float | None, str | None]:
     """(ISK of the row's own expected inputs for `ratio` x the best
     inventor's expected attempts, None) or (None, why it is unknown): no
@@ -191,7 +201,7 @@ def _input_cost(
     that plan's inputs per attempt x `attempts`."""
     lines = orow.get_own_expected_invention_inputs(row)
     if not lines and attempts is not None:
-        return _per_attempt_input_cost(row, attempts, price_map)
+        return _per_attempt_input_cost(row, attempts, material_books)
     if not lines:
         return None, "the row carries no expected invention inputs"
     total = 0.0
@@ -200,7 +210,7 @@ def _input_cost(
         quantity = _positive_float(line.get("quantity"))
         if quantity is None:
             return None, f"invention input {type_id} has no quantity"
-        market, _ = price_map_unit_price(price_map.get(type_id))
+        market = _book_unit_price(material_books, type_id, quantity * max(ratio, 1.0))
         own_price = _positive_float(line.get("unit_price"))
         line_total = _positive_float(line.get("line_total"))
         if line_total is None:
@@ -219,7 +229,7 @@ def _input_cost(
 
 
 def _per_attempt_input_cost(
-    row: dict[str, Any], attempts: float, price_map: Mapping[int, Any],
+    row: dict[str, Any], attempts: float, material_books: Mapping[int, Any],
 ) -> tuple[float | None, str | None]:
     """ISK of the later-batch plan's inputs per attempt (datacores, decryptor)
     x `attempts`, or (None, why): no plan lines, or a line without a price."""
@@ -238,7 +248,7 @@ def _per_attempt_input_cost(
         if per_attempt is None:
             price = _positive_float(line.get("unit_price"))
             if price is None:
-                price, _ = price_map_unit_price(price_map.get(type_id))
+                price = _book_unit_price(material_books, type_id, quantity * attempts)
             if price is None:
                 return None, f"invention input {type_id} has no price"
             per_attempt = price * quantity
@@ -322,7 +332,7 @@ class _Sized:
     """The row's sizing and the per-pilot figures shared by the single
     invent action and the parallel lanes."""
 
-    def __init__(self, row: dict[str, Any], price_map: Mapping[int, Any]):
+    def __init__(self, row: dict[str, Any], material_books: Mapping[int, Any]):
         self.row = row
         self.type_id = row.get("type_id")
         self.chance = orow.get_invention_chance(row) or {}
@@ -331,7 +341,7 @@ class _Sized:
             costs.get("success_probability")
         )
         self.sizing, self.unknown_why = _sizing(row, self.best_probability)
-        self.price_map = price_map
+        self.material_books = material_books
 
     def unknown(self, character_id: int) -> AssignedInvention | None:
         if self.sizing is not None and self.best_probability is not None:
@@ -349,7 +359,7 @@ class _Sized:
         if sizing.fee is None:
             return None, LATER_BATCH_NO_FEE
         ratio = expected / sizing.basis
-        inputs, why = _input_cost(self.row, ratio, self.price_map, attempts=expected if sizing.later_batch else None)
+        inputs, why = _input_cost(self.row, ratio, self.material_books, attempts=expected if sizing.later_batch else None)
         return (None, why) if inputs is None else (sizing.fee * ratio + inputs, None)
 
     def finish(
@@ -386,11 +396,11 @@ def assigned_invention(
     character_id: int,
     skill_levels_by_id: Mapping[int, int] | None,
     probability_floor: float,
-    price_map: Mapping[int, Any],
+    material_books: Mapping[int, Any],
 ) -> AssignedInvention:
     """Chance, attempts and cost of `row`'s invention for pilot `character_id`.
     `skill_levels_by_id` None: the pilot's skills are not loaded."""
-    sized = _Sized(row, price_map)
+    sized = _Sized(row, material_books)
     unknown = sized.unknown(character_id)
     if unknown is not None:
         return unknown
@@ -411,7 +421,7 @@ def assigned_invention_lanes(
     *,
     lanes: Sequence[tuple[int, Mapping[int, int] | None]],
     probability_floor: float,
-    price_map: Mapping[int, Any],
+    material_books: Mapping[int, Any],
 ) -> list[tuple[int, AssignedInvention]]:
     """The row's invention split over parallel lanes:
     `lanes` holds one (character_id, skill levels by id) per free research
@@ -433,9 +443,9 @@ def assigned_invention_lanes(
         character_id, levels = lanes[0]
         return [(character_id, assigned_invention(
             row, character_id=character_id, skill_levels_by_id=levels,
-            probability_floor=probability_floor, price_map=price_map,
+            probability_floor=probability_floor, material_books=material_books,
         ))]
-    sized = _Sized(row, price_map)
+    sized = _Sized(row, material_books)
     first_id = lanes[0][0]
     unknown = sized.unknown(first_id)
     if unknown is not None:

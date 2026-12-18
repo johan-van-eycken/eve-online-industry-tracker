@@ -257,7 +257,7 @@ def test_the_orderbook_depth_and_material_price_ttl_are_the_settings_not_config(
 
 # --- the relist broker fee ------------------------------------------------------------------
 
-def test_the_relist_broker_fee_assumption_is_the_setting(tmp_path):
+def test_the_relist_broker_fee_assumption_is_the_base_fee_setting(tmp_path):
     from eve_online_industry_tracker.application.industry.service import IndustryService
 
     mgr = _manager(tmp_path)
@@ -269,10 +269,10 @@ def test_the_relist_broker_fee_assumption_is_the_setting(tmp_path):
     assert svc._relist_broker_fee_fraction(row(0.012)) == (0.012, None)
     assert svc._relist_broker_fee_fraction(row(0.0)) == (0.0, None)
     fraction, assumed = svc._relist_broker_fee_fraction(row(None))
-    assert fraction == 0.03 and "market_defaults/default_broker_fee" in assumed
+    assert fraction == 0.03 and "industry/broker_fee_base" in assumed
     fraction, assumed = svc._relist_broker_fee_fraction({})
-    assert fraction == 0.03 and "market_defaults/default_broker_fee" in assumed
-    mgr.set("market_defaults", "default_broker_fee", 0.05)
+    assert fraction == 0.03 and "industry/broker_fee_base" in assumed
+    mgr.set("industry", "broker_fee_base", 0.05)
     assert svc._relist_broker_fee_fraction({})[0] == 0.05
 
 
@@ -306,6 +306,7 @@ def test_the_vwap_days_are_the_setting(session_provider, tmp_path):
     session.commit()
     collector = MarketDepthCollector.__new__(MarketDepthCollector)
     collector._sessions = session_provider
+    collector._state = None
     collector._admin = _manager(tmp_path)
     assert collector._compute_vwap_5d(34, 10000002) == pytest.approx(14.0)        # 5 days (the default)
     collector._admin.set("daily_planner", "planner_vwap_days", 3)
@@ -402,7 +403,7 @@ def test_a_stored_value_is_ignored_not_invalid(tmp_path, caplog):
     assert "default_region_id" in caplog.text
 
 
-@pytest.mark.parametrize("hub", sorted(MarketPricingService._MARKET_HUBS))
+@pytest.mark.parametrize("hub", sorted(MarketPricingService.MARKET_HUBS))
 def test_each_hub_is_priced_in_its_own_region_and_station(hub):
     class _Admin:
         def get(self, category, key):
@@ -411,5 +412,5 @@ def test_each_hub_is_priced_in_its_own_region_and_station(hub):
     svc = MarketPricingService(state=SimpleNamespace(admin_settings=_Admin(),
                                                      esi_service=SimpleNamespace(_region_id=1, _station_id=2)))
     context = svc._market_hub_context(hub)
-    configured = MarketPricingService._MARKET_HUBS[hub]
+    configured = MarketPricingService.MARKET_HUBS[hub]
     assert (context["region_id"], context["station_id"]) == (configured["region_id"], configured["station_id"])

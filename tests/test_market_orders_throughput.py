@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.orm import sessionmaker
 
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application.market_analysis import pricing_suggestion_service as ps
 from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as view_repo
@@ -22,7 +23,7 @@ def test_instant_sell_walks_the_buy_orders_best_first():
     assert sale["units"] == 8
     assert sale["gross"] == 77.0                      # 5 x 10 + 3 x 9
     assert round(sale["net_profit"], 2) == 17.92      # 77 x 0.96 - 8 x 7
-    assert round(sale["net_margin_pct"], 1) == 23.3
+    assert round(sale["net_margin_pct"], 1) == 24.2  # on net proceeds: 17.92 / 73.92
 
 
 def test_instant_sell_takes_only_what_the_buy_orders_hold():
@@ -46,6 +47,7 @@ def test_own_buy_orders_are_no_buyers(app_engine):
     session.close()
     svc = Service.__new__(Service)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     assert [tuple(lv) for lv in svc._get_buy_levels(type_id=34)] == [(9.0, 10)]
 
 

@@ -16,7 +16,7 @@ from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS, ESIClient, esi_get_back_to_known, transaction_key
 from eve_online_industry_tracker.infrastructure.esi_service import ESIService
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
-from eve_online_industry_tracker.infrastructure.persistence import market_order_snapshots_repo
+from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CharacterModel, CharacterWalletJournalModel \
     , CharacterWalletTransactionsModel, CharacterMarketOrdersModel, CharacterAssetsModel \
     , CharacterIndustryJobsModel \
@@ -52,6 +52,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CHAR_SKILLQUEUE,
     ESI_CHAR_IMPLANTS,
     ESI_CHAR_ORDERS,
+    ESI_CHAR_ORDERS_HISTORY,
     ESI_CHAR_ASSETS,
     ESI_CHAR_ASSETS_NAMES,
     ESI_CHAR_BLUEPRINTS,
@@ -69,11 +70,9 @@ from eve_online_industry_tracker.application.characters.asset_history import (
     sync_asset_history,
     enrich_assets_with_acquisition_costs,
 )
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, SKILL_ACCOUNTING, SKILL_BROKER_RELATIONS
 
 
-JITA_4_4_STATION_ID = 60003760
-SKILL_ID_ACCOUNTING = 16622
-SKILL_ID_BROKER_RELATIONS = 3446
 
 
 def industry_job_location_id(job: Dict[str, Any]) -> Optional[int]:
@@ -397,10 +396,12 @@ class Character:
     # -------------------
     # Save Market Orders
     # -------------------
-    def save_market_orders(self, market_orders: List[Dict[str, Any]]) -> None:
+    def save_market_orders(self, market_orders: List[Dict[str, Any]],
+                           closed_orders: Optional[List[Dict[str, Any]]] = None) -> None:
         """Save market orders to the database: the stored orders become this
         snapshot, also when it is empty (every order filled or cancelled; ESI
-        failures raise before this, a 304 gives the cached list)."""
+        failures raise before this, a 304 gives the cached list). closed_orders
+        (the order history) only go to the order issues, corp orders under the corp."""
         try:
             model_objects = [CharacterMarketOrdersModel(**order) for order in market_orders]
             self._db_app.session.query(CharacterMarketOrdersModel).filter_by(character_id=self.character_id).delete()
@@ -408,6 +409,16 @@ class Character:
                 self._db_app.session.bulk_save_objects(model_objects)
             market_order_snapshots_repo.record(
                 self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
+            market_order_issues_repo.record(
+                self._db_app.session, market_orders, owner_kind="character", owner_id=self.character_id)
+            if closed_orders:
+                market_order_issues_repo.record(
+                    self._db_app.session, [o for o in closed_orders if not o.get("is_corporation")],
+                    owner_kind="character", owner_id=self.character_id)
+                if self.corporation_id is not None:
+                    market_order_issues_repo.record(
+                        self._db_app.session, [o for o in closed_orders if o.get("is_corporation")],
+                        owner_kind="corporation", owner_id=self.corporation_id)
             self._db_app.session.commit()
 
             self.market_orders = market_orders
@@ -577,8 +588,8 @@ class Character:
                 self.save_character()
                 return
 
-            accounting_level = self._get_skill_level(skill_id=SKILL_ID_ACCOUNTING, skill_name="Accounting")
-            broker_rel_level = self._get_skill_level(skill_id=SKILL_ID_BROKER_RELATIONS, skill_name="Broker Relations")
+            accounting_level = self._get_skill_level(skill_id=SKILL_ACCOUNTING, skill_name="Accounting")
+            broker_rel_level = self._get_skill_level(skill_id=SKILL_BROKER_RELATIONS, skill_name="Broker Relations")
             sales_tax_fraction = market_fees.sales_tax_fraction(fee_settings, accounting_level=accounting_level)
 
             owner_corp_id: int | None = None
@@ -1424,6 +1435,18 @@ class Character:
     # -------------------
     # Market Orders
     # -------------------
+    def _closed_market_orders(self) -> List[Dict[str, Any]]:
+        """Closed and expired orders of the last 90 days, the character's and the corp orders it placed: the
+        corp's own order history misses some. Best-effort: a failure leaves the orders refresh as it is."""
+        try:
+            history = self._esi_client.esi_get(
+                ESI_CHAR_ORDERS_HISTORY.format(character_id=self.character_id), paginate=True)
+        except Exception as e:
+            logging.warning("Character order history unavailable for %s (%s): %s",
+                            self.character_name, self.character_id, e)
+            return []
+        return history if isinstance(history, list) else []
+
     def refresh_market_orders(self) -> None:
         """Fetch and update the character's market orders from ESI. Enrich with SDE and ESI data."""
         try:
@@ -1494,7 +1517,7 @@ class Character:
 
                 orders.append(new_order)
 
-            self.save_market_orders(orders)
+            self.save_market_orders(orders, self._closed_market_orders())
 
             # Assign loaded entries to self.market_orders for runtime access
             character_market_orders = (self._db_app.session.query(CharacterMarketOrdersModel).filter_by(character_id=self.character_id).all())
@@ -1561,11 +1584,17 @@ class Character:
             faction_ids = set(t.factionID for t in type_data_map.values() if hasattr(t, "factionID") and t.factionID is not None)
             faction_data_map = {f.id: f for f in self._db_sde.session.query(Factions).filter(Factions.id.in_(faction_ids)).all()}
             blueprint_data_map = {bp["item_id"]: bp for bp in blueprints}
+            # First row per type wins, as the per-asset scan did; raw values, 0.0 when absent.
+            adjusted_by_type: dict[Any, Any] = {}
+            average_by_type: dict[Any, Any] = {}
+            for item in market_prices:
+                adjusted_by_type.setdefault(item.get("type_id"), item.get("adjusted_price", 0.0))
+                average_by_type.setdefault(item.get("type_id"), item.get("average_price", 0.0))
             for asset in assets:
                 type_id = asset.get("type_id")
                 type_data = type_data_map.get(type_id)
-                type_adjusted_price = next((item.get("adjusted_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
-                type_average_price = next((item.get("average_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
+                type_adjusted_price = adjusted_by_type.get(type_id, 0.0)
+                type_average_price = average_by_type.get(type_id, 0.0)
                 group_data = group_data_map.get(type_data.groupID) if type_data else None
                 category_data = category_data_map.get(group_data.categoryID) if group_data else None
                 race_data = race_data_map.get(type_data.raceID) if type_data and hasattr(type_data, "raceID") else None

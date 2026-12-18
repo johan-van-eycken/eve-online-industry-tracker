@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from eve_online_industry_tracker.application.daily_planner.profitability_scorer import _sell_price
+from pricing_fakes import flat_books
 
 M = 1_000_000
 
@@ -45,7 +46,7 @@ def test_one_product_takes_at_most_its_capital_share():
     blueprints = _Blueprints(*({"item_id": i, "owner_character_id": None} for i in range(2, 9)))
     budget = WalletBudget(balance=100 * M, reserve_pct=0)          # 10M a batch; cap 25M a product
     plan = ChainPlan(decisions=[_missiles(room_runs=100)], claim_parallel_blueprint=blueprints)
-    actions = CharacterAssigner().assign(plan, [], _Chars([_char(1, 9)]), _Admin(), {34: {"vwap_5d": 1.0 * M}},
+    actions = CharacterAssigner().assign(plan, [], _Chars([_char(1, 9)]), _Admin(), flat_books({34: {"vwap_5d": 1.0 * M}}),
                                          blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget)
     jobs = _jobs(actions)
     # The 5M of cap left would cut a third job on a 10-run BPC (a remnant): none.
@@ -88,7 +89,7 @@ def test_the_capital_cap_counts_the_whole_batch_not_only_what_is_bought():
     budget = WalletBudget(balance=400 * M, reserve_pct=0)          # cap 100M a product
     decision = _parent(runs=30)                                      # 10M a run of build cost
     actions = CharacterAssigner().assign(
-        ChainPlan(decisions=[decision]), [], _Chars([_char(1)]), _Admin(), dict(PRICES),
+        ChainPlan(decisions=[decision]), [], _Chars([_char(1)]), _Admin(), flat_books(PRICES),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget, corp_material_stock={MAT: 30},
     )
     (mfg,) = _of(actions, "manufacture")

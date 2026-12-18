@@ -12,6 +12,7 @@ from eve_online_industry_tracker.application.daily_planner.models import ChainPl
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 MAT = 34
 M = 1_000_000
@@ -53,7 +54,7 @@ def _row_decision(*, type_id=100, runs=10, hours_per_run=1.0, room_runs=1000, pr
 def _assign(decisions, chars, budget=None, sub_parents=frozenset()):
     plan = ChainPlan(decisions=decisions, sub_request_parent_type_ids=frozenset(sub_parents))
     return CharacterAssigner().assign(
-        plan, [], _Chars(chars), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+        plan, [], _Chars(chars), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget,
     )
 
@@ -168,7 +169,7 @@ def test_the_assigner_records_why_the_slots_went_where_they_went():
     assigner = CharacterAssigner()
     bpc = _row_decision(type_id=200, source="owned_blueprint_copy")
     plan = ChainPlan(decisions=[_row_decision(), bpc])
-    assigner.assign(plan, [], _Chars([_char(1, 2)]), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+    assigner.assign(plan, [], _Chars([_char(1, 2)]), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
                     blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=1000 * M, reserve_pct=0))
     order = assigner.slot_order
     assert order["order"] == "profit per share of slots and capital" and order["free_slots"] == 2
@@ -220,7 +221,7 @@ def test_end_to_end_the_moved_batch_is_day_sized():
     decision.overview_row["manufacturing_job"]["time_seconds"] = 300 * HOUR / 10   # 6 minutes a run
     decision.overview_row["manufacturing_job"]["manufacturing_job_cost"] = 0.0
     actions = CharacterAssigner().assign(
-        plan, [], _Chars([_char(1, 2)]), _AdminStub(), {34: {"vwap_5d": 1.0}},
+        plan, [], _Chars([_char(1, 2)]), _AdminStub(), flat_books({34: {"vwap_5d": 1.0}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=1000 * M, reserve_pct=0),
     )
     job = [a for a in actions if a.action_type == "manufacture" and a.type_id == decision.type_id][0]

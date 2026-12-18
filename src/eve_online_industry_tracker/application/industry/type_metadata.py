@@ -23,9 +23,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable
 
+from eve_online_industry_tracker.domain.eve_constants import BLUEPRINT_CATEGORY_ID
 from eve_online_industry_tracker.infrastructure.sde.types import get_type_data
-
-BLUEPRINT_CATEGORY_ID = 9
 
 
 class TypeMetadataResolver:

@@ -4,6 +4,7 @@ from typing import Any, Callable, cast
 
 import streamlit as st
 
+from streamlit_ui.api.admin_settings import settings_values
 from streamlit_ui.api.industry_profiles import fetch_industry_profiles
 from streamlit_ui.state.session_state import ensure_state_defaults, ensure_valid_state_value
 
@@ -28,12 +29,6 @@ _MARKET_SETTING_DEFAULTS: dict[str, str] = {
     "industry_builder_market_hub": "jita",
     "industry_builder_material_price_side": "sell",
     "industry_builder_product_price_side": "sell",
-}
-_PROFIT_FILTER_DEFAULTS: dict[str, Any] = {
-    "industry_builder_positive_profit_only": True,
-    "industry_builder_min_margin_pct": 0.0,
-    "industry_builder_min_isk_per_hour": 0.0,
-    "industry_builder_min_region_daily_volume": 0,
 }
 
 
@@ -131,13 +126,16 @@ def ensure_overview_refresh_state() -> None:
             "industry_builder_product_price_side": "sell",
             "industry_builder_product_price_side_applied": "sell",
             "industry_builder_positive_profit_only": True,
-            "industry_builder_min_margin_pct": 0.0,
             "industry_builder_min_isk_per_hour": 0.0,
             "industry_builder_min_region_daily_volume": 0,
             "industry_builder_liquidity_exclude": ["Very Low", "Unknown"],
             "industry_builder_anomaly_exclude": ["High"],
         }
     )
+    # The Min Margin filter starts at the planner's minimum margin, read once while the key is unset.
+    if "industry_builder_min_margin_pct" not in st.session_state:
+        st.session_state["industry_builder_min_margin_pct"] = settings_values(
+            "daily_planner", ("planner_min_margin_pct",))[0]["planner_min_margin_pct"]
 
 
 def resolve_profile_security_status(

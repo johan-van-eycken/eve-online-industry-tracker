@@ -72,6 +72,9 @@ class _NoBlueprints:
     def prefetch(self, type_ids):
         return None
 
+    def type_name(self, type_id):
+        return ""
+
 
 class _Chars:
     def __init__(self, chars):

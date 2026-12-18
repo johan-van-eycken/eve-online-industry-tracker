@@ -95,7 +95,7 @@ def test_numeric_strings_and_the_bounds_themselves_are_accepted(tmp_path):
     assert mgr.get("daily_planner", "planner_bpo_strong_buy_days") == 45
     mgr.set("industry", "scc_surcharge", "0.04")
     assert mgr.get("industry", "scc_surcharge") == 0.04
-    mgr.set("market_defaults", "default_broker_fee", 0.2)
+    mgr.set("market_defaults", "orderbook_depth", 50)
     mgr.set("daily_planner", "planner_mineral_correlation_threshold", -1)
     assert mgr.get("daily_planner", "planner_mineral_correlation_threshold") == -1.0
 
@@ -113,10 +113,10 @@ def test_the_settings_route_answers_400_naming_the_setting_and_range(tmp_path):
 
     app = create_app()
     app.extensions["app_state"] = SimpleNamespace(admin_settings=_manager(tmp_path), db_app=None, db_sde=None, db_oauth=None)
-    response = app.test_client().put("/admin_settings", json={"market_defaults": {"default_broker_fee": 0.9}})
+    response = app.test_client().put("/admin_settings", json={"market_defaults": {"orderbook_depth": 90}})
     assert response.status_code == 400
     message = response.get_json()["message"]
-    assert "market_defaults/default_broker_fee" in message and "0.0" in message and "0.2" in message
+    assert "market_defaults/orderbook_depth" in message and "1" in message and "50" in message
 
 
 # --- a stored invalid value ---------------------------------------------------------------

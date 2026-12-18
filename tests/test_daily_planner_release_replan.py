@@ -21,6 +21,7 @@ from eve_online_industry_tracker.application.daily_planner.chain_planner import 
 from eve_online_industry_tracker.application.daily_planner.character_assigner import CharacterAssigner  # noqa: E402
 from eve_online_industry_tracker.application.daily_planner.models import ChainPlan  # noqa: E402
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 OTHER_ENCRYPTION = 99_001
 
@@ -46,7 +47,7 @@ def _t2_row(type_id, encryption, bpcs):
 
 def _assign(decisions, chars, jobs=(), skill_data=NO_SKILL_REQUIREMENTS):
     plan = decisions if isinstance(decisions, ChainPlan) else ChainPlan(decisions=list(decisions))
-    return CharacterAssigner().assign(plan, list(jobs), A._Chars(chars), A._Admin(), price_map=A.PRICES,
+    return CharacterAssigner().assign(plan, list(jobs), A._Chars(chars), A._Admin(), material_books=flat_books(A.PRICES),
                                       blueprint_data=skill_data)
 
 
@@ -90,7 +91,7 @@ def _planned_t2(type_id, name, score, encryption):
 def _plan_and_assign(decisions, bpos, bpcs, chars, jobs=(), blueprints=None, skill_data=NO_SKILL_REQUIREMENTS):
     plan = L._planner(0).plan_chain(decisions, {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": bpcs,
-        "blueprint_data": blueprints or L.BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": blueprints or L.BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
     return plan, _assign(plan, chars, jobs, skill_data)
 

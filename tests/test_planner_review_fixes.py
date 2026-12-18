@@ -13,6 +13,7 @@ from eve_online_industry_tracker.application.daily_planner.character_assigner im
 from eve_online_industry_tracker.application.daily_planner.models import ChainPlan
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from fakes import _Chars
+from pricing_fakes import flat_books
 
 
 def _timed(product, seconds=3 * 86_400):
@@ -43,9 +44,9 @@ class _AdminStub:
 def _ledger_run(decisions, order_key):
     plan = _planner(0).plan_chain(decisions, {
         "bpo_assets_by_type_id": {998: [_bpo(77, 998)]}, "bpc_assets_by_type_id": {},
-        "blueprint_data": BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     }, order_key=order_key)
-    return CharacterAssigner().assign(plan, [], A._Chars(_chars()), A._Admin(), price_map=A.PRICES,
+    return CharacterAssigner().assign(plan, [], A._Chars(_chars()), A._Admin(), material_books=flat_books(A.PRICES),
                                       blueprint_data=NO_SKILL_REQUIREMENTS)
 
 

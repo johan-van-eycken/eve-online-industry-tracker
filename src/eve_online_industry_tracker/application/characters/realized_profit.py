@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import bisect
 import json
 import logging
+import statistics
 import threading
 from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from typing import Any, Mapping
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 
 from eve_online_industry_tracker.application import market_fees
+from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value_map
 from eve_online_industry_tracker.application.characters.asset_provenance import (
     ASSET_SOURCE_INDUSTRY_BUILD,
     ASSET_SOURCE_MARKET_BUY,
@@ -33,6 +36,7 @@ from eve_online_industry_tracker.db_models import (
     IndustryProfilesModel,
     MapSolarSystems,
     CharacterAssetHistoryModel,
+    CharacterAssetsModel,
     CharacterIndustryJobsModel,
     CharacterModel,
     CharacterRealizedSalesLedgerModel,
@@ -45,11 +49,18 @@ from eve_online_industry_tracker.db_models import (
     CorporationWalletJournalModel,
     CorporationWalletTransactionsModel,
 )
+from eve_online_industry_tracker.infrastructure.models import (
+    CharacterMarketOrdersModel,
+    CorporationMarketOrdersModel,
+    MarketOrderIssueModel,
+    MarketOrderSnapshotModel,
+)
 
 
 from eve_online_industry_tracker.infrastructure.sde.industry import SdeIndustryDataMissing
 from eve_online_industry_tracker.infrastructure.sde.rig_effects import get_rig_effects_for_type_ids
 from eve_online_industry_tracker.infrastructure.sde.types import get_type_data
+from eve_online_industry_tracker.domain.eve_constants import MARKET_ORDER_MAX_DURATION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +346,203 @@ _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS = 120
 _CORP_BROKER_ATTRIBUTION_WINDOW_SECONDS = 4 * 3600
 # Max time gap between consecutive fills of the SAME order (larger gap → new order):
 _CORP_BROKER_CLUSTER_GAP_SECONDS = 90 * 60
+# A matched tax may differ this much (relative) from the corp's observed sales tax rate.
+_CORP_TAX_RATE_TOLERANCE = 0.25
+# A placement pays the full broker rate on the order's value, a modification at most about half
+# of it (the relist discount): a fee at an order's first issue of at least this share of
+# value x rate is its placement.
+_PLACEMENT_SHARE = 0.75
+# An order runs at most 90 days: its fills before its first known issue are no older.
+_MAX_ORDER_DURATION = timedelta(days=MARKET_ORDER_MAX_DURATION_DAYS)
+
+
+def _journal_entries(app_session: Any, owner_kind: str, owner_id: int, ref_type: str) -> list[Any]:
+    model, owner_column = ((CorporationWalletJournalModel, CorporationWalletJournalModel.corporation_id)
+                           if owner_kind == "corporation"
+                           else (CharacterWalletJournalModel, CharacterWalletJournalModel.character_id))
+    return (
+        app_session.query(model)
+        .filter(owner_column == int(owner_id), model.ref_type == ref_type)
+        .order_by(model.date)
+        .all()
+    )
+
+
+def _order_records(app_session: Any, owner_kind: str, owner_id: int) -> list[Any]:
+    """Every known (issued, price, volume) record of this owner's orders: a fee's date equals its order's issued."""
+    current = (app_session.query(CorporationMarketOrdersModel)
+               .filter(CorporationMarketOrdersModel.corporation_id == int(owner_id))
+               if owner_kind == "corporation"
+               else app_session.query(CharacterMarketOrdersModel)
+               .filter(CharacterMarketOrdersModel.character_id == int(owner_id),
+                       CharacterMarketOrdersModel.is_corporation.isnot(True)))
+    return [
+        *app_session.query(MarketOrderSnapshotModel).filter(
+            MarketOrderSnapshotModel.owner_kind == owner_kind, MarketOrderSnapshotModel.owner_id == int(owner_id)),
+        *current,
+        *app_session.query(MarketOrderIssueModel).filter(
+            MarketOrderIssueModel.owner_kind == owner_kind, MarketOrderIssueModel.owner_id == int(owner_id)),
+    ]
+
+
+def _fallback_fee_rates(admin_settings: Any) -> tuple[float, float]:
+    """(sales tax, broker fee) when neither the journal nor the corp director's stored market fees give a rate.
+    Accounting V: this rate only matches tax journal entries, and a corp director normally trains it."""
+    settings = market_fees.MarketFeeSettings.from_admin(admin_settings)
+    return market_fees.sales_tax_fraction(settings, accounting_level=5), settings.broker_fee_base
+
+
+def _character_fee_rates(app_session: Any, admin_settings: Any) -> dict[int, tuple[float, float]]:
+    """{character_id: (sales tax, broker fee)} of the characters whose stored market fees are known."""
+    # shortcut: the stored skills and standings are today's, so a fee or tax paid before a skill or
+    # standing change is judged at today's rate; keep dated fee snapshots if that matters.
+    rates_by_character: dict[int, tuple[float, float]] = {}
+    for character in app_session.query(CharacterModel).filter(CharacterModel.market_fees.isnot(None)).all():
+        sales_tax, broker_fee, reason = _character_market_fees(character.market_fees, admin_settings)
+        if reason is None:  # assumed fees are a guess, not this character's rate
+            rates_by_character[int(character.character_id)] = (sales_tax, broker_fee)
+    return rates_by_character
+
+
+def _order_records_since(records: list[Any], *date_attrs: str) -> datetime | None:
+    """The earliest of the records' first set date_attrs (naive): before it a sale's order may be one we never saw."""
+    dates = [d for rec in records
+             if (d := _parse_date(next((v for a in date_attrs if (v := getattr(rec, a, None))), None)))]
+    return min(d.replace(tzinfo=None) for d in dates) if dates else None
+
+
+def _director_fee_rates(app_session: Any, corporation_id: int,
+                        rates_by_character: dict[int, tuple[float, float]],
+                        admin_settings: Any) -> tuple[float, float]:
+    """(sales tax, broker fee) of the corporation's director from rates_by_character; the fallback rates without them."""
+    director = (app_session.query(CharacterModel)
+                .filter(CharacterModel.corporation_id == int(corporation_id), CharacterModel.is_corp_director.is_(True))
+                .first())
+    rates = rates_by_character.get(int(director.character_id)) if director is not None else None
+    return rates or _fallback_fee_rates(admin_settings)
+
+
+def _fallback_broker_rate(app_session: Any, owner_kind: str, owner_id: int,
+                         rates_by_character: dict[int, tuple[float, float]], admin_settings: Any) -> float:
+    """The broker rate of a fee whose payer's rate is unknown: the corp director's, or the character's own."""
+    if owner_kind == "corporation":
+        return _director_fee_rates(app_session, owner_id, rates_by_character, admin_settings)[1]
+    return (rates_by_character.get(int(owner_id)) or (None, _fallback_fee_rates(admin_settings)[1]))[1]
+
+
+def _broker_rate_cap(fee_entry: Any, broker_rate_by_character: dict[int, float] | None,
+                     fallback_broker_rate: float) -> float:
+    """Highest plausible fee / gross of a broker fee not linked to an order: its paying
+    character's (first_party_id) broker rate, else fallback_broker_rate, x 1.05."""
+    payer_rate = (broker_rate_by_character or {}).get(_safe_int(getattr(fee_entry, "first_party_id", None)))
+    return (payer_rate or fallback_broker_rate) * 1.05
+
+
+def order_broker_fees(app_session: Any, *, owner_kind: str, owner_id: int, admin_settings: Any) -> dict[int, float]:
+    """{order_id: broker fees linked to that sell order of the corporation or character}, linked and
+    capped as in Realised Profit."""
+    rates = _character_fee_rates(app_session, admin_settings)
+    return _link_order_broker_fees(
+        _journal_entries(app_session, owner_kind, owner_id, "brokers_fee"),
+        _order_records(app_session, owner_kind, owner_id),
+        {cid: rate[1] for cid, rate in rates.items()},
+        fallback_broker_rate=_fallback_broker_rate(app_session, owner_kind, owner_id, rates, admin_settings),
+    )[1]
+
+
+def _link_order_broker_fees(
+    brokers_fee_entries: list[Any],
+    order_records: list[Any] | None,
+    broker_rate_by_character: dict[int, float] | None = None,
+    fallback_broker_rate: float | None = None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, float], set[int]]:
+    """(orders, {order_id: linked broker fee}, consumed journal ids): each
+    brokers_fee entry whose date equals a sell order's `issued` (placement or
+    modification) belongs to that order, split by price x volume_remain when
+    several orders share the second, capped per order at the paying
+    character's broker rate x 1.05 (else the observed single-order rate,
+    else fallback_broker_rate). An order keeps its first (issued, price), its
+    fees' payer, and placed: its placement fee is among them."""
+    fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
+    consumed_journal_ids: set[int] = set()
+    # order_id -> type, location, volume_total, prices, {issued: weight}
+    orders: dict[int, dict[str, Any]] = {}
+    for rec in order_records or []:
+        order_id = _safe_int(getattr(rec, "order_id", None))
+        issued = _parse_date(getattr(rec, "issued", None))
+        price = _safe_float(getattr(rec, "price", None))
+        if order_id is None or issued is None or not price or getattr(rec, "is_buy_order", None):
+            continue
+        order = orders.setdefault(int(order_id), {
+            "type_id": _safe_int(getattr(rec, "type_id", None)), "location_id": None,
+            "volume_total": 0, "prices": set(), "issues": {}, "first": None, "payer": None, "placed": False,
+        })
+        order["location_id"] = order["location_id"] or _safe_int(getattr(rec, "location_id", None))
+        order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
+        order["prices"].add(round(float(price), 2))
+        # Highest remain seen for an issue is the nearest to the fee (later daily snapshots have sold units).
+        # A filled order from the order history has volume_remain 0: weigh it by volume_total.
+        weight = float(price) * (_safe_int(getattr(rec, "volume_remain", None))
+                                 or _safe_int(getattr(rec, "volume_total", None)) or 0)
+        key = issued.replace(tzinfo=None)
+        order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
+        if order["first"] is None or key < order["first"][0]:
+            order["first"] = (key, float(price))
+
+    orders_by_issued: dict[datetime, list[int]] = defaultdict(list)
+    for order_id, order in orders.items():
+        for issued in order["issues"]:
+            orders_by_issued[issued].append(order_id)
+
+    linked_fees: list[tuple[float, dict[int, float], int | None]] = []
+    for fee_entry in brokers_fee_entries:
+        fee_date = _parse_date(getattr(fee_entry, "date", None))
+        sharing = orders_by_issued.get(fee_date.replace(tzinfo=None)) if fee_date else None
+        if not sharing:
+            continue
+        fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
+        linked_fees.append((fee_amount, {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing},
+                            _safe_int(getattr(fee_entry, "first_party_id", None)), fee_date.replace(tzinfo=None)))
+        journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
+        if journal_id is not None:
+            consumed_journal_ids.add(int(journal_id))
+
+    # One fee often pays a whole batch placed in the same second. When only part of the
+    # batch is still known, cap each order at the paying character's broker rate (else the
+    # corp's observed placement rate); the rest belongs to orders we no longer know.
+    single_rates = [
+        rate for fee_amount, weights, _payer, _issued in linked_fees
+        if len(weights) == 1 and (weight := next(iter(weights.values()))) > 0
+        and 0.006 <= (rate := fee_amount / weight) <= 0.05
+    ]
+    observed_rate = statistics.median(single_rates) if single_rates else fallback_broker_rate
+    order_fee: dict[int, float] = defaultdict(float)
+    for fee_amount, weights, payer, issued in linked_fees:
+        rate = (broker_rate_by_character or {}).get(payer) or observed_rate
+        total_weight = sum(weights.values())
+        for oid, weight in weights.items():
+            share = (min(fee_amount * weight / total_weight, weight * rate * 1.05) if total_weight > 0
+                     else fee_amount / len(weights))
+            order_fee[oid] += share
+            order = orders[oid]
+            order["payer"] = payer or order["payer"]
+            if weight > 0 and issued == order["first"][0] and share >= _PLACEMENT_SHARE * weight * rate:
+                order["placed"] = True
+
+    return orders, dict(order_fee), consumed_journal_ids
+
+
+def _matching_sell_orders(orders: dict[int, dict[str, Any]], order_ids: list[int], *, unit_price: float,
+                          location_id: int | None, date: datetime) -> list[int]:
+    """The linked sell orders (of the sale's type) a sale can have filled: same location, a known price of
+    the order, after its first issue."""
+    return [
+        oid for oid in order_ids
+        if (order := orders[oid])
+        and (location_id is None or order["location_id"] is None or order["location_id"] == location_id)
+        and round(unit_price, 2) in order["prices"]
+        and date.replace(tzinfo=None) >= min(order["issues"])
+    ]
 
 
 def _parse_eve_date(date_str: Any) -> datetime | None:
@@ -348,6 +556,39 @@ def _parse_eve_date(date_str: Any) -> datetime | None:
         return None
 
 
+def _observed_tax_rate(sell_transactions: list[Any], transaction_tax_entries: list[Any],
+                       default_rate: float | None = None) -> float:
+    """Corp sales tax rate: median |tax| / gross over context_id matches, else over each sell's
+    nearest NULL-context tax within the fallback window when plausible (0.5%-8%), else default_rate."""
+    default_rate = _fallback_fee_rates(None)[0] if default_rate is None else default_rate
+    exact_by_ctx = {e.context_id: e for e in transaction_tax_entries if getattr(e, "context_id", None) is not None}
+    null_ctx = sorted(
+        ((d.replace(tzinfo=None), e) for e in transaction_tax_entries
+         if getattr(e, "context_id", None) is None and (d := _parse_eve_date(e.date))),
+        key=lambda item: item[0],
+    )
+    null_ctx_dates = [d for d, _ in null_ctx]
+    exact: list[float] = []
+    nearest: list[float] = []
+    for tx in sell_transactions:
+        gross = (_safe_float(getattr(tx, "unit_price", None)) or 0.0) * (_safe_int(getattr(tx, "quantity", None)) or 0)
+        sell_date = _parse_eve_date(getattr(tx, "date", None))
+        if gross <= 0 or sell_date is None:
+            continue
+        entry = exact_by_ctx.get(_safe_int(getattr(tx, "transaction_id", None)))
+        if entry is not None:
+            exact.append(abs(float(entry.amount)) / gross)
+            continue
+        sd = sell_date.replace(tzinfo=None)
+        i = bisect.bisect_left(null_ctx_dates, sd)
+        best = min(null_ctx[max(0, i - 1):i + 1], key=lambda item: abs((item[0] - sd).total_seconds()), default=None)
+        if best is not None and abs((best[0] - sd).total_seconds()) <= _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS:
+            rate = abs(float(best[1].amount)) / gross
+            if 0.005 <= rate <= 0.08:
+                nearest.append(rate)
+    return statistics.median(exact or nearest) if (exact or nearest) else default_rate
+
+
 def _corp_journal_fee_breakdown(
     *,
     gross_revenue: float,
@@ -358,6 +599,11 @@ def _corp_journal_fee_breakdown(
     transaction_tax_entries: list[Any],
     used_journal_ids: set[int],
     pre_computed_broker_fee: float | None = None,
+    expected_tax_rate: float | None = None,
+    tax_rate_by_character: dict[int, float] | None = None,
+    broker_rate_by_character: dict[int, float] | None = None,
+    fallback_broker_rate: float | None = None,
+    estimate_broker_fee: bool = False,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
 
@@ -366,17 +612,23 @@ def _corp_journal_fee_breakdown(
     all units in that order. It is used directly instead of date-proximity matching.
 
     For brokers_fee without pre_computed_broker_fee: date-proximity within
-    ±_CORP_FEE_MATCH_WINDOW_SECONDS.
+    ±_CORP_FEE_MATCH_WINDOW_SECONDS, only when fee / gross is at most the paying character's
+    broker rate (else fallback_broker_rate) x 1.05.
     For transaction_tax: context_id exact match first; falls back to date proximity within
-    ±_CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS when context_id is NULL.
+    ±_CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS when context_id is NULL. With expected_tax_rate
+    the fallback takes the entry whose amount is closest to gross x rate, and only within
+    ±_CORP_TAX_RATE_TOLERANCE of that rate (sells in the same seconds must not swap taxes).
+    The rate is the sales tax of the entry's paying character (first_party_id) when known.
     Each journal entry is consumed once (via used_journal_ids) to prevent double-matching.
+    With estimate_broker_fee (a sale before the corp's order records) a sale without a broker fee
+    pays gross x the seller's (the tax entry's payer) broker rate, else fallback_broker_rate.
     """
+    fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
     notes: list[str] = []
     gross = float(gross_revenue)
 
-    def _find_by_date(entries: list[Any], window: int, division: int | None) -> Any | None:
-        best_entry = None
-        best_delta: float | None = None
+    def _in_window(entries: list[Any], window: int, division: int | None) -> list[tuple[float, Any]]:
+        found: list[tuple[float, Any]] = []
         for entry in entries:
             if getattr(entry, "wallet_journal_id", None) in used_journal_ids:
                 continue
@@ -388,10 +640,12 @@ def _corp_journal_fee_breakdown(
                 sd = sell_date.replace(tzinfo=None)
                 ed = entry_date.replace(tzinfo=None)
                 delta = abs((ed - sd).total_seconds())
-                if delta <= window and (best_delta is None or delta < best_delta):
-                    best_entry = entry
-                    best_delta = delta
-        return best_entry
+                if delta <= window:
+                    found.append((delta, entry))
+        return found
+
+    def _find_by_date(entries: list[Any], window: int, division: int | None) -> Any | None:
+        return min(_in_window(entries, window, division), key=lambda item: item[0], default=(None, None))[1]
 
     def _find_tax_entry(division: int | None) -> Any | None:
         # Try exact context_id match first
@@ -413,7 +667,21 @@ def _corp_journal_fee_breakdown(
         # entries with a non-null context_id that didn't match the exact-match pass above
         # belong to a different transaction and must not be attributed here.
         null_ctx_entries = [e for e in transaction_tax_entries if getattr(e, "context_id", None) is None]
-        return _find_by_date(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)
+        if expected_tax_rate is None and tax_rate_by_character is None:
+            return _find_by_date(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)
+        if gross <= 0:
+            return None
+
+        def _deviation(e: Any) -> float:
+            rate = ((tax_rate_by_character or {}).get(_safe_int(getattr(e, "first_party_id", None)))
+                    or expected_tax_rate or _fallback_fee_rates(None)[0])
+            return abs(abs(float(_safe_float(getattr(e, "amount", None)) or 0.0)) / (gross * rate) - 1)
+
+        entries = [e for _, e in _in_window(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)]
+        best = min(entries, key=_deviation, default=None)
+        if best is None or _deviation(best) > _CORP_TAX_RATE_TOLERANCE:
+            return None
+        return best
 
     broker_fee = 0.0
     has_broker = False
@@ -428,7 +696,7 @@ def _corp_journal_fee_breakdown(
             # Reject the match when the implied broker rate is implausible — this prevents a large
             # broker fee (placed for an expensive item simultaneously) from being attributed to a
             # cheap-item sell that happens to be the nearest timestamp in the window.
-            _min_r, _max_r = 0.003, 0.25
+            _min_r, _max_r = 0.003, _broker_rate_cap(broker_entry, broker_rate_by_character, fallback_broker_rate)
             rate_ok = gross <= 0 or (_min_r <= candidate_fee / gross <= _max_r)
             if rate_ok:
                 eid = _safe_int(getattr(broker_entry, "wallet_journal_id", None))
@@ -440,7 +708,7 @@ def _corp_journal_fee_breakdown(
                 notes.append(
                     f"Broker fee match rejected by rate check "
                     f"(fee={candidate_fee:.2f}, gross={gross:.2f}, "
-                    f"rate={candidate_fee / gross:.4f} outside [{_min_r},{_max_r}])."
+                    f"rate={candidate_fee / gross:.4f} outside [{_min_r},{_max_r:.4f}])."
                 )
 
     tax_entry = _find_tax_entry(sell_division)
@@ -453,7 +721,13 @@ def _corp_journal_fee_breakdown(
         tax_fee = abs(float(_safe_float(getattr(tax_entry, "amount", None)) or 0.0))
         has_tax = True
 
-    if has_broker and has_tax:
+    if not has_broker and estimate_broker_fee and gross > 0:
+        seller = _safe_int(getattr(tax_entry, "first_party_id", None)) if tax_entry is not None else None
+        broker_fee = gross * ((broker_rate_by_character or {}).get(seller) or fallback_broker_rate)
+        notes.append("No order records of the corporation this far back; the broker fee is estimated "
+                     "from the seller's broker rate.")
+        mode = "journal_plus_estimated_broker_fee" if has_tax else "estimated_market_fees"
+    elif has_broker and has_tax:
         mode = "journal_matched"
     elif has_broker or has_tax:
         mode = "journal_partial"
@@ -574,9 +848,7 @@ def _normalize_untracked_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if unpriced_quantity > 0 and normalized.get("realized_profit") is None and net_revenue is not None:
         # A row built while untracked sales got no profit: read it with the cost-0 rule, no rebuild needed.
         normalized["realized_profit"] = float(net_revenue) - allocated_cost
-        normalized["realized_margin_fraction"] = (
-            normalized["realized_profit"] / float(net_revenue) if net_revenue > 0 else None
-        )
+        normalized["realized_margin_fraction"] = market_fees.margin(float(net_revenue), allocated_cost)
     if source_mix or priced_quantity > 0 or unpriced_quantity <= 0:
         return normalized
 
@@ -713,13 +985,60 @@ class _BaseRealizedProfitLedgerService:
         rows = query.order_by(self.ledger_model.date.desc(), self.ledger_model.transaction_id.desc()).all()
         return [_normalize_untracked_payload(self._serialize_row(row)) for row in rows]
 
+    def _walkable_lots(self, lots_by_type: Mapping[int, list[FifoLot]]) -> dict[int, list[FifoLot]]:
+        """The owner's open lots minus the pilot residuals (held_by_character_id) that pilot
+        still holds: per pilot and type, its oldest residual units up to its current on-hand
+        quantity are its own, as its own replay's FIFO prices them. Residual units beyond what the pilot
+        holds left it by a route no stamp recorded and stay in the walk. A pilot also holds the
+        units left on its own (non-corp) open sell orders. One asset and one order query."""
+        pilots = {int(lot.held_by_character_id) for lots in lots_by_type.values() for lot in lots
+                  if lot.held_by_character_id is not None}
+        if not pilots:
+            return {int(type_id): list(lots) for type_id, lots in lots_by_type.items()}
+        held: dict[tuple[int, int], int] = {
+            (int(character_id), int(type_id)): int(quantity or 0)
+            for character_id, type_id, quantity in self._app_session.query(
+                CharacterAssetsModel.character_id, CharacterAssetsModel.type_id,
+                func.sum(CharacterAssetsModel.quantity),
+            ).filter(CharacterAssetsModel.character_id.in_(pilots), CharacterAssetsModel.quantity > 0)
+            .group_by(CharacterAssetsModel.character_id, CharacterAssetsModel.type_id)
+        }
+        for character_id, type_id, quantity in self._app_session.query(
+                CharacterMarketOrdersModel.character_id, CharacterMarketOrdersModel.type_id,
+                func.sum(CharacterMarketOrdersModel.volume_remain),
+        ).filter(CharacterMarketOrdersModel.character_id.in_(pilots),
+                 CharacterMarketOrdersModel.is_corporation.isnot(True),
+                 CharacterMarketOrdersModel.is_buy_order.isnot(True),
+                 CharacterMarketOrdersModel.volume_remain > 0,
+                 ).group_by(CharacterMarketOrdersModel.character_id, CharacterMarketOrdersModel.type_id):
+            key = (int(character_id), int(type_id))
+            held[key] = held.get(key, 0) + int(quantity or 0)
+        out: dict[int, list[FifoLot]] = {}
+        for type_id, lots in lots_by_type.items():
+            kept: list[FifoLot] = []
+            # shortcut: the pilot's own walk can start on non-residual lots of its queue (units still in its
+            # ledger the corp never saw), so it may price fewer residual units than it holds; skipping the
+            # oldest residuals up to the held count matches it only when its queue is residuals first.
+            # Upgrade by skipping exactly the residual units the pilot's fifo_unit_costs walk takes.
+            for lot in lots:  # oldest first: the pilot's own FIFO prices its oldest units
+                if lot.held_by_character_id is not None:
+                    key = (int(lot.held_by_character_id), int(type_id))
+                    skipped = min(int(lot.quantity or 0), held.get(key, 0))
+                    if skipped:
+                        held[key] -= skipped
+                        lot = replace(lot, quantity=int(lot.quantity or 0) - skipped)
+                kept.append(lot)
+            out[int(type_id)] = kept
+        return out
+
     def next_fifo_unit_costs(self, *, owner_id: int) -> dict[int, tuple[float | None, str]]:
         """{type_id: (unit cost of its oldest lot still open after replaying
         every buy, build, sale and job input, short source label)} from one
         replay of the owner; (None, reason) when that lot has no cost. Types
-        with an empty queue are left out. Read-only: no ledger rows."""
+        with an empty queue are left out. A pilot residual the pilot still
+        holds is no lot of the owner (_walkable_lots). Read-only: no ledger rows."""
         out: dict[int, tuple[float | None, str]] = {}
-        for type_id, lots in self._replay_owner(owner_id=int(owner_id))["lots_by_type"].items():
+        for type_id, lots in self._walkable_lots(self._replay_owner(owner_id=int(owner_id))["lots_by_type"]).items():
             head = next((lot for lot in lots if int(lot.quantity or 0) > 0), None)
             if head is None:
                 continue
@@ -730,6 +1049,32 @@ class _BaseRealizedProfitLedgerService:
                     str(head.reference_type or head.source).replace("_", " "), int(head.reference_id)))
             else:
                 out[int(type_id)] = (float(head.unit_price), f"fifo: {head.source or 'unknown'}")
+        return out
+
+    def fifo_unit_costs(
+        self, *, owner_id: int, quantities: Mapping[int, int],
+    ) -> dict[int, tuple[float | None, str, int]]:
+        """{type_id: (quantity-weighted unit cost of the oldest quantities[type_id] open
+        units, over the priced ones, short label, priced units)} from one replay of the
+        owner; (None, reason, 0) when none of them is priced. A pilot residual the pilot
+        still holds is skipped (_walkable_lots). Read-only: no ledger rows."""
+        lots_by_type = self._walkable_lots(self._replay_owner(owner_id=int(owner_id))["lots_by_type"])
+        out: dict[int, tuple[float | None, str, int]] = {}
+        for type_id, quantity in quantities.items():
+            remaining, total_cost, priced = int(quantity), 0.0, 0
+            for lot in lots_by_type.get(int(type_id)) or []:
+                if remaining <= 0:
+                    break
+                take = min(remaining, int(lot.quantity or 0))
+                if take <= 0:
+                    continue
+                remaining -= take
+                unit_price = _safe_float(lot.unit_price)
+                if unit_price is not None and unit_price > 0:
+                    total_cost += take * unit_price
+                    priced += take
+            out[int(type_id)] = ((total_cost / priced, f"fifo: {priced} of {int(quantity)} units priced", priced)
+                                 if priced else (None, f"fifo: no priced open lot of type {int(type_id)}", 0))
         return out
 
     def _facility_reductions(self, job: Any) -> tuple[float, ...] | None:
@@ -893,13 +1238,7 @@ class _BaseRealizedProfitLedgerService:
                 }
             )
 
-        market_price_map = {
-            int(row.get("type_id")): float(row.get("average_price") or row.get("adjusted_price"))
-            for row in self._market_prices
-            if isinstance(row, dict)
-            and _safe_int(row.get("type_id")) is not None
-            and _safe_float(row.get("average_price") or row.get("adjusted_price")) is not None
-        }
+        market_price_map = ccp_value_map(self._market_prices, "valuation")
         for job in industry_jobs:
             lot = completed_job_output_lot(job, sde_session=self._sde_session, market_price_map=market_price_map)
             if lot is None:
@@ -1458,7 +1797,21 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         raw_market_fees = getattr(character, "market_fees", None) if character is not None else None
         sales_tax_fraction, broker_fee_fraction, fee_reason = _character_market_fees(
             raw_market_fees, self._admin_settings)
+        records = _order_records(self._app_session, "character", owner_id)
+        rates = _character_fee_rates(self._app_session, self._admin_settings)
+        orders, order_fee, _consumed = _link_order_broker_fees(
+            _journal_entries(self._app_session, "character", owner_id, "brokers_fee"), records,
+            {cid: rate[1] for cid, rate in rates.items()},
+            fallback_broker_rate=_fallback_broker_rate(self._app_session, "character", owner_id, rates, self._admin_settings))
+        orders_by_type: dict[int | None, list[int]] = defaultdict(list)
+        for order_id, order in orders.items():
+            orders_by_type[order["type_id"]].append(order_id)
         return {
+            "orders": orders,
+            "order_fee": order_fee,
+            "orders_by_type": orders_by_type,
+            # The first time we saw this character's orders.
+            "order_records_since": _order_records_since(records, "snapshot_date", "captured_at"),
             "sales_tax_fraction": sales_tax_fraction,
             "broker_fee_fraction": broker_fee_fraction,
             "fee_reason": fee_reason,
@@ -1471,17 +1824,47 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             gross_revenue=float(gross_revenue),
             journal=journal,
         )
-        return _apply_estimated_market_fees(
+        linked_broker_fee, broker_note = self._linked_broker_fee(owner_context)
+        if broker_note:
+            notes.append(broker_note)
+        other_fees, sales_tax, net, mode, notes = _apply_estimated_market_fees(
             gross_revenue=float(gross_revenue),
             sales_tax_amount=float(sales_tax_amount),
             other_fees_amount=float(other_fees_amount),
             fee_capture_mode=fee_capture_mode,
             notes=notes,
             sales_tax_fraction=_safe_float(owner_context.get("sales_tax_fraction")),
-            broker_fee_fraction=_safe_float(owner_context.get("broker_fee_fraction")),
+            broker_fee_fraction=(_safe_float(owner_context.get("broker_fee_fraction"))
+                                 if linked_broker_fee is None else None),
             journal=journal,
             fee_reason=owner_context.get("fee_reason"),
         )
+        if not linked_broker_fee:
+            return other_fees, sales_tax, net, mode, notes
+        return (other_fees + linked_broker_fee, sales_tax, max(0.0, net - linked_broker_fee), mode, notes)
+
+    @staticmethod
+    def _linked_broker_fee(owner_context: dict[str, Any]) -> tuple[float | None, str | None]:
+        """(the sale's broker fee from its sell order's paid fees, a note); None: estimate it from the rate."""
+        tx = owner_context.get("current_tx")
+        date = _parse_date(getattr(tx, "date", None))
+        since = owner_context.get("order_records_since")
+        if date is None or since is None or date.replace(tzinfo=None) < since:
+            return None, "No order records of this character this far back; the broker fee is estimated."
+        orders, order_fee = owner_context["orders"], owner_context["order_fee"]
+        candidates = _matching_sell_orders(
+            orders, owner_context["orders_by_type"].get(_safe_int(getattr(tx, "type_id", None)), []),
+            unit_price=float(_safe_float(getattr(tx, "unit_price", None)) or 0.0),
+            location_id=_safe_int(getattr(tx, "location_id", None)), date=date)
+        if not candidates:
+            return 0.0, "Matches none of the character's known sell orders: a sale into a buy order, no broker fee."
+        # Several open orders at that price: the most recently placed one.
+        order_id = max(candidates, key=lambda oid: min(orders[oid]["issues"]))
+        if not order_fee.get(order_id) or not orders[order_id]["volume_total"]:
+            return None, "The sell order's broker fees are not in the wallet journal; the broker fee is estimated."
+        quantity = _safe_int(getattr(tx, "quantity", None)) or 0
+        return order_fee[order_id] / orders[order_id]["volume_total"] * quantity, (
+            "Broker fees are the sell order's paid placement and modification fees per unit.")
 
 
 class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
@@ -1832,7 +2215,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                         uncancelled[int(type_id)] += to_place
                     type_lots.append(replace(stamp, quantity=to_place))
             type_lots.extend(
-                lot for _, lot in residuals if lot.quantity and (lot.reference_type, lot.reference_id) not in stamped_keys)
+                replace(lot, held_by_character_id=owner) for owner, lot in residuals
+                if lot.quantity and (lot.reference_type, lot.reference_id) not in stamped_keys)
         return dict(uncancelled)
 
     def _load_owner_context(self, *, owner_id: int) -> dict[str, Any]:
@@ -1851,19 +2235,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         Transaction tax: matched by context_id when available, with a narrow date-proximity
         fallback for entries where context_id is NULL (common for corp journal entries).
         """
-        def _query_by_ref_type(ref_type: str) -> list[Any]:
-            return (
-                self._app_session.query(CorporationWalletJournalModel)
-                .filter(
-                    CorporationWalletJournalModel.corporation_id == int(owner_id),
-                    CorporationWalletJournalModel.ref_type == ref_type,
-                )
-                .order_by(CorporationWalletJournalModel.date)
-                .all()
-            )
-
-        brokers_fee_entries = _query_by_ref_type("brokers_fee")
-        transaction_tax_entries = _query_by_ref_type("transaction_tax")
+        brokers_fee_entries = _journal_entries(self._app_session, "corporation", owner_id, "brokers_fee")
+        transaction_tax_entries = _journal_entries(self._app_session, "corporation", owner_id, "transaction_tax")
 
         sell_transactions = (
             self._app_session.query(CorporationWalletTransactionsModel)
@@ -1874,15 +2247,31 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             .all()
         )
 
+        order_records = _order_records(self._app_session, "corporation", owner_id)
+        rates_by_character = _character_fee_rates(self._app_session, self._admin_settings)
+        director_tax, director_broker = _director_fee_rates(self._app_session, owner_id, rates_by_character, self._admin_settings)
+
+        estimated_placement_tx_ids: set[int] = set()
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
             sell_transactions=sell_transactions,
             brokers_fee_entries=brokers_fee_entries,
+            order_records=order_records,
+            broker_rate_by_character={cid: rates[1] for cid, rates in rates_by_character.items()},
+            fallback_broker_rate=director_broker,
+            estimated_tx_ids=estimated_placement_tx_ids,
         )
 
         return {
             "brokers_fee_entries": brokers_fee_entries,
             "transaction_tax_entries": transaction_tax_entries,
+            "expected_tax_rate": _observed_tax_rate(sell_transactions, transaction_tax_entries, director_tax),
+            "tax_rate_by_character": {cid: rates[0] for cid, rates in rates_by_character.items()},
+            "broker_rate_by_character": {cid: rates[1] for cid, rates in rates_by_character.items()},
+            "fallback_broker_rate": director_broker,
             "per_unit_broker_fees": per_unit_broker_fees,
+            "estimated_placement_tx_ids": estimated_placement_tx_ids,
+            # The corp's earliest known order issue: the order history reaches back to it.
+            "order_records_since": _order_records_since(order_records, "issued"),
             # Initialise used_journal_ids with entries already consumed by pre-computation
             # so the date-proximity fallback cannot re-match them for other sells.
             "used_journal_ids": set(pre_consumed_journal_ids),
@@ -1892,27 +2281,47 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
     def _precompute_per_unit_broker_fees(
         sell_transactions: list[Any],
         brokers_fee_entries: list[Any],
+        order_records: list[Any] | None = None,
+        broker_rate_by_character: dict[int, float] | None = None,
+        fallback_broker_rate: float | None = None,
+        estimated_tx_ids: set[int] | None = None,
     ) -> tuple[dict[int, float], set[int]]:
         """Proportionally split corp market order broker fees across individual sell transactions.
 
         Returns (per_unit_broker_fee_by_tx_id, consumed_journal_ids).
 
-        For each broker_fee journal entry (processed oldest-first):
+        Order-linked first (order_records: snapshot, current and issue rows of the corp's orders):
+        a fee whose date equals a sell order's `issued` (placement or modification) belongs
+        to that order, split by price x volume_remain when several orders share the second.
+        A sell linked to exactly one order (type, location, a known price, after its first
+        issue) pays that order's fees / volume_total per unit. Those fees and sells are
+        left out of the cluster fallback below.
+
+        A known order without a linked placement (placed or modified before we recorded every
+        issued) pays an estimated placement, volume_total x its first price x its payer's broker
+        rate (else fallback_broker_rate), per unit over all its fills, on top of its linked fees,
+        unless the cluster fallback linked a placement to its fills. Its fills are the sells
+        linked to it and, before its first issue, those of its type and place at another price
+        when no other unplaced order could have made them and they fit its volume_total. Their
+        transaction ids are added to estimated_tx_ids.
+
+        Cluster fallback, for each remaining broker_fee journal entry (oldest-first):
         1. Find unmatched sell transactions that occurred AFTER the fee within
            _CORP_BROKER_ATTRIBUTION_WINDOW_SECONDS.
         2. Group those sells by (type_id, unit_price).
         3. Within each group, take the first cluster of consecutive sells separated by
            at most _CORP_BROKER_CLUSTER_GAP_SECONDS (longer gaps indicate a new order).
         4. If fee_amount / (cluster units × unit_price) falls in a plausible broker-rate
-           range (0.3%–25%), split fee_amount over the cluster by each sell's share of its value.
+           range (0.3% up to the paying character's broker rate, else fallback_broker_rate, x 1.05),
+           split fee_amount over the cluster by each sell's share of its value.
         5. Try groups in order of earliest first sell (the order that started filling
            soonest after the fee was paid is the most likely match).
         """
         if not brokers_fee_entries or not sell_transactions:
             return {}, set()
+        fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
 
         _MIN_RATE = 0.003
-        _MAX_RATE = 0.25
 
         # Index sell transactions
         sell_data: list[tuple[datetime, int, int, float, int]] = []
@@ -1932,8 +2341,60 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         sell_data.sort(key=lambda s: s[0])
 
         matched_tx_ids: set[int] = set()
-        consumed_journal_ids: set[int] = set()
         per_unit_broker_fee: dict[int, float] = {}
+
+        orders, order_fee, consumed_journal_ids = _link_order_broker_fees(
+            brokers_fee_entries, order_records, broker_rate_by_character, fallback_broker_rate)
+        orders_by_type: dict[int | None, list[int]] = defaultdict(list)
+        for order_id, order in orders.items():
+            orders_by_type[order["type_id"]].append(order_id)
+
+        tx_location = {
+            _safe_int(getattr(tx, "transaction_id", None)): _safe_int(getattr(tx, "location_id", None))
+            for tx in sell_transactions
+        }
+        fills: dict[int, list[tuple[datetime, int, int, float, int]]] = defaultdict(list)
+        for sell in sell_data:
+            date, tx_id, type_id, unit_price, quantity = sell
+            candidates = _matching_sell_orders(orders, orders_by_type.get(type_id, []), unit_price=unit_price,
+                                               location_id=tx_location.get(tx_id), date=date)
+            if len(candidates) == 1:
+                fills[candidates[0]].append(sell)
+            # An order with no matched fee (placed before our snapshots) is left to the fallback.
+            if len(candidates) == 1 and order_fee.get(candidates[0]) and orders[candidates[0]]["volume_total"] > 0:
+                order = orders[candidates[0]]
+                per_unit_broker_fee[tx_id] = order_fee[candidates[0]] / order["volume_total"] * quantity
+                matched_tx_ids.add(tx_id)
+        order_linked_tx_ids = set(matched_tx_ids)
+
+        # A sell at another price before an unplaced order's first issue filled it at a price it
+        # had before a modification we never saw, if no other unplaced order could have been open.
+        # shortcut: an order we never knew of could also have made it; volume_total is the only check.
+        filled = {sell[1] for order_fills in fills.values() for sell in order_fills}
+        earlier_fills: dict[int, list[tuple[datetime, int, int, float, int]]] = defaultdict(list)
+        for sell in sell_data:
+            location_id = tx_location.get(sell[1])
+            open_then = [
+                oid for oid in orders_by_type.get(sell[2], [])
+                if not orders[oid]["placed"]
+                and (location_id is None or orders[oid]["location_id"] in (None, location_id))
+                and timedelta(0) < orders[oid]["first"][0] - sell[0].replace(tzinfo=None) <= _MAX_ORDER_DURATION
+            ]
+            if sell[1] not in filled and len(open_then) == 1:
+                earlier_fills[open_then[0]].append(sell)
+        for oid, order_fills in earlier_fills.items():
+            if sum(sell[4] for sell in (*fills.get(oid, ()), *order_fills)) <= orders[oid]["volume_total"]:
+                fills[oid].extend(order_fills)
+
+        placement_per_unit: dict[int, float] = {}
+        for oid, order_fills in fills.items():
+            order = orders[oid]
+            if order["placed"] or not order["volume_total"]:
+                continue
+            earliest = min(order_fills)
+            first_price = earliest[3] if earliest[0].replace(tzinfo=None) < order["first"][0] else order["first"][1]
+            placement_per_unit[oid] = first_price * (
+                (broker_rate_by_character or {}).get(order["payer"]) or fallback_broker_rate)
 
         fee_entries_sorted = sorted(
             brokers_fee_entries,
@@ -1943,12 +2404,14 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         for fee_entry in fee_entries_sorted:
             fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
             journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
-            if fee_amount <= 0:
+            if fee_amount <= 0 or (journal_id is not None and int(journal_id) in consumed_journal_ids):
                 continue
             fee_date = _parse_date(getattr(fee_entry, "date", None))
             if fee_date is None:
                 continue
             fee_date_naive = fee_date.replace(tzinfo=None)
+            # Above the cap the fee is another order's placement: not charged here, not clipped.
+            max_rate = _broker_rate_cap(fee_entry, broker_rate_by_character, fallback_broker_rate)
 
             # Unmatched sells that occurred after this fee within the attribution window
             candidates: list[tuple[datetime, int, int, float, int]] = [
@@ -1992,7 +2455,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                 if cluster_value <= 0:
                     continue
                 implied_rate = fee_amount / cluster_value
-                if _MIN_RATE <= implied_rate <= _MAX_RATE:
+                if _MIN_RATE <= implied_rate <= max_rate:
                     best_fee_by_tx_id = {s[1]: fee_amount * s[3] * s[4] / cluster_value for s in cluster}
                     break  # Take first valid group (earliest sells after the fee)
 
@@ -2001,6 +2464,17 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                 matched_tx_ids.update(best_fee_by_tx_id)
                 if journal_id is not None:
                     consumed_journal_ids.add(int(journal_id))
+
+        for oid, per_unit in placement_per_unit.items():
+            order_fills = fills[oid]
+            cluster_fee = sum(per_unit_broker_fee.get(sell[1], 0.0) for sell in order_fills
+                              if sell[1] not in order_linked_tx_ids)
+            if cluster_fee >= _PLACEMENT_SHARE * per_unit * orders[oid]["volume_total"]:
+                continue  # the fallback found its placement
+            for sell in order_fills:
+                per_unit_broker_fee[sell[1]] = per_unit_broker_fee.get(sell[1], 0.0) + per_unit * sell[4]
+                if estimated_tx_ids is not None:
+                    estimated_tx_ids.add(sell[1])
 
         return per_unit_broker_fee, consumed_journal_ids
 
@@ -2019,8 +2493,9 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
 
         per_unit_broker_fees: dict[int, float] = owner_context.get("per_unit_broker_fees") or {}
         pre_computed_broker_fee = per_unit_broker_fees.get(int(sell_transaction_id)) if sell_transaction_id is not None else None
+        since = owner_context.get("order_records_since")
 
-        return _corp_journal_fee_breakdown(
+        broker, tax, net, mode, notes = _corp_journal_fee_breakdown(
             gross_revenue=float(gross_revenue),
             sell_date=sell_date,
             sell_transaction_id=sell_transaction_id,
@@ -2029,7 +2504,18 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             transaction_tax_entries=owner_context.get("transaction_tax_entries") or [],
             used_journal_ids=used_journal_ids,
             pre_computed_broker_fee=pre_computed_broker_fee,
+            expected_tax_rate=_safe_float(owner_context.get("expected_tax_rate")),
+            tax_rate_by_character=owner_context.get("tax_rate_by_character"),
+            broker_rate_by_character=owner_context.get("broker_rate_by_character"),
+            fallback_broker_rate=owner_context.get("fallback_broker_rate"),
+            # Without any order records the corp keeps its journal-only fees.
+            estimate_broker_fee=sell_date is not None and since is not None and sell_date.replace(tzinfo=None) < since,
         )
+        if sell_transaction_id is not None and sell_transaction_id in (owner_context.get("estimated_placement_tx_ids") or ()):
+            notes.append("The sell order's placement fee was not linked from the wallet journal; it is estimated "
+                         "from its first price and the seller's broker rate.")
+            mode = "journal_plus_estimated_broker_fee" if mode == "journal_matched" else "estimated_market_fees"
+        return broker, tax, net, mode, notes
 
 
 

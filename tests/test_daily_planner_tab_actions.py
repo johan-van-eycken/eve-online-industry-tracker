@@ -240,3 +240,8 @@ def test_the_steps_count_what_is_left():
         ("Buy materials", "1 item(s) · 3.00M ISK → Shopping List", False),
         ("Start jobs", "2 job(s) on 2 pilot(s)", False),
     ]
+
+
+def test_a_stock_job_waits_on_its_component_stock_line():
+    assert tab_actions.waiting_on({"action_type": "sub_manufacture", "short_type_ids": "34"},
+                                  {"component_stock": {34: "Tritanium"}}) == ["Tritanium"]

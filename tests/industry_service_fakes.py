@@ -31,6 +31,9 @@ def _build_service(
     service = object.__new__(IndustryService)
     service._state = SimpleNamespace(esi_service=None)  # type: ignore[attr-defined]
     service._sessions = None  # type: ignore[attr-defined]
+    # No market depth cache: the order-book prices stand (test_overview_recent_trade_price.py covers it;
+    # tests/conftest.py restores the method after each test).
+    MarketPricingService.product_prices = lambda self, price_map, hub: price_map  # type: ignore[method-assign]
     # Blueprints in active industry jobs (none unless a test says so).
     service._active_job_blueprint_item_ids = MethodType(  # type: ignore[attr-defined]
         lambda self: set(busy_blueprint_item_ids or ()), service,
@@ -61,8 +64,6 @@ def _build_service(
         lambda self, *, owned_blueprints_scope, **kwargs: owned_item_inventory or ({}, {}),
         service,
     )
-    # No market depth cache: the order-book prices stand (test_overview_recent_trade_price.py covers it).
-    service._priced_at_recent_trades = MethodType(lambda self, price_map, hub: price_map, service)  # type: ignore[attr-defined]
     service._get_adjusted_market_price_map = MethodType(  # type: ignore[attr-defined]
         lambda self: adjusted_price_map,
         service,

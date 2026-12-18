@@ -25,6 +25,7 @@ from eve_online_industry_tracker.application.daily_planner.models import ChainPl
 from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import ShoppingListBuilder
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from fakes import _NoBlueprints, _Chars
+from pricing_fakes import flat_books
 
 SCIENCE_A, SCIENCE_B, ENCRYPTION = 11433, 11454, 21790
 DATACORE_A, DATACORE_B, DECRYPTOR = 20416, 20417, 34201
@@ -171,7 +172,7 @@ def _plan(row, *, stage="invention"):
 
 def _assign(row, chars, jobs=(), admin=None, *, stage="invention"):
     return CharacterAssigner().assign(
-        _plan(row, stage=stage), list(jobs), _Chars(chars), admin or _Admin(), price_map=PRICES,
+        _plan(row, stage=stage), list(jobs), _Chars(chars), admin or _Admin(), material_books=flat_books(PRICES),
      blueprint_data=NO_SKILL_REQUIREMENTS)
 
 
@@ -182,7 +183,7 @@ def _invent(row, chars, jobs=(), admin=None):
 
 def _buy(action):
     items = ShoppingListBuilder().build(
-        assigned_actions=[action], corp_assets=[], market_depth_cache=PRICES, admin_settings=_Admin(),
+        assigned_actions=[action], corp_assets=[], material_books=flat_books(PRICES), admin_settings=_Admin(),
         blueprint_data=BLUEPRINTS, meta_resolver=_NoBlueprints(),
     )
     return {i.type_id: i.quantity for i in items}
@@ -247,12 +248,29 @@ def test_the_admin_floor_applies_to_the_assigned_pilot():
     assert invent.runs == 5
 
 
+@pytest.fixture(autouse=True)
+def _fresh_floor_warnings():
+    """The floor warning is deduplicated per process: each test starts without the earlier ones."""
+    from eve_online_industry_tracker.application.daily_planner import assigned_invention
+    assigned_invention._WARNED_FLOORS.clear()
+    yield
+    assigned_invention._WARNED_FLOORS.clear()
+
+
 def test_a_bad_floor_value_warns_and_uses_the_default(caplog):
     with caplog.at_level(logging.WARNING):
         invent = _invent(_row(), [_best_inventor(), _weaker_pilot()], jobs=[_busy(BEST_ID)], admin=_Admin(floor="x"))
     assert invent.invention_probability == pytest.approx(0.417)
     assert any(r.levelno == logging.WARNING and "invention_probability_floor" in r.getMessage()
                for r in caplog.records)
+
+
+def test_a_bad_floor_value_warns_once_per_value(caplog):
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            _invent(_row(), [_best_inventor(), _weaker_pilot()], jobs=[_busy(BEST_ID)], admin=_Admin(floor="y"))
+    assert sum("invention_probability_floor" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_without_a_decryptor_only_the_datacores_scale():
@@ -346,7 +364,7 @@ def test_loaded_skills_without_the_items_skills_cannot_invent(skills, caplog):
     no invent action (never another pilot's chance), and the reason."""
     plan = _plan(_row())
     actions = CharacterAssigner().assign(
-        plan, [_busy(BEST_ID)], _Chars([_best_inventor(), _weaker_pilot(skills=skills)]), _Admin(), price_map=PRICES,
+        plan, [_busy(BEST_ID)], _Chars([_best_inventor(), _weaker_pilot(skills=skills)]), _Admin(), material_books=flat_books(PRICES),
      blueprint_data=NO_SKILL_REQUIREMENTS)
     assert [a for a in actions if a.action_type == "invent"] == []
     assert "no invention today: no free pilot with the invention skills" in plan.decisions[0].decision_reason
@@ -544,7 +562,7 @@ def test_two_free_inventors_get_one_invent_action_each_at_their_own_chance():
 def test_the_shopping_list_buys_the_lanes_attempts_summed():
     invents = _invents(_row(), [_best_inventor(), _second_inventor()])
     items = ShoppingListBuilder().build(
-        assigned_actions=invents, corp_assets=[], market_depth_cache=PRICES, admin_settings=_Admin(),
+        assigned_actions=invents, corp_assets=[], material_books=flat_books(PRICES), admin_settings=_Admin(),
         blueprint_data=BLUEPRINTS, meta_resolver=_NoBlueprints(),
     )
     bought = {i.type_id: i.quantity for i in items}
@@ -655,7 +673,7 @@ NO_MANUFACTURE_NOTE = "no manufacture until a T2 BPC exists"
 
 def _buy_all(actions):
     items = ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=[], market_depth_cache=PRICES, admin_settings=_Admin(),
+        assigned_actions=actions, corp_assets=[], material_books=flat_books(PRICES), admin_settings=_Admin(),
         blueprint_data=BLUEPRINTS, meta_resolver=_NoBlueprints(),
     )
     return {i.type_id: i.quantity for i in items}
@@ -742,7 +760,7 @@ def test_two_rows_share_the_t1_bpc_runs_on_hand_once():
     plan = ChainPlan(decisions=[_decision(first, stage="copying", score=2.0),
                                 _decision(second, stage="copying", type_id=12346, score=1.0)])
     chars = [_best_inventor(), _second_inventor(), _copier(), {**_copier(), "character_id": 9, "character_name": "C2"}]
-    actions = CharacterAssigner().assign(plan, [], _Chars(chars), _Admin(), price_map=PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, [], _Chars(chars), _Admin(), material_books=flat_books(PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     invents_first = [a for a in actions if a.action_type == "invent" and a.type_id == 12345]
     invents_second = [a for a in actions if a.action_type == "invent" and a.type_id == 12346]
     assert sum(a.runs for a in invents_first) == 4

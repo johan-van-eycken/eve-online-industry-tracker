@@ -19,6 +19,7 @@ from eve_online_industry_tracker.application.daily_planner.models import ChainPl
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from eve_online_industry_tracker.infrastructure.sde.blueprints import SDE_ACTIVITIES
 from fakes import _Chars
+from pricing_fakes import flat_books
 
 # T1 BPO 998 makes 12344 and invents into T2 blueprint 1999 (makes 12345);
 # no activity needs a skill.
@@ -56,7 +57,7 @@ def _one_slot_pilot():
 def _stock_pass(decisions, chars, bpcs, *, budget=None, min_bpc=3, min_invented=3, jobs=()):
     assigner = CharacterAssigner()
     actions = assigner.assign(
-        ChainPlan(decisions=decisions), list(jobs), _Chars(chars), A._Admin(), dict(A.PRICES),
+        ChainPlan(decisions=decisions), list(jobs), _Chars(chars), A._Admin(), flat_books(A.PRICES),
         blueprint_data=BLUEPRINTS, budget=budget,
         blueprint_stock={
             "bpo_assets_by_type_id": {998: [L._bpo(77, 998)]}, "bpc_assets_by_type_id": bpcs,
@@ -164,7 +165,7 @@ def test_invent_counts_running_inventions():
 def test_no_stock_pass_without_inputs():
     assigner = CharacterAssigner()
     actions = assigner.assign(
-        ChainPlan(decisions=[_t2_skip_row()]), [], _Chars([A._copier()]), A._Admin(), dict(A.PRICES),
+        ChainPlan(decisions=[_t2_skip_row()]), [], _Chars([A._copier()]), A._Admin(), flat_books(A.PRICES),
         blueprint_data=BLUEPRINTS,
     )
     assert actions == []
@@ -188,7 +189,7 @@ def test_copy_gap_without_own_row_ranks_by_its_t2_dependant():
     assigner = CharacterAssigner()
     actions = assigner.assign(
         ChainPlan(decisions=[_t1_row(5000, margin=10.0), _t2_skip_row()]), [], _Chars([_one_slot_pilot()]),
-        A._Admin(), dict(A.PRICES), blueprint_data=blueprints,
+        A._Admin(), flat_books(A.PRICES), blueprint_data=blueprints,
         blueprint_stock={
             "bpo_assets_by_type_id": {998: [L._bpo(77, 998)], 500: [L._bpo(55, 500)]}, "bpc_assets_by_type_id": {},
             "busy_blueprint_item_ids": set(), "min_bpc": 3, "min_invented": 0,
@@ -216,9 +217,10 @@ def test_service_passes_the_stock_inputs():
     seen = {}
     svc = DailyPlannerService.__new__(DailyPlannerService)
     svc._admin, svc._characters = None, None
+    svc._repo = SimpleNamespace(manufacture_plan_counts=lambda window: {})
     svc._character_assigner = SimpleNamespace(assign=lambda **kw: seen.update(kw) or [])
     phase1 = {
-        "industry_jobs": [], "price_map": {}, "market_depth_cache": {}, "blueprint_data": {},
+        "industry_jobs": [], "material_books": flat_books({}), "market_depth_cache": {}, "blueprint_data": {},
         "wallet_budget": None, "corp_material_stock": {}, "bpo_assets_by_type_id": {998: ["bpo"]},
         "bpc_assets_by_type_id": {998: ["bpc"]}, "busy_blueprint_item_ids": {7},
     }

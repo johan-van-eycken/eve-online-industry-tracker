@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from eve_online_industry_tracker.application.characters.realized_profit import order_broker_fees
 from eve_online_industry_tracker.application.market_pricing.order_values import (
     NA_STATUS,
     book_comparison,
@@ -22,8 +23,30 @@ from eve_online_industry_tracker.application.market_pricing.order_values import 
 )
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
+from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import MARKET_ORDER_MAX_DURATION_DAYS
 
 Book = dict[int, list[dict[str, Any]]]
+
+
+def paid_order_broker_fees(state: Any, *, owner_kind: str, owner_id: int | None) -> dict[int, float]:
+    """{order_id: broker fees linked to that sell order of the corporation or character}; {} (priced at
+    the broker rate) when the owner or its journal cannot be read."""
+    if not owner_id:
+        return {}
+    try:
+        app_session = StateSessionProvider(state=state).app_session()
+    except RuntimeError as exc:  # no app database
+        logging.warning("%s %s: paid broker fees unavailable, broker rate used: %s", owner_kind, owner_id, exc)
+        return {}
+    try:
+        return order_broker_fees(app_session, owner_kind=owner_kind, owner_id=int(owner_id),
+                                 admin_settings=state.admin_settings)
+    except SQLAlchemyError as exc:
+        logging.warning("%s %s: paid broker fees unavailable, broker rate used: %s", owner_kind, owner_id, exc)
+        return {}
+    finally:
+        app_session.close()
 
 #: The pricing suggestion's fields copied onto an enriched sell order, as (order key, suggestion key).
 _ADVISED_FIELDS = (
@@ -41,6 +64,8 @@ _ADVISED_FIELDS = (
     ("break_even_price", "break_even_price"),
     ("net_margin_pct_advised", "net_margin_pct_advised"),
     ("net_margin_pct_current", "net_margin_pct_current"),
+    ("net_profit_per_unit_advised", "net_profit_per_unit_advised"),
+    ("net_profit_per_unit_current", "net_profit_per_unit_current"),
     ("estimated_sell_days_advised", "estimated_sell_days_advised"),
     ("estimated_sell_days_current", "estimated_sell_days_current"),
     ("isk_per_day_advised", "isk_per_day_advised"),
@@ -57,6 +82,9 @@ _ADVISED_FIELDS = (
     ("instant_sell_profit", "instant_sell_profit"),
     ("slow_mover", "slow_mover"),
     ("sell_now", "sell_now"),
+    ("broker_fee_basis", "broker_fee_basis"),
+    ("paid_broker_fee_per_unit", "paid_broker_fee_per_unit"),
+    ("relist_broker_fee_fraction", "relist_broker_fee_fraction"),
 )
 
 
@@ -141,13 +169,15 @@ def enrich_market_order(
     is_corporation: Any,
     price_label: str,
     pricing_failure_label: str,
+    paid_broker_fees: dict[int, float] | None = None,
 ) -> dict[str, Any]:
     """One enriched market order: its expiry, price status against the book
     (compare_with_books), and for a sell order with a known price and a
     pricing_character_id the pricing suggestion (its failure is a WARNING
     and `pricing_error` on the order; a stored invalid setting and a bug
     propagate). owner / station / region_name / is_corporation are the
-    caller's."""
+    caller's; paid_broker_fees ({order_id: broker fees the order paid}) prices
+    an order's broker cost from what it paid."""
     expires_in_td, expires_in, duration_days_int = _expiry(order, now)
 
     type_id = order.get("type_id")
@@ -173,9 +203,11 @@ def enrich_market_order(
                 type_id=type_id,
                 current_price=order_price,
                 quantity=int(readable_int(order.get("volume_remain")) or 0),
-                order_duration_days=duration_days_int or 90,
+                order_duration_days=duration_days_int or MARKET_ORDER_MAX_DURATION_DAYS,
                 days_remaining=days_remaining_int,
                 corporation_id=corporation_id,
+                paid_broker_fee=(paid_broker_fees or {}).get(order.get("order_id")),
+                volume_total=readable_int(order.get("volume_total")),
             )
         except AdminSettingInvalid:
             raise  # a stored invalid setting fails loudly, naming it

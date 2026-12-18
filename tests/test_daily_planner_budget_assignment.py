@@ -11,6 +11,7 @@ from eve_online_industry_tracker.application.daily_planner.models import Assigne
 from eve_online_industry_tracker.application.daily_planner.wallet_budget import WalletBudget
 from fakes import _Chars
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS
+from pricing_fakes import flat_books
 
 MAT, COMP, SUB_INPUT = 34, 777, 35
 M = 1_000_000
@@ -56,11 +57,12 @@ def _sub(need=10, parents=(100,), per_run=1, run_cost=1 * M):
         overview_row={
             "type_id": COMP, "blueprint_type_id": 778, "quantity_needed": need,
             "requested_by_type_ids": list(parents),
-            "sub_runs": runs, "sub_batch_materials": {SUB_INPUT: runs},
+            # Its inputs: 0.8 x run_cost units of the 1 ISK SUB_INPUT a run, so they cost sub_manufacture_cost.
+            "sub_runs": runs, "sub_batch_materials": {SUB_INPUT: round(0.8 * run_cost) * runs},
             "sub_manufacture_cost": 0.8 * run_cost * runs, "sub_install_fee": 0.2 * run_cost * runs,
             "sub_max_runs_per_job": runs, "market_buy_cost": 2.0 * M * need,
             "sub_job_batches": [{"quantity": need, "output": runs * per_run, "runs": runs,
-                                 "cost": 0.8 * run_cost * runs, "materials": {SUB_INPUT: runs},
+                                 "cost": 0.8 * run_cost * runs, "materials": {SUB_INPUT: round(0.8 * run_cost) * runs},
                                  "fee": 0.2 * run_cost * runs, "after_job": None}],
         },
     )
@@ -73,7 +75,7 @@ PRICES = {MAT: {"vwap_5d": 10.0 * M}, COMP: {"vwap_5d": 2.0 * M}, SUB_INPUT: {"v
 def _assign(decisions, chars, budget, stock=None, prices=PRICES, plan=None):
     plan = plan or ChainPlan(decisions=decisions)
     return CharacterAssigner().assign(
-        plan, [], _Chars(chars), _AdminStub(), dict(prices),
+        plan, [], _Chars(chars), _AdminStub(), flat_books(prices),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget, corp_material_stock=stock,
     )
 

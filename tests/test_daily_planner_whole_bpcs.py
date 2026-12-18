@@ -73,6 +73,7 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
 from fakes import _Chars  # noqa: E402
 from planner_skill_fakes import NO_SKILL_REQUIREMENTS  # noqa: E402
 from test_daily_planner_parallel_jobs import MAT, M, _AdminStub, _char, _jobs, _missiles  # noqa: E402
+from pricing_fakes import flat_books
 
 
 class _Swap:
@@ -91,7 +92,7 @@ def _charged(decision, swap, balance):
     budget = WalletBudget(balance=balance, reserve_pct=0)
     plan = ChainPlan(decisions=[decision], swap_to_fitting_bpc=swap)
     actions = CharacterAssigner().assign(
-        plan, [], _Chars([_char(1, 5)]), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+        plan, [], _Chars([_char(1, 5)]), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget,
     )
     return _jobs(actions), budget

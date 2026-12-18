@@ -64,6 +64,7 @@ from eve_online_industry_tracker.application.industry.pilot_modifiers import Pil
 from eve_online_industry_tracker.application.industry.market_enrichment import MarketEnrichmentMixin
 from eve_online_industry_tracker.application.industry.owned_assets import OwnedAssetsMixin
 from eve_online_industry_tracker.application.industry.invention_planning import InventionPlanningMixin
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID
 
 
 logger = logging.getLogger(__name__)
@@ -263,62 +264,6 @@ class IndustryService(
         if admin is None:
             return ADMIN_SETTINGS_SCHEMA[category]["settings"][key]["default"]
         return admin.get(category, key)
-
-    def _priced_at_recent_trades(self, price_map: dict, hub: str) -> dict:
-        """The product sell prices at the planner's sale price
-        (ProfitabilityScorer._sell_price): the lower of the market depth
-        cache's recent trade price (vwap_5d) and its cheapest sell order
-        without our own (spot_sell_price), so the overview and the Daily
-        Planner show the same margin. A type without a cache row is priced at
-        the lower of its order book and the average of its last 5 trading
-        days within 30 days (market history), so one troll order does not
-        price it (Target Painter I at ~1M, trading at 61-98K, 2026-11-23); it
-        keeps the order book without a recent trade. The order-book price
-        stays as order_book_unit_price."""
-        from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel, MarketHistoryModel
-        type_ids = [int(t) for t in price_map]
-        if not type_ids:
-            return price_map
-        region_id = MarketPricingService._MARKET_HUBS.get(hub, {}).get("region_id")
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
-        session = self._sessions.app_session()
-        try:
-            depth = {
-                int(r.type_id): r for r in session.query(MarketDepthCacheModel).filter(
-                    MarketDepthCacheModel.type_id.in_(type_ids), MarketDepthCacheModel.hub == hub,
-                ).all()
-            }
-            history: dict[int, list] = {}
-            missing = [t for t in type_ids if t not in depth]
-            if missing and region_id is not None:
-                for r in session.query(MarketHistoryModel).filter(
-                    MarketHistoryModel.type_id.in_(missing), MarketHistoryModel.region_id == region_id,
-                    MarketHistoryModel.date >= cutoff,
-                ).order_by(MarketHistoryModel.date.desc()).all():
-                    if r.close and r.volume and len(history.setdefault(int(r.type_id), [])) < 5:
-                        history[int(r.type_id)].append(r)
-        finally:
-            session.close()
-        out = dict(price_map)
-        for type_id, entry in price_map.items():
-            if not isinstance(entry, dict):
-                continue
-            book = self._as_float(entry.get("unit_price"))
-            row = depth.get(int(type_id))
-            if row is not None:
-                candidates = [("market_depth:vwap_5d", self._as_float(row.vwap_5d)),
-                              ("market_depth:spot_sell_price", self._as_float(row.spot_sell_price))]
-            else:
-                days = history.get(int(type_id)) or []
-                volume = sum(r.volume for r in days)
-                vwap = sum(r.close * r.volume for r in days) / volume if volume else None
-                candidates = [("market_history:vwap_5d", vwap), ("order_book", book)] if vwap else []
-            candidates = [(source, price) for source, price in candidates if price is not None and price > 0]
-            if not candidates:
-                continue
-            source, price = min(candidates, key=lambda c: c[1])
-            out[type_id] = {**entry, "unit_price": price, "price_source": source, "order_book_unit_price": book}
-        return out
 
     @staticmethod
     def _exclude_from_product_overview(row: dict[str, Any]) -> bool:
@@ -545,12 +490,15 @@ class IndustryService(
             available_owned_quantity = available_owned_quantities.get(type_id, 0) or 0
             if not isinstance(available_owned_quantity, float):
                 available_owned_quantity = int(available_owned_quantity)
-            preferred_owned_unit_cost = cls._as_float(owned_item_unit_costs.get(type_id))
+            # shortcut: the same type in several lines of one row walks the book from the top each time; share a per-row MaterialBookLedger if that matters
+            buy_notes: list[str] = []
             buy_unit_price, buy_price_source = cls._resolve_preferred_unit_value(
                 type_id=type_id,
                 type_payload=entry,
                 sell_price_map=sell_price_map,
                 adjusted_price_map=adjusted_price_map,
+                quantity=quantity - min(max(0, available_owned_quantity), quantity),
+                notes=buy_notes,
             )
 
             recommendation_action = "buy"
@@ -558,12 +506,14 @@ class IndustryService(
             price_source = buy_price_source
             take_quantity = 0
             buy_quantity = quantity
+            take_unit_price, take_price_source, take_cost_unknown = cls._owned_take_unit_price(
+                owned_item_unit_costs, type_id, buy_unit_price, buy_price_source)
 
             if available_owned_quantity >= quantity:
                 # Full take from owned inventory
                 available_owned_quantities[type_id] = max(0, available_owned_quantity - quantity)
-                unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
-                price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
+                unit_price = take_unit_price
+                price_source = take_price_source
                 recommendation_action = "take"
                 take_quantity = quantity
                 buy_quantity = 0
@@ -572,7 +522,6 @@ class IndustryService(
                 take_quantity = available_owned_quantity
                 buy_quantity = quantity - take_quantity
                 available_owned_quantities[type_id] = 0
-                take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
                 if take_unit_price is not None and buy_unit_price is not None:
                     unit_price = (float(take_unit_price) * take_quantity + float(buy_unit_price) * buy_quantity) / quantity
                 elif buy_unit_price is not None:
@@ -596,10 +545,11 @@ class IndustryService(
                     "unit_price": unit_price,
                     "buy_unit_price": buy_unit_price,
                     "price_source": price_source,
+                    "price_note": buy_notes[0] if buy_notes and buy_quantity > 0 else None,
                     "sourcing_strategy": recommendation_action,
-                    "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
+                    "owned_cost_basis_known": not take_cost_unknown,
                     "uses_unknown_owned_cost_basis": bool(
-                        recommendation_action in ("take", "split") and preferred_owned_unit_cost is None
+                        recommendation_action in ("take", "split") and take_cost_unknown
                     ),
                     "line_total": line_total,
                 }
@@ -954,6 +904,11 @@ class IndustryService(
                 continue
             if existing.get("buy_unit_price") is None and leg_buy_price is not None:
                 existing["buy_unit_price"] = leg_buy_price
+            if entry.get("price_note") and not existing.get("price_note"):
+                existing["price_note"] = entry["price_note"]
+            if entry.get("uses_unknown_owned_cost_basis"):  # any leg taken at an unknown cost makes the line an estimate
+                existing["uses_unknown_owned_cost_basis"] = True
+                existing["owned_cost_basis_known"] = False
             previous_quantity = int(existing.get("quantity") or 0)
             existing_line_total = IndustryService._as_float(existing.get("line_total"))
             if existing_line_total is None:
@@ -1174,6 +1129,21 @@ class IndustryService(
             "missing_blueprint_copy_runs": missing_blueprint_copy_runs,
         }
 
+    def _uncovered_buy_quote(
+        self, material: dict[str, Any], type_id: int, quantity: int, remaining_quantity: int,
+        whole_quote: tuple[float | None, str | None, str | None],
+        sell_price_map: dict[int, dict[str, Any]] | None, adjusted_market_price_map: dict[int, dict[str, Any]],
+    ) -> tuple[float | None, str | None, str | None]:
+        """(unit price, source, note) of the `quantity` bought beside a part build: the book walk
+        for those units, as for a top-level material; `whole_quote` when they are the whole remainder."""
+        if quantity <= 0 or quantity == remaining_quantity:
+            return whole_quote
+        notes: list[str] = []
+        unit_price, source = self._resolve_preferred_unit_value(
+            type_id=type_id, type_payload=material, sell_price_map=sell_price_map,
+            adjusted_price_map=adjusted_market_price_map, quantity=quantity, notes=notes)
+        return unit_price, source, notes[0] if notes else None
+
     def _source_chain_material(
         self,
         *,
@@ -1207,19 +1177,22 @@ class IndustryService(
             return out
 
         available_owned_quantity = int(available_owned_item_quantities.get(child_type_id, 0))
-        preferred_owned_unit_cost = self._as_float(owned_item_unit_costs.get(child_type_id))
+        buy_notes: list[str] = []
         buy_unit_price, buy_price_source = self._resolve_preferred_unit_value(
             type_id=child_type_id,
             type_payload=material,
             sell_price_map=sell_price_map,
             adjusted_price_map=adjusted_market_price_map,
+            quantity=child_quantity - min(max(0, available_owned_quantity), child_quantity),
+            notes=buy_notes,
         )
+        buy_price_note = buy_notes[0] if buy_notes else None
 
         owned_quantity_to_take = min(max(0, available_owned_quantity), child_quantity)
         if owned_quantity_to_take > 0:
             available_owned_item_quantities[child_type_id] = max(0, available_owned_quantity - owned_quantity_to_take)
-            take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
-            take_price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
+            take_unit_price, take_price_source, take_cost_unknown = self._owned_take_unit_price(
+                owned_item_unit_costs, child_type_id, buy_unit_price, buy_price_source)
             line_total = (
                 float(take_unit_price) * float(owned_quantity_to_take)
                 if take_unit_price is not None and owned_quantity_to_take > 0
@@ -1235,6 +1208,8 @@ class IndustryService(
                     "buy_quantity": 0,
                     "unit_price": take_unit_price,
                     "price_source": take_price_source,
+                    "owned_cost_basis_known": not take_cost_unknown,
+                    "uses_unknown_owned_cost_basis": take_cost_unknown,
                     "line_total": line_total,
                 }
             )
@@ -1301,9 +1276,15 @@ class IndustryService(
             )
             uncovered_child_quantity = max(0, remaining_child_quantity - planned_child_quantity)
             build_total_cost = self._build_total_cost_or_none(child_plan)
+            whole_buy_total_cost = float(buy_unit_price) * float(remaining_child_quantity) if buy_unit_price is not None else None
+            uncovered_unit_price, uncovered_price_source, uncovered_price_note = self._uncovered_buy_quote(
+                material, child_type_id, uncovered_child_quantity, remaining_child_quantity,
+                (buy_unit_price, buy_price_source, buy_price_note), sell_price_map, adjusted_market_price_map)
+            # Building replaces the deepest asks of the whole remainder: its cost minus that of the rest.
             buy_total_cost = (
-                float(buy_unit_price) * float(planned_child_quantity)
-                if buy_unit_price is not None and planned_child_quantity > 0
+                whole_buy_total_cost - float(uncovered_unit_price or 0.0) * float(uncovered_child_quantity)
+                if whole_buy_total_cost is not None and planned_child_quantity > 0
+                and (uncovered_unit_price is not None or uncovered_child_quantity == 0)
                 else None
             )
             choose_build = (
@@ -1356,16 +1337,17 @@ class IndustryService(
                 )
                 if uncovered_child_quantity > 0:
                     uncovered_buy_total_cost = (
-                        float(buy_unit_price) * float(uncovered_child_quantity)
-                        if buy_unit_price is not None and uncovered_child_quantity > 0
+                        float(uncovered_unit_price) * float(uncovered_child_quantity)
+                        if uncovered_unit_price is not None
                         else None
                     )
                     out["leaf_materials"].append(
                         {
                             **dict(material),
                             "quantity": uncovered_child_quantity,
-                            "unit_price": buy_unit_price,
-                            "price_source": buy_price_source,
+                            "unit_price": uncovered_unit_price,
+                            "price_source": uncovered_price_source,
+                            "price_note": uncovered_price_note,
                             "line_total": uncovered_buy_total_cost,
                         }
                     )
@@ -1386,8 +1368,8 @@ class IndustryService(
                             total_job_cost=None,
                             material_cost=uncovered_buy_total_cost,
                             total_cost=uncovered_buy_total_cost,
-                            unit_price=buy_unit_price,
-                            price_source=buy_price_source,
+                            unit_price=uncovered_unit_price,
+                            price_source=uncovered_price_source,
                             children=[],
                         )
                     )
@@ -1398,7 +1380,8 @@ class IndustryService(
                         "quantity": remaining_child_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
-                        "line_total": buy_total_cost,
+                        "price_note": buy_price_note,
+                        "line_total": whole_buy_total_cost,
                     }
                 )
                 out["material_nodes"].append(
@@ -1417,8 +1400,8 @@ class IndustryService(
                         duration_seconds=None,
                         job_cost=None,
                         total_job_cost=None,
-                        material_cost=buy_total_cost,
-                        total_cost=buy_total_cost,
+                        material_cost=whole_buy_total_cost,
+                        total_cost=whole_buy_total_cost,
                         unit_price=buy_unit_price,
                         price_source=buy_price_source,
                         children=[],
@@ -1436,6 +1419,7 @@ class IndustryService(
                     "quantity": remaining_child_quantity,
                     "unit_price": buy_unit_price,
                     "price_source": buy_price_source,
+                    "price_note": buy_price_note,
                     "line_total": buy_total_cost,
                 }
             )
@@ -2250,18 +2234,21 @@ class IndustryService(
             if material_type_id <= 0 or material_quantity <= 0:
                 continue
             available_owned_quantity = int(available_owned_item_quantities.get(material_type_id, 0))
-            preferred_owned_unit_cost = self._as_float(owned_item_unit_costs.get(material_type_id))
+            buy_notes: list[str] = []
             buy_unit_price, buy_price_source = self._resolve_preferred_unit_value(
                 type_id=material_type_id,
                 type_payload=material,
                 sell_price_map=sell_price_map,
                 adjusted_price_map=adjusted_market_price_map,
+                quantity=material_quantity - min(max(0, available_owned_quantity), material_quantity),
+                notes=buy_notes,
             )
+            buy_price_note = buy_notes[0] if buy_notes else None
             owned_quantity_to_take = min(max(0, available_owned_quantity), material_quantity)
             if owned_quantity_to_take > 0:
                 available_owned_item_quantities[material_type_id] = max(0, available_owned_quantity - owned_quantity_to_take)
-                take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
-                take_price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
+                take_unit_price, take_price_source, take_cost_unknown = self._owned_take_unit_price(
+                    owned_item_unit_costs, material_type_id, buy_unit_price, buy_price_source)
                 line_total = (
                     float(take_unit_price) * float(owned_quantity_to_take)
                     if take_unit_price is not None and owned_quantity_to_take > 0
@@ -2278,8 +2265,8 @@ class IndustryService(
                         "unit_price": take_unit_price,
                         "price_source": take_price_source,
                         "sourcing_strategy": "take",
-                        "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
-                        "uses_unknown_owned_cost_basis": bool(preferred_owned_unit_cost is None),
+                        "owned_cost_basis_known": not take_cost_unknown,
+                        "uses_unknown_owned_cost_basis": take_cost_unknown,
                         "line_total": line_total,
                     }
                 )
@@ -2327,6 +2314,7 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "sourcing_strategy": "buy",
                         "owned_cost_basis_known": False,
                         "uses_unknown_owned_cost_basis": False,
@@ -2406,6 +2394,7 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "line_total": line_total,
                     }
                 )
@@ -2443,9 +2432,15 @@ class IndustryService(
             )
             uncovered_child_quantity = max(0, remaining_material_quantity - planned_child_quantity)
             build_total_cost = self._build_total_cost_or_none(child_plan)
+            whole_buy_total_cost = float(buy_unit_price) * float(remaining_material_quantity) if buy_unit_price is not None else None
+            uncovered_unit_price, uncovered_price_source, uncovered_price_note = self._uncovered_buy_quote(
+                material, material_type_id, uncovered_child_quantity, remaining_material_quantity,
+                (buy_unit_price, buy_price_source, buy_price_note), sell_price_map, adjusted_market_price_map)
+            # Building replaces the deepest asks of the whole remainder: its cost minus that of the rest.
             buy_total_cost = (
-                float(buy_unit_price) * float(planned_child_quantity)
-                if buy_unit_price is not None and planned_child_quantity > 0
+                whole_buy_total_cost - float(uncovered_unit_price or 0.0) * float(uncovered_child_quantity)
+                if whole_buy_total_cost is not None and planned_child_quantity > 0
+                and (uncovered_unit_price is not None or uncovered_child_quantity == 0)
                 else None
             )
             choose_build = (
@@ -2492,7 +2487,8 @@ class IndustryService(
                     # purchase when it cannot build it (material_reprice).
                     "blueprint_type_id": child_plan.get("blueprint_type_id"),
                     "leaf_materials": [
-                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total")}
+                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total",
+                                                          "uses_unknown_owned_cost_basis")}
                         for entry in (child_plan.get("leaf_materials") or []) if isinstance(entry, dict)
                     ],
                     "invention_materials": [
@@ -2530,16 +2526,17 @@ class IndustryService(
                 )
                 if uncovered_child_quantity > 0:
                     uncovered_line_total = (
-                        float(buy_unit_price) * float(uncovered_child_quantity)
-                        if buy_unit_price is not None and uncovered_child_quantity > 0
+                        float(uncovered_unit_price) * float(uncovered_child_quantity)
+                        if uncovered_unit_price is not None
                         else None
                     )
                     procurement_materials.append(
                         {
                             **dict(material),
                             "quantity": uncovered_child_quantity,
-                            "unit_price": buy_unit_price,
-                            "price_source": buy_price_source,
+                            "unit_price": uncovered_unit_price,
+                            "price_source": uncovered_price_source,
+                            "price_note": uncovered_price_note,
                             "line_total": uncovered_line_total,
                         }
                     )
@@ -2560,8 +2557,8 @@ class IndustryService(
                             total_job_cost=None,
                             material_cost=uncovered_line_total,
                             total_cost=uncovered_line_total,
-                            unit_price=buy_unit_price,
-                            price_source=buy_price_source,
+                            unit_price=uncovered_unit_price,
+                            price_source=uncovered_price_source,
                             children=[],
                         )
                     )
@@ -2572,7 +2569,8 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
-                        "line_total": buy_total_cost,
+                        "price_note": buy_price_note,
+                        "line_total": whole_buy_total_cost,
                     }
                 )
                 material_nodes.append(
@@ -2591,8 +2589,8 @@ class IndustryService(
                         duration_seconds=None,
                         job_cost=None,
                         total_job_cost=None,
-                        material_cost=buy_total_cost,
-                        total_cost=buy_total_cost,
+                        material_cost=whole_buy_total_cost,
+                        total_cost=whole_buy_total_cost,
                         unit_price=buy_unit_price,
                         price_source=buy_price_source,
                         children=[],
@@ -3043,9 +3041,10 @@ class IndustryService(
             *[int(tid) for tid in reaction_row_by_product_type_id.keys()],
         })
         # Resolved once: the decryptor cycle profit and the sale-proceeds step
-        # deduct the same sales tax and broker fee.
+        # deduct the same sales tax and broker fee, the seller's (the builder keeps the job costs).
         market_fee_context = self._resolve_npc_market_fee_context(
-            character_id=character_id, market_hub=normalized_market_hub,
+            character_id=self._seller_character_id(owned_blueprints_scope, character_id),
+            market_hub=normalized_market_hub,
             product_price_side=normalized_product_price_side,
         )
         decryptor_selection_enabled = bool(self._adm("industry", "invention_decryptor_selection_enabled"))
@@ -3067,12 +3066,17 @@ class IndustryService(
             type_ids=product_sell_price_type_ids, hub=normalized_market_hub, side=normalized_product_price_side,
         )
         if normalized_product_price_side == "sell":
-            product_sell_price_map = self._priced_at_recent_trades(product_sell_price_map, normalized_market_hub)
+            product_sell_price_map = pricing_service.product_prices(
+                product_sell_price_map, normalized_market_hub)
         if progress_callback is not None:
             progress_callback(0.30, "Fetching material prices from market hub", {"stage": "material_prices", "product_types": len(product_sell_price_type_ids), "material_types": len(material_price_type_ids)})
         material_price_map = pricing_service.get_type_price_map(
             type_ids=material_price_type_ids, hub=normalized_market_hub, side=normalized_material_price_side,
         )
+        if normalized_material_price_side == "sell":
+            # The bought part of a material walks the Jita 4-4 sell book for its quantity.
+            for type_id, book in pricing_service.sell_books(material_price_type_ids).items():
+                material_price_map.setdefault(type_id, {})["book"] = book
         if progress_callback is not None:
             progress_callback(0.45, "Loading owned item inventory", {"stage": "inventory"})
         blueprint_copy_assets_by_type_id: dict[int, list] = {}
@@ -3083,8 +3087,8 @@ class IndustryService(
         )
         available_owned_item_quantity_by_type_id_base, owned_item_unit_cost_by_type_id = self._get_owned_item_inventory(
             owned_blueprints_scope=owned_blueprints_scope,
-            material_price_map=material_price_map,
             corporation_hangar_flags=_corporation_hangar_flags,
+            fifo_cache={},  # one ledger replay per owner for this compute
         )
         (
             character_blueprint_assets, corporation_blueprint_assets,
@@ -4492,7 +4496,7 @@ class IndustryService(
         # After the profit step: the relist and builder-accuracy fields read profit_amount and net_proceeds.
         _mh_svc = MarketHistoryService(state=self._state, sessions=self._sessions)
         _ps = MarketPricingService(state=self._state, sessions=self._sessions)
-        _region_id = int((_ps._market_hub_context(normalized_market_hub).get("region_id")) or 10000002)
+        _region_id = int((_ps._market_hub_context(normalized_market_hub).get("region_id")) or JITA_REGION_ID)
         self._enrich_product_rows_with_market_trends(
             product_rows,
             market_history_svc=_mh_svc,
@@ -5000,9 +5004,9 @@ class IndustryService(
 
         Status rules (based on last `lookback_days` days of CorporationRealizedSalesLedgerModel):
         - No rows for type_id in period -> "untested", avg_margin_fraction=None, sale_count=0
-        - Has rows and avg realized_margin_fraction >= 0.10 -> "proven"
+        - Has rows and avg realized_margin_fraction >= planner_min_margin_pct -> "proven"
         - Has rows and avg realized_margin_fraction < 0.0 -> "unprofitable"
-        - Has rows and 0.0 <= avg realized_margin_fraction < 0.10 -> "marginal"
+        - Has rows and 0.0 <= avg realized_margin_fraction < planner_min_margin_pct -> "marginal"
         """
         from datetime import datetime, timedelta
 
@@ -5022,6 +5026,7 @@ class IndustryService(
                 for tid in type_ids
             }
 
+        proven_from = float(self._adm("daily_planner", "planner_min_margin_pct")) / 100
         cutoff_str = (datetime.fromisoformat(today_iso) - timedelta(days=lookback_days)).isoformat()[:10]
 
         session: Any = self._sessions.app_session()
@@ -5057,7 +5062,7 @@ class IndustryService(
                     }
                 else:
                     avg = margin_totals[tid] / count
-                    if avg >= 0.10:
+                    if avg >= proven_from:
                         status = "proven"
                     elif avg < 0.0:
                         status = "unprofitable"

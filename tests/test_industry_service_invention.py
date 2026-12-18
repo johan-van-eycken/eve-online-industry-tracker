@@ -32,6 +32,7 @@ from industry_service_fakes import (
     _rows_with,
     _shopping_line,
 )
+from pricing_fakes import flat_books
 
 
 def test_invented_t2_row_cost_includes_expected_invention_inputs(monkeypatch) -> None:
@@ -152,7 +153,7 @@ def test_shopping_list_buys_datacores_once_for_an_invented_t2_row(monkeypatch) -
             action("manufacture", orow.get_batch_materials(row)),
             action("invent", runs=orow.get_invention_costs(row)["whole_attempts"]),
         ],
-        corp_assets=[], market_depth_cache={34: {"vwap_5d": 5.0}, 204: {"vwap_5d": 100.0}},
+        corp_assets=[], material_books=flat_books({34: {"vwap_5d": 5.0}, 204: {"vwap_5d": 100.0}}),
         admin_settings=_Admin(), blueprint_data=blueprint_data, meta_resolver=_Resolver(),
     )
 
@@ -440,9 +441,9 @@ def test_manufacture_window_reads_elapsed_not_amortized_time() -> None:
         "days_of_supply": 0.5,
         "manufacturing_job": {"time_seconds": 3600.0, "elapsed_time_seconds": 2 * 86400.0},
     }
-    out = IndustryService._enrich_product_rows_with_manufacturing_signals(
-        cast(Any, object.__new__(IndustryService)), [row],
-    )
+    service = object.__new__(IndustryService)
+    service._state = SimpleNamespace()
+    out = IndustryService._enrich_product_rows_with_manufacturing_signals(cast(Any, service), [row])
     # Amortized 1 h would say it sells in time; the real 2 days do not.
     assert out[0]["manufacture_window_ok"] is False
 
@@ -1301,7 +1302,7 @@ def test_the_planners_shopping_list_buys_one_decryptor_per_attempt() -> None:
 
     items = ShoppingListBuilder().build(
         assigned_actions=[invent], corp_assets=[],
-        market_depth_cache={204: {"vwap_5d": 100.0}, 34201: {"vwap_5d": 50.0}},
+        material_books=flat_books({204: {"vwap_5d": 100.0}, 34201: {"vwap_5d": 50.0}}),
         admin_settings=_Admin(), blueprint_data=blueprint_data, meta_resolver=_Resolver(),
     )
     by_type = {i.type_id: i for i in items}

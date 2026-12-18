@@ -14,7 +14,6 @@ from streamlit_ui.api.market_orders import (
     refresh_corp_market_orders,
     fetch_corp_market_orders_enriched,
 )
-from streamlit_ui.api.client import api_get
 from streamlit_ui.api.realized_profit import fetch_realized_profit
 from streamlit_ui.components.batch_errors import show_batch_errors, show_errors
 from streamlit_ui.components.webpage_ui import AgGridRuntime, aggrid_height, require_aggrid
@@ -102,8 +101,24 @@ def _colored(value: str, *, color: str) -> str:
     return f"<span style='color:{color}'>{value}</span>"
 
 
+def _cost_source_label(order: dict) -> str:
+    """Where the order's cost basis came from: "Built", "Bought (from history)", "Built, next FIFO
+    lot: …", or "Built, from Knight X1 build" for another owner's recorded cost."""
+    source = order.get("acquisition_source") or "unknown"
+    cost_source = order.get("cost_basis_source") or "asset"
+    detail = order.get("cost_basis_detail")
+    label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.replace("_", " ").title()
+    if cost_source == "asset_history":
+        label = f"{label} (from history)"
+    if cost_source == "ledger_fifo" and detail:
+        label = f"{label}, next FIFO lot: {detail.removeprefix('fifo: ')}"
+    if cost_source == "related_owner" and detail:
+        label = f"{label}, {detail}"
+    return label
+
+
 def _has_real_cost(o: dict) -> bool:
-    return o.get("cost_basis_source") not in (None, "market_order_fallback")
+    return o.get("cost_basis_source") is not None
 
 
 def _order_pricing_issue(order: dict) -> str | None:
@@ -191,28 +206,21 @@ def _compute_sell_stats(orders: list[dict]) -> dict:
     total_listed = sum(float(o["total_price"]) for o in orders if o.get("total_price") is not None)
     total_listed_unknown = sum(1 for o in orders if o.get("total_price") is None)
 
-    # Est. profit at current price: total_price × net_margin% / 100
-    # (net_margin = (net_proceeds - cost) / price × 100, so cost-profit = price × qty × margin/100 = total_price × margin/100)
+    # Est. profit: the per-unit net profit of the price times the units (total_price / price)
     profit_cur_parts = [
-        float(o.get("total_price") or 0) * float(o["net_margin_pct_current"]) / 100
+        float(o["net_profit_per_unit_current"]) * float(o["total_price"]) / float(o["price"])
         for o in orders
-        if o.get("net_margin_pct_current") is not None and o.get("total_price") and _has_real_cost(o)
+        if o.get("net_profit_per_unit_current") is not None and o.get("total_price") and float(o.get("price") or 0) > 0
+        and _has_real_cost(o)
     ]
     est_profit_current = sum(profit_cur_parts) if profit_cur_parts else None
 
-    # Est. profit at advised price: advised_price × volume_remain × margin_adv% / 100
-    profit_adv_parts = []
-    for o in orders:
-        if (
-            o.get("advised_price") and
-            o.get("net_margin_pct_advised") is not None and
-            o.get("total_price") and
-            float(o.get("price") or 0) > 0 and
-            _has_real_cost(o)
-        ):
-            vol_remain = float(o["total_price"]) / float(o["price"])
-            adv_total = float(o["advised_price"]) * vol_remain
-            profit_adv_parts.append(adv_total * float(o["net_margin_pct_advised"]) / 100)
+    profit_adv_parts = [
+        float(o["net_profit_per_unit_advised"]) * float(o["total_price"]) / float(o["price"])
+        for o in orders
+        if o.get("advised_price") and o.get("net_profit_per_unit_advised") is not None and o.get("total_price")
+        and float(o.get("price") or 0) > 0 and _has_real_cost(o)
+    ]
     est_profit_advised = sum(profit_adv_parts) if profit_adv_parts else None
 
     # ISK/day totals (only for orders with real cost basis)
@@ -615,31 +623,20 @@ def _render_pricing_analysis(selected_order: dict) -> None:
     with col3:
         if selected_order.get("cost_basis"):
             cost_basis = selected_order.get("cost_basis", 0)
-            source = selected_order.get("acquisition_source", "unknown")
-            cost_source = selected_order.get("cost_basis_source", "asset")
-
-            if cost_source == "market_order_fallback":
-                source_label = "Order Price (no cost record found)"
-            elif cost_source == "asset_history":
-                base = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
-                source_label = f"{base} (from history)"
-            else:
-                source_label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
-            if cost_source == "ledger_fifo" and selected_order.get("cost_basis_detail"):
-                source_label = f"{source_label}, next FIFO lot: {selected_order['cost_basis_detail'].removeprefix('fifo: ')}"
-
             st.metric("Your Cost", format_isk_short(cost_basis))
-            if cost_source == "market_order_fallback":
-                st.warning("No acquisition cost found — order price used as estimate. Margin figures are unreliable.")
-            else:
-                st.caption(f"({source_label})")
+            st.caption(f"({_cost_source_label(selected_order)})")
 
             break_even = selected_order.get("break_even_price")
             if break_even:
                 st.metric("Break-even Price", format_isk_short(break_even))
+                if selected_order.get("broker_fee_basis") == "paid_order_fees":
+                    st.caption(
+                        f"Broker fee: {format_isk_short(selected_order.get('paid_broker_fee_per_unit'))}/unit already "
+                        "paid on this order (sunk, not in the break-even); a new price pays "
+                        f"{float(selected_order.get('relist_broker_fee_fraction') or 0):.4%} of it (modification fee)")
 
             hub_price = selected_order.get("hub_price")
-            if hub_price and cost_basis and selected_order.get("cost_basis_source") != "market_order_fallback":
+            if hub_price and cost_basis:
                 if float(hub_price) < float(cost_basis):
                     st.error(f"Market ({format_isk_short(hub_price)}) is **below your build cost** — manufacturing this item is currently unprofitable.")
                 elif break_even and float(hub_price) < float(break_even):
