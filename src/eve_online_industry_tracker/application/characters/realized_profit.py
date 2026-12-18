@@ -847,9 +847,7 @@ def _normalize_untracked_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if unpriced_quantity > 0 and normalized.get("realized_profit") is None and net_revenue is not None:
         # A row built while untracked sales got no profit: read it with the cost-0 rule, no rebuild needed.
         normalized["realized_profit"] = float(net_revenue) - allocated_cost
-        normalized["realized_margin_fraction"] = (
-            normalized["realized_profit"] / float(net_revenue) if net_revenue > 0 else None
-        )
+        normalized["realized_margin_fraction"] = market_fees.margin(float(net_revenue), allocated_cost)
     if source_mix or priced_quantity > 0 or unpriced_quantity <= 0:
         return normalized
 

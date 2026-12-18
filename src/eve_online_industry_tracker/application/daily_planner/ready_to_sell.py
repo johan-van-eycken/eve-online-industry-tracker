@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (
-    BuyBookLedger, advice_margin_ok,
+    BuyBookLedger, planner_margin_ok,
 )
 from eve_online_industry_tracker.application.daily_planner.sale_stock import (
     IN_MARKET, StockLine, container_names, sale_stock,
@@ -92,7 +92,7 @@ def ready_to_sell(
     ledger = BuyBookLedger(books, unknown)
     missing = [t for t in type_ids if not next(g["line"].type_name for g in groups if g["line"].type_id == t)]
     resolved = resolve_names(missing) if missing else {}
-    fraction = min_target_margin(state)
+    min_margin_pct = min_target_margin(state) * 100
     rows, notes = [], []
     for g in groups:
         line: StockLine = g["line"]
@@ -114,7 +114,7 @@ def ready_to_sell(
         if character_id is not None:
             sales_tax, _broker, fees_note = pricing._get_fees(character_id=character_id)
         split = ledger.take(line.type_id, g["units"], cost, sales_tax=sales_tax,
-                            keep=advice_margin_ok(fraction, sales_tax or 0.0, 0.0))  # no broker fee on a sale to a buy order
+                            keep=planner_margin_ok(min_margin_pct))  # no broker fee on a sale to a buy order
         buy_reason = split.unknown_reason
         if cost_reason:
             buy_reason = f"cost unknown: {cost_reason}"

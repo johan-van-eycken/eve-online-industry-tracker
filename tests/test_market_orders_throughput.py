@@ -22,7 +22,7 @@ def test_instant_sell_walks_the_buy_orders_best_first():
     assert sale["units"] == 8
     assert sale["gross"] == 77.0                      # 5 x 10 + 3 x 9
     assert round(sale["net_profit"], 2) == 17.92      # 77 x 0.96 - 8 x 7
-    assert round(sale["net_margin_pct"], 1) == 23.3
+    assert round(sale["net_margin_pct"], 1) == 24.2  # on net proceeds: 17.92 / 73.92
 
 
 def test_instant_sell_takes_only_what_the_buy_orders_hold():

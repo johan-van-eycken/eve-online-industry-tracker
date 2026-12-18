@@ -64,6 +64,8 @@ _ADVISED_FIELDS = (
     ("break_even_price", "break_even_price"),
     ("net_margin_pct_advised", "net_margin_pct_advised"),
     ("net_margin_pct_current", "net_margin_pct_current"),
+    ("net_profit_per_unit_advised", "net_profit_per_unit_advised"),
+    ("net_profit_per_unit_current", "net_profit_per_unit_current"),
     ("estimated_sell_days_advised", "estimated_sell_days_advised"),
     ("estimated_sell_days_current", "estimated_sell_days_current"),
     ("isk_per_day_advised", "isk_per_day_advised"),

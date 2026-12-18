@@ -68,9 +68,9 @@ def test_a_new_price_adds_the_modification_fee_the_current_price_does_not():
     advised, current = result["advised_price"], 3_807_000.0
     assert advised != current
     assert result["net_margin_pct_advised"] == pytest.approx(
-        (advised * (1 - SALES_TAX - RELIST) - COST) / advised * 100)
+        (advised * (1 - SALES_TAX - RELIST) - COST) / (advised * (1 - SALES_TAX - RELIST)) * 100)
     assert result["net_margin_pct_current"] == pytest.approx(
-        (current * (1 - SALES_TAX) - COST) / current * 100)
+        (current * (1 - SALES_TAX) - COST) / (current * (1 - SALES_TAX)) * 100)
 
 
 def test_an_advised_price_equal_to_the_current_price_adds_no_modification_fee():
@@ -90,7 +90,7 @@ def test_without_linked_fees_the_numbers_are_the_broker_rate_ones():
     assert before["break_even_price"] == pytest.approx(COST / (1 - SALES_TAX - BROKER))
     advised = before["advised_price"]
     assert before["net_margin_pct_advised"] == pytest.approx(
-        (advised * (1 - SALES_TAX - BROKER) - COST) / advised * 100)
+        (advised * (1 - SALES_TAX - BROKER) - COST) / (advised * (1 - SALES_TAX - BROKER)) * 100)
     assert before == unlinked
 
 
@@ -126,4 +126,4 @@ def test_keeping_the_order_listed_and_selling_now_share_the_cost_without_the_sun
     result = _suggest(svc, 3_807_000.0, paid_broker_fee=PAID, volume_total=VOLUME_TOTAL)
     assert result["instant_sell_profit"] == pytest.approx(120 * (3_500_000.0 * (1 - SALES_TAX) - COST))
     assert result["net_margin_pct_current"] == pytest.approx(
-        (3_807_000.0 * (1 - SALES_TAX) - COST) / 3_807_000.0 * 100)
+        (3_807_000.0 * (1 - SALES_TAX) - COST) / (3_807_000.0 * (1 - SALES_TAX)) * 100)

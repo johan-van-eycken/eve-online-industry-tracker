@@ -110,3 +110,34 @@ def relist_listings_per_unit(selling_days: float, order_duration_days: int) -> f
     order expiry k only the units still unsold (1 - k x duration / selling_days) are listed again."""
     expiries = int(selling_days / order_duration_days) if selling_days > 0 else 0
     return sum(max(0.0, 1.0 - k * order_duration_days / selling_days) for k in range(1, expiries + 1))
+
+
+# ── Prices, margins and profit: the one margin basis is net proceeds ─────────────────
+
+def net_unit(price: float, sales_tax: float, broker_fee: float) -> float:
+    """What a unit sold at `price` pays out after sales tax and broker fee."""
+    return price * (1.0 - sales_tax - broker_fee)
+
+
+def margin(net: float, cost: float) -> float | None:
+    """(net - cost) / net, as a fraction; None without positive net proceeds."""
+    return (net - cost) / net if net > 0 else None
+
+
+def break_even_price(cost: float | None, sales_tax: float, broker_fee: float) -> float | None:
+    rate = 1.0 - sales_tax - broker_fee
+    return cost / rate if cost and cost > 0 and rate > 0 else None
+
+
+def min_target_price(cost: float | None, sales_tax: float, broker_fee: float, min_margin: float) -> float | None:
+    """The price whose net proceeds leave `min_margin` over the cost: cost / ((1 - m)(1 - t - b))."""
+    if min_margin <= 0 or min_margin >= 1:
+        return None
+    price = break_even_price(cost, sales_tax, broker_fee)
+    return price / (1.0 - min_margin) if price is not None else None
+
+
+def isk_per_day(net: float, cost: float | None, quantity: int, days: float | None) -> float | None:
+    if not cost or cost <= 0 or not quantity or quantity <= 0 or not days or days <= 0:
+        return None
+    return (net - cost) * quantity / days

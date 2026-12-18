@@ -63,8 +63,7 @@ def apply_profit_metrics(row: dict[str, Any]) -> None:
 
     if net_proceeds is not None and total_cost is not None:
         profit_amount = float(net_proceeds) - float(total_cost)
-        if net_proceeds > 0:
-            margin_fraction = float(profit_amount) / float(net_proceeds)
+        margin_fraction = market_fees.margin(float(net_proceeds), float(total_cost))
 
     if profit_amount is not None and time_seconds is not None and time_seconds > 0:
         isk_per_hour = float(profit_amount) / (float(time_seconds) / 3600.0)

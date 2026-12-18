@@ -191,28 +191,21 @@ def _compute_sell_stats(orders: list[dict]) -> dict:
     total_listed = sum(float(o["total_price"]) for o in orders if o.get("total_price") is not None)
     total_listed_unknown = sum(1 for o in orders if o.get("total_price") is None)
 
-    # Est. profit at current price: total_price × net_margin% / 100
-    # (net_margin = (net_proceeds - cost) / price × 100, so cost-profit = price × qty × margin/100 = total_price × margin/100)
+    # Est. profit: the per-unit net profit of the price times the units (total_price / price)
     profit_cur_parts = [
-        float(o.get("total_price") or 0) * float(o["net_margin_pct_current"]) / 100
+        float(o["net_profit_per_unit_current"]) * float(o["total_price"]) / float(o["price"])
         for o in orders
-        if o.get("net_margin_pct_current") is not None and o.get("total_price") and _has_real_cost(o)
+        if o.get("net_profit_per_unit_current") is not None and o.get("total_price") and float(o.get("price") or 0) > 0
+        and _has_real_cost(o)
     ]
     est_profit_current = sum(profit_cur_parts) if profit_cur_parts else None
 
-    # Est. profit at advised price: advised_price × volume_remain × margin_adv% / 100
-    profit_adv_parts = []
-    for o in orders:
-        if (
-            o.get("advised_price") and
-            o.get("net_margin_pct_advised") is not None and
-            o.get("total_price") and
-            float(o.get("price") or 0) > 0 and
-            _has_real_cost(o)
-        ):
-            vol_remain = float(o["total_price"]) / float(o["price"])
-            adv_total = float(o["advised_price"]) * vol_remain
-            profit_adv_parts.append(adv_total * float(o["net_margin_pct_advised"]) / 100)
+    profit_adv_parts = [
+        float(o["net_profit_per_unit_advised"]) * float(o["total_price"]) / float(o["price"])
+        for o in orders
+        if o.get("advised_price") and o.get("net_profit_per_unit_advised") is not None and o.get("total_price")
+        and float(o.get("price") or 0) > 0 and _has_real_cost(o)
+    ]
     est_profit_advised = sum(profit_adv_parts) if profit_adv_parts else None
 
     # ISK/day totals (only for orders with real cost basis)

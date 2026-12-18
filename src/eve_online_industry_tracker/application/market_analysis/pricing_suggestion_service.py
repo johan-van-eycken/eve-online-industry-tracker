@@ -173,6 +173,8 @@ class PricingSuggestionService:
 
         net_margin_advised = self._calc_net_margin(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price))
         net_margin_current = self._calc_net_margin(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price))
+        net_profit_advised = self._calc_net_profit_per_unit(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price))
+        net_profit_current = self._calc_net_profit_per_unit(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price))
         est_days_advised = self._estimate_sell_days(target_price=advised_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
         est_days_current = self._estimate_sell_days(target_price=current_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
         isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price), quantity=quantity, est_days=est_days_advised)
@@ -258,6 +260,8 @@ class PricingSuggestionService:
             "break_even_price": break_even,
             "net_margin_pct_advised": net_margin_advised,
             "net_margin_pct_current": net_margin_current,
+            "net_profit_per_unit_advised": net_profit_advised,
+            "net_profit_per_unit_current": net_profit_current,
             "estimated_sell_days_advised": est_days_advised,
             "estimated_sell_days_current": est_days_current,
             "isk_per_day_advised": isk_per_day_advised,
@@ -650,9 +654,11 @@ class PricingSuggestionService:
             gross += take * float(price)
         if units <= 0:
             return None
-        net = gross * (1.0 - sales_tax) - units * cost_basis if cost_basis and cost_basis > 0 else None
-        return {"units": units, "gross": gross, "net_profit": net,
-                "net_margin_pct": net / gross * 100 if net is not None and gross > 0 else None}
+        proceeds = gross * (1.0 - sales_tax)
+        real_cost = cost_basis is not None and cost_basis > 0
+        fraction = market_fees.margin(proceeds, units * cost_basis) if real_cost else None
+        return {"units": units, "gross": gross, "net_profit": proceeds - units * cost_basis if real_cost else None,
+                "net_margin_pct": None if fraction is None else fraction * 100}
 
     @staticmethod
     def _sell_now_signal(*, est_days_current: float | None, max_days: float,
@@ -1013,31 +1019,29 @@ class PricingSuggestionService:
     def _calc_break_even(
         self, *, cost_basis: float | None, sales_tax: float, broker_fee: float
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0:
-            return None
-        net_rate = 1.0 - sales_tax - broker_fee
-        return float(cost_basis / net_rate) if net_rate > 0 else None
+        return market_fees.break_even_price(cost_basis, sales_tax, broker_fee)
 
     def _calc_min_target_price(
-        self,
-        *,
-        cost_basis: float | None,
-        sales_tax: float,
-        broker_fee: float,
-        min_target_margin: float,
+        self, *, cost_basis: float | None, sales_tax: float, broker_fee: float, min_target_margin: float,
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0 or min_target_margin <= 0:
-            return None
-        net_rate = 1.0 - min_target_margin - sales_tax - broker_fee
-        return float(cost_basis / net_rate) if net_rate > 0 else None
+        return market_fees.min_target_price(cost_basis, sales_tax, broker_fee, min_target_margin)
 
     def _calc_net_margin(
         self, *, price: float, cost_basis: float | None, sales_tax: float, broker_fee: float
     ) -> float | None:
+        """Margin on net proceeds, in percent."""
         if not cost_basis or cost_basis <= 0 or not price or price <= 0:
             return None
-        net_proceeds = price * (1.0 - sales_tax - broker_fee)
-        return float((net_proceeds - cost_basis) / price * 100)
+        fraction = market_fees.margin(market_fees.net_unit(price, sales_tax, broker_fee), cost_basis)
+        return None if fraction is None else float(fraction * 100)
+
+    @staticmethod
+    def _calc_net_profit_per_unit(
+        *, price: float, cost_basis: float | None, sales_tax: float, broker_fee: float
+    ) -> float | None:
+        if not cost_basis or cost_basis <= 0 or not price or price <= 0:
+            return None
+        return float(market_fees.net_unit(price, sales_tax, broker_fee) - cost_basis)
 
     def _calc_isk_per_day(
         self,
@@ -1049,12 +1053,8 @@ class PricingSuggestionService:
         quantity: int,
         est_days: float | None,
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0 or not quantity or quantity <= 0:
-            return None
-        if not est_days or est_days <= 0:
-            return None
-        profit_per_unit = price * (1.0 - sales_tax - broker_fee) - cost_basis
-        return float(profit_per_unit * quantity / est_days)
+        net = market_fees.net_unit(price, sales_tax, broker_fee)
+        return market_fees.isk_per_day(net, cost_basis, quantity, est_days)
 
     # ── Velocity ──────────────────────────────────────────────────────────────
 

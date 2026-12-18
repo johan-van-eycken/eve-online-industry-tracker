@@ -8,6 +8,7 @@ import logging
 from functools import partial
 from typing import Any
 
+from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (
     BuyBookLedger,
     ExitSplit,
@@ -248,7 +249,7 @@ def _split_over_exits(
     if split.buy_units:
         proceeds = split.buy_net + split.sell_units * sell_unit_net
         out["profit"] = proceeds - total_cost
-        out["margin_pct"] = (proceeds - total_cost) / proceeds * 100.0
+        out["margin_pct"] = market_fees.margin(proceeds, total_cost) * 100.0
     return out
 
 

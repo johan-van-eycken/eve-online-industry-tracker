@@ -1,6 +1,5 @@
 from eve_online_industry_tracker.application.daily_planner.buy_exit import (
     ExitSplit,
-    advice_margin_ok,
     planner_margin_ok,
     split_exits,
 )
@@ -38,12 +37,11 @@ def test_book_smaller_than_the_batch():
     assert abs(r.buy_net - 57.6) < 1e-9 and r.unknown_reason is None
 
 
-def test_the_advice_margin_is_on_gross():
-    # net 11.52, cost 10: 13.2% of net, but only 12.67% of gross
+def test_the_margin_is_on_net_proceeds():
+    # net 11.52, cost 10: 13.2% of net
     args = (3, 10, [(12, 5)])
-    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 3
-    assert split_exits(*args, sales_tax=TAX, keep=advice_margin_ok(0.13, TAX, 0.0)).buy_units == 0
-    assert split_exits(*args, sales_tax=TAX, keep=advice_margin_ok(0.12, TAX, 0.0)).buy_units == 3
+    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(13)).buy_units == 3
+    assert split_exits(*args, sales_tax=TAX, keep=planner_margin_ok(13.5)).buy_units == 0
 
 
 # --- the plan-wide ledger and the buy books at plan time ------------------------------
@@ -155,14 +153,14 @@ def _stock(units, cost):
 
 def test_sale_stock_draws_the_book_first():
     ledger = BuyBookLedger({34: [(12.0, 30, 1)]}, {})
-    draw_sale_stock(ledger, [_stock(25, 10.0)], {34: TAX}, min_target_fraction=0.08)
+    draw_sale_stock(ledger, [_stock(25, 10.0)], {34: TAX}, min_margin_pct=8.0)
     assert ledger.take(34, 20, 10.0, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 5
 
 
 def test_sale_stock_with_unknown_cost_or_tax_claims_the_book_regardless_of_margin():
     ledger = BuyBookLedger({34: [(12.0, 30, 1)]}, {})
-    draw_sale_stock(ledger, [_stock(10, None)], {34: TAX}, min_target_fraction=0.08)
-    draw_sale_stock(ledger, [_stock(15, 100.0)], {}, min_target_fraction=0.08)  # tax unknown: margin not tested
+    draw_sale_stock(ledger, [_stock(10, None)], {34: TAX}, min_margin_pct=8.0)
+    draw_sale_stock(ledger, [_stock(15, 100.0)], {}, min_margin_pct=8.0)  # tax unknown: margin not tested
     assert ledger.take(34, 20, 10.0, sales_tax=TAX, keep=planner_margin_ok(10)).buy_units == 5
 
 

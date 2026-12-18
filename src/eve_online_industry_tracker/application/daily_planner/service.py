@@ -908,7 +908,7 @@ class DailyPlannerService:
             )
         ledger = BuyBookLedger(books, unknown)
         draw_sale_stock(ledger, stock, sales_tax_by_type,
-                        min_target_fraction=min_target_margin(getattr(self._market_pricing, "_state", None)))
+                        min_margin_pct=min_target_margin(getattr(self._market_pricing, "_state", None)) * 100)
         return ledger, sales_tax_by_type
 
     def _get_sale_stock(self) -> list[Any]:

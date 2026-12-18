@@ -497,8 +497,8 @@ def test_the_market_orders_stat_cards_count_the_unknown_orders():
 
     real = {"cost_basis_source": "market_buy"}
     orders = [
-        {**real, "price": 100.0, "total_price": 1000.0, "net_margin_pct_current": 10.0, "isk_per_day_current": 50.0,
-         "advised_price": 90.0, "net_margin_pct_advised": 5.0, "isk_per_day_advised": 40.0},
+        {**real, "price": 100.0, "total_price": 1000.0, "net_margin_pct_current": 10.0, "net_profit_per_unit_current": 10.0,
+         "isk_per_day_current": 50.0, "advised_price": 90.0, "net_margin_pct_advised": 5.0, "net_profit_per_unit_advised": 4.5, "isk_per_day_advised": 40.0},
         {**real, "price": None, "total_price": None, "net_margin_pct_current": None, "isk_per_day_current": None},
         {"cost_basis_source": "market_order_fallback", "price": 50.0, "total_price": 500.0,
          "net_margin_pct_current": 20.0, "isk_per_day_current": 10.0},  # no real cost: its profit is unknown
@@ -528,7 +528,7 @@ def test_the_sell_stats_box_renders_the_unknown_counts(monkeypatch):
     monkeypatch.setattr(page.st, "columns", lambda spec, *a, **k: [_NullContext(), _NullContext()])
     stats = page._compute_sell_stats([
         {"cost_basis_source": "market_buy", "price": 100.0, "total_price": 1000.0, "net_margin_pct_current": 10.0,
-         "isk_per_day_current": 50.0},
+         "net_profit_per_unit_current": 10.0, "isk_per_day_current": 50.0},
         {"cost_basis_source": "market_buy", "price": None, "total_price": None}])
     page._render_sell_stats_box(stats)
     by_label = dict(cards)
