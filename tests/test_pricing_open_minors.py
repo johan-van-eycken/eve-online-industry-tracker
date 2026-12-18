@@ -271,3 +271,35 @@ def test_the_owned_stock_fifo_ledger_gets_the_admin_settings(monkeypatch):
     OwnedAssetsMixin._owner_fifo_unit_costs(app_session=None, sde_session=None, owner_kind="corporation", owner_id=1,
                                             quantities={34: 1}, market_prices=[], admin_settings=admin)
     assert seen == [admin]
+
+
+def test_a_candidate_the_pot_skips_leaves_the_stock_to_the_next(monkeypatch):
+    # 10 decryptors in stock at 1000 on the book, 5000 available. A (2 invents of 10) needs 10 bought: skipped.
+    # B (1 invent of 10) takes the 10 in stock A never got: its fee 100 is all the pot holds.
+    from eve_online_industry_tracker.application.daily_planner.wallet_budget import StockLedger, WalletBudget
+    from pricing_fakes import flat_book
+
+    assigner = ca.CharacterAssigner()
+    budget = WalletBudget(balance=5_000.0, reserve_pct=0)
+    assigner._charger = ca._BuildCharger(
+        assigner, budget, StockLedger({DECRYPTOR: 10}), {DECRYPTOR: flat_book(1_000.0)}, {}, [], {}, [], None)
+    planned = {1: [_invent(fee=100.0), _invent(fee=100.0)], 2: [_invent(fee=100.0)]}
+    monkeypatch.setattr(assigner, "_planned_invents",
+                        lambda decision, *a, **k: [(action, None) for action in planned[decision.type_id]])
+    monkeypatch.setattr(ca, "_row_bpcs", lambda *a, **k: [("bpc", None, 10)])
+    monkeypatch.setattr(ca, "_owner_by_item", lambda decision: {})
+    decisions = [SimpleNamespace(decision="build", type_id=t,
+                                 overview_row={"needs_invention": True, "t1_blueprint_type_id": 5}) for t in (1, 2)]
+    gate = SimpleNamespace(check=lambda bp, activity: (frozenset(), None))
+    fitted: list[float] = []
+
+    def fits(cost):
+        if cost is None or sum(fitted) + cost > budget.available:
+            return False
+        fitted.append(cost)
+        return True
+
+    out = assigner._science_candidates(decisions, {}, [], gate, {}, probability_floor=0.0, material_books={},
+                                       fits=fits)
+    assert [cost for _d, _k, cost in out] == [pytest.approx(200.0 + 10 * 1_000), pytest.approx(100.0)]
+    assert fitted == [pytest.approx(100.0)]

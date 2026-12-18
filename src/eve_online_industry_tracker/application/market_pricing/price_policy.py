@@ -116,6 +116,13 @@ class MaterialBookLedger:
         self.spent: dict[int, float] = {}
         self.bought: dict[int, float] = {}
 
+    def copy(self) -> "MaterialBookLedger":
+        """An independent ledger in the same state; the books are immutable, so the dicts are copied only."""
+        twin = MaterialBookLedger({})
+        twin._books, twin._deepest = dict(self._books), dict(self._deepest)
+        twin.spent, twin.bought = dict(self.spent), dict(self.bought)
+        return twin
+
     def peek(self, type_id: int, quantity: float) -> MaterialQuote:
         return material_buy_price(quantity, self._books.get(int(type_id)), self._deepest.get(int(type_id)))
 

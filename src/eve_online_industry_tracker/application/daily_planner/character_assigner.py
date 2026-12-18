@@ -268,10 +268,10 @@ class CharacterAssigner:
         # The rows that got a research / copy / invent action (the fill pass skips them).
         with_science: set[int] = set()
 
-        def _candidates() -> list[tuple[ItemDecision, str, float | None]]:
+        def _candidates(fits: Callable[[float | None], bool] | None = None) -> list[tuple[ItemDecision, str, float | None]]:
             return self._science_candidates(
                 top_level, char_slots, characters, skill_gate, bpc_pool,
-                probability_floor=probability_floor, material_books=material_books or {},
+                probability_floor=probability_floor, material_books=material_books or {}, fits=fits,
             )
 
         if budget is not None:
@@ -280,12 +280,16 @@ class CharacterAssigner:
             # Greedy in rank order: a job the wallet cannot pay reserves nothing.
             # Its own name: `slots` (manufacturing) is read by value() and _with_extras.
             science_slots = sum(int(s.get("free_research", 0)) for s in char_slots.values())
-            total, taken = 0.0, 0
-            for _d, _kind, cost in _candidates():
-                if taken >= science_slots:
-                    break
-                if cost is not None and total + cost <= budget.available:
-                    total, taken = total + cost, taken + 1
+            reserved: list[float] = []
+
+            def _fits(cost: float | None) -> bool:
+                if len(reserved) >= science_slots or cost is None or sum(reserved) + cost > budget.available:
+                    return False
+                reserved.append(cost)
+                return True
+
+            _candidates(_fits)
+            total = sum(reserved)
             # At least planner_science_budget_pct of the budget stays for science
             # (copies, research, invention), so the builds cannot take it all
             # (plan 41: 2.69B of 2.73B built, 8 science slots idle on "wallet").
@@ -721,17 +725,26 @@ class CharacterAssigner:
         self, decisions: list[ItemDecision], char_slots: dict[int, dict[str, Any]],
         characters: list[dict[str, Any]], skill_gate: _SkillGate, bpc_pool: dict[str, Any], *,
         probability_floor: float, material_books: dict[int, Any],
+        fits: Callable[[float | None], bool] | None = None,
     ) -> list[tuple[ItemDecision, str, float | None]]:
         """(row, job kind, estimated science_cost) of every science job a
         pilot could run today, in `decisions`' (rank) order: ME / TE research
         the row needs, a copy of its free T1 BPO when it has no T1 BPC, an
         invention from the T1 BPCs it has. A job no pilot has the skills for,
-        or whose blueprint another job took, is no candidate. Nothing is assigned."""
+        or whose blueprint another job took, is no candidate. Nothing is assigned.
+        fits(cost), called per candidate in that order: whether the caller reserves it;
+        only then do its invents' draws carry to the later candidates."""
         out: list[tuple[ItemDecision, str, float | None]] = []
         # Invents are priced in rank order on one trial stock and book, so jobs that share corp stock
-        # are not each priced as if they had all of it.
+        # are not each priced as if they had all of it; a candidate not reserved draws nothing.
         charger = getattr(self, "_charger", None)
         pricer = charger.trial() if charger is not None else None
+
+        def add(decision: ItemDecision, kind: str, cost: float | None, trial: _BuildCharger | None = None) -> None:
+            nonlocal pricer
+            out.append((decision, kind, cost))
+            if (fits is None or fits(cost)) and trial is not None:
+                pricer = trial
         for decision in decisions:
             if decision.decision != "build":
                 continue
@@ -742,7 +755,7 @@ class CharacterAssigner:
                 ("te_research", "needs_te_research", "research_time", "te_current", "te_research_target"),
             ):
                 if row.get(flag) and bp_type_id is not None and skill_gate.check(bp_type_id, activity)[1] is None:
-                    out.append((decision, kind, _research_fee(row, activity, current, target)[0]))
+                    add(decision, kind, _research_fee(row, activity, current, target)[0])
             t1 = int(row.get("t1_blueprint_type_id") or 0)
             if not row.get("needs_invention") or t1 <= 0:
                 continue
@@ -755,9 +768,10 @@ class CharacterAssigner:
                     decision, char_slots, characters, bpcs, self._owners(decision, bpc_pool), inv_qualified,
                     probability_floor=probability_floor, material_books=material_books,
                 )
-                costs = [science_cost(action) if pricer is None else pricer.trial_science_cost(action)
+                trial = pricer.trial() if pricer is not None else None
+                costs = [science_cost(action) if trial is None else trial.trial_science_cost(action)
                          for action, _bpc in planned]
-                out.append((decision, "invent", None if not costs or None in costs else sum(costs)))
+                add(decision, "invent", None if not costs or None in costs else sum(costs), trial)
             elif (
                 row.get("has_t1_bpo") and _row_copy_bpos(row, t1, bpc_pool.get("bpos") or set())
                 and skill_gate.check(t1, "copying")[1] is None
@@ -766,7 +780,7 @@ class CharacterAssigner:
                     char_slots, characters, row, 0, 1, None,
                     probability_floor=probability_floor, material_books=material_books, qualified=inv_qualified,
                 )
-                out.append((decision, "copy", _times_runs(orow.get_source_copy_fee_per_run(row), needed)))
+                add(decision, "copy", _times_runs(orow.get_source_copy_fee_per_run(row), needed))
         return out
 
     @staticmethod
@@ -3724,7 +3738,7 @@ class _BuildCharger:
     def trial(self) -> "_BuildCharger":
         """This charger on a copy of the stock and the book: purchases through it change neither."""
         twin = copy.copy(self)
-        twin._ledger, twin.books = self._ledger.copy(), copy.deepcopy(self.books)
+        twin._ledger, twin.books = self._ledger.copy(), self.books.copy()
         return twin
 
     def trial_science_cost(self, action: AssignedAction) -> float | None:
