@@ -16,6 +16,7 @@ Priority rules, among the qualifying pilots:
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import math
@@ -727,6 +728,10 @@ class CharacterAssigner:
         invention from the T1 BPCs it has. A job no pilot has the skills for,
         or whose blueprint another job took, is no candidate. Nothing is assigned."""
         out: list[tuple[ItemDecision, str, float | None]] = []
+        # Invents are priced in rank order on one trial stock and book, so jobs that share corp stock
+        # are not each priced as if they had all of it.
+        charger = getattr(self, "_charger", None)
+        pricer = charger.trial() if charger is not None else None
         for decision in decisions:
             if decision.decision != "build":
                 continue
@@ -750,8 +755,8 @@ class CharacterAssigner:
                     decision, char_slots, characters, bpcs, self._owners(decision, bpc_pool), inv_qualified,
                     probability_floor=probability_floor, material_books=material_books,
                 )
-                charger = getattr(self, "_charger", None)
-                costs = [science_cost(action) if charger is None else charger.science_cost(action) for action, _bpc in planned]
+                costs = [science_cost(action) if pricer is None else pricer.trial_science_cost(action)
+                         for action, _bpc in planned]
                 out.append((decision, "invent", None if not costs or None in costs else sum(costs)))
             elif (
                 row.get("has_t1_bpo") and _row_copy_bpos(row, t1, bpc_pool.get("bpos") or set())
@@ -3715,6 +3720,19 @@ class _BuildCharger:
         bought = self._ledger.purchase_cost(inputs, self._buy_cost, commit=False)
         fee = action.estimated_job_fee_isk
         return None if fee is None or bought is None else fee + bought
+
+    def trial(self) -> "_BuildCharger":
+        """This charger on a copy of the stock and the book: purchases through it change neither."""
+        twin = copy.copy(self)
+        twin._ledger, twin.books = self._ledger.copy(), copy.deepcopy(self.books)
+        return twin
+
+    def trial_science_cost(self, action: AssignedAction) -> float | None:
+        """science_cost, then buy the inputs: on a trial(), each later job prices after the earlier ones' draws."""
+        cost = self.science_cost(action)
+        if cost is not None:
+            self.take_science(action)
+        return cost
 
     def take_science(self, action: AssignedAction) -> None:
         """Buy what science_cost charged: an invent job's inputs."""

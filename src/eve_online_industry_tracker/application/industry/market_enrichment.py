@@ -1755,7 +1755,7 @@ class MarketEnrichmentMixin:
                     material_cost += float(line_total)
                     priced_material_count += 1
                     price_source = str(material.get("price_source") or "").lower()
-                    if _is_certain_price_source(price_source):
+                    if _is_certain_price_source(price_source) and not material.get("uses_unknown_owned_cost_basis"):
                         certain_material_cost += float(line_total)
                     else:
                         estimated_material_cost += float(line_total)
@@ -1787,7 +1787,7 @@ class MarketEnrichmentMixin:
                         invention_material_cost += line_total
                         invention_priced_count += 1
                         price_source = str(material.get("price_source") or "").lower()
-                        if _is_certain_price_source(price_source):
+                        if _is_certain_price_source(price_source) and not material.get("uses_unknown_owned_cost_basis"):
                             certain_material_cost += line_total
                         else:
                             estimated_material_cost += line_total

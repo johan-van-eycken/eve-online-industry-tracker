@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 from eve_online_industry_tracker.application.daily_planner.chain_planner import (
     build_invention_source_index,
@@ -126,10 +126,12 @@ class ShoppingListBuilder:
 
         # Invention inputs: the datacores, plus the decryptor the producer chose
         # (one per attempt, AssignedAction.decryptor_type_id).
+        invention_inputs: set[int] = set()
         for action in invention_actions:
             for mat_type_id, mat_name, qty_needed in invention_input_needs(
                 action, blueprint_data, product_to_blueprint, invention_source,
             ):
+                invention_inputs.add(mat_type_id)
                 net_required = self._compute_net_required(
                     mat_type_id=mat_type_id,
                     qty_needed=qty_needed,
@@ -144,7 +146,7 @@ class ShoppingListBuilder:
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
                 shopping.append(_line(mat_type_id, mat_name, net_required, "invention_input"))
 
-        return _price_lines(_merge_lines(shopping), material_books, ledger, lambda t: meta_resolver.type_name(t))
+        return _price_lines(_merge_lines(shopping), material_books, ledger, meta_resolver, invention_inputs)
 
     @staticmethod
     def _get_materials_and_output_for_action(
@@ -395,7 +397,7 @@ def _line(type_id: int, type_name: str, quantity: int, category: str) -> Shoppin
 
 def _price_lines(
     lines: list[ShoppingItem], books: Mapping[int, SellBook], ledger: MaterialBookLedger | None,
-    type_name: Callable[[int], str] = str,
+    meta_resolver: Any = None, invention_inputs: set[int] | frozenset[int] = frozenset(),
 ) -> list[ShoppingItem]:
     """Cost each line, in place. A material the ledger bought costs its spend,
     split over its lines by quantity, so the lines sum to what the wallet was
@@ -429,7 +431,9 @@ def _price_lines(
         if bought > 1e-6 and type_id not in quantity:
             logger.warning("ShoppingListBuilder: material type_id=%s: the wallet charge bought %s that no line "
                            "lists; it gets its own line", type_id, f"{bought:g}")
-            lines.append(_line(type_id, type_name(type_id) or str(type_id), math.ceil(bought - 1e-6), "current_job"))
+            name = (meta_resolver.type_name(type_id) if meta_resolver is not None else "") or str(type_id)
+            category = "invention_input" if type_id in invention_inputs else "current_job"
+            lines.append(_line(type_id, name, math.ceil(bought - 1e-6), category))
             quantity[type_id] = lines[-1].quantity
             charged[type_id] = ledger.spent[type_id]
     for line in lines:

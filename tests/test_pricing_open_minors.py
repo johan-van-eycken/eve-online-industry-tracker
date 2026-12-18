@@ -38,6 +38,18 @@ def test_only_a_fully_walked_book_counts_as_certain_material_cost(monkeypatch):
     assert mj["estimated_material_cost"] == pytest.approx(7.0 + 9.0 + 50.0)
 
 
+def test_stock_taken_at_an_unknown_cost_is_never_certain(monkeypatch):
+    monkeypatch.setattr(market_enrichment, "MarketPricingService", _Prices)
+    service = object.__new__(IndustryService)
+    service._state = service._sessions = None
+    row = {"type_id": 1, "manufacturing_job": {"materials": {"34": {
+        "type_id": 34, "quantity": 2, "unit_price": 5.0, "price_source": "jita_4_4_book",
+        "uses_unknown_owned_cost_basis": True}}}}
+    service._enrich_product_rows_with_material_prices([row])
+    mj = row["manufacturing_job"]
+    assert (mj["certain_material_cost"], mj["estimated_material_cost"]) == (0.0, pytest.approx(10.0))
+
+
 def test_an_unknown_book_quote_keeps_its_note():
     notes: list[str] = []
     book = SellBook((), None, None, "esi down")
@@ -96,12 +108,12 @@ def test_a_sub_builds_leaf_list_keeps_the_unknown_owned_cost_flag(monkeypatch):
     assert kept["uses_unknown_owned_cost_basis"] is True
 
 
-def test_a_nested_part_build_walks_its_bought_rest_too(monkeypatch):
+def _nested(monkeypatch, *, build_cost):
     service = object.__new__(IndustryService)
-    child_plan = {"planned_quantity": 5, "estimated_total_cost": 90.0, "tree_node": {"label": "child"},
+    child_plan = {"planned_quantity": 5, "estimated_total_cost": build_cost, "tree_node": {"label": "child"},
                   "leaf_materials": [], "blueprint_type_id": 999, "runs": 5}
     monkeypatch.setattr(IndustryService, "_plan_blueprint_chain_for_quantity", lambda self, **kw: child_plan)
-    out = service._source_chain_material(
+    return service._source_chain_material(
         material={"type_id": 34, "quantity": 10, "type_name": "Part"}, desired_product_type_id=1,
         available_copy_runs={}, available_owned_item_quantities={}, owned_item_unit_costs={},
         invention_valuation_stock={}, next_visited=set(), depth=1,
@@ -109,25 +121,20 @@ def test_a_nested_part_build_walks_its_bought_rest_too(monkeypatch):
                "adjusted_market_price_map": {}, "reaction_row_by_product_type_id": {},
                "manufacturing_row_by_product_type_id": {34: {"type_id": 34}},
                "blueprint_copy_assets_by_type_id": {}, "character_name_by_id": None, "corporation_name_by_id": None})
+
+
+def test_a_nested_part_build_walks_its_bought_rest_too(monkeypatch):
+    out = _nested(monkeypatch, build_cost=90.0)
     assert out["built_quantity"] == 5
     (line,) = out["leaf_materials"]
     assert (line["quantity"], line["line_total"]) == (5, pytest.approx(50.0))
 
 
-def test_the_science_pot_holds_an_inventions_net_cost(monkeypatch):
-    # Gross: fee 1 + inputs 100 before the corp stock; the charger's net (after stock, on the book) is 31.
-
-    assigner = ca.CharacterAssigner()
-    action = SimpleNamespace(action_type="invent", estimated_job_fee_isk=1.0, estimated_cost_isk=100.0)
-    monkeypatch.setattr(assigner, "_planned_invents", lambda *a, **k: [(action, None)])
-    monkeypatch.setattr(ca, "_row_bpcs", lambda *a, **k: [("bpc", None, 10)])
-    monkeypatch.setattr(ca, "_owner_by_item", lambda decision: {})
-    assigner._charger = SimpleNamespace(science_cost=lambda a: 31.0)
-    decision = SimpleNamespace(decision="build", type_id=1,
-                               overview_row={"needs_invention": True, "t1_blueprint_type_id": 5})
-    gate = SimpleNamespace(check=lambda bp, activity: (frozenset(), None))
-    out = assigner._science_candidates([decision], {}, [], gate, {}, probability_floor=0.0, material_books={})
-    assert out == [(decision, "invent", 31.0)]
+def test_a_rejected_nested_part_build_buys_the_whole_remainder_at_its_walk(monkeypatch):
+    out = _nested(monkeypatch, build_cost=110.0)
+    assert out["built_plan"] is None
+    (line,) = out["leaf_materials"]
+    assert (line["quantity"], line["line_total"]) == (10, pytest.approx(150.0))
 
 
 @pytest.mark.parametrize("pricing, expected", [
@@ -184,3 +191,83 @@ def test_without_a_cache_row_or_trades_the_product_sells_at_its_cheapest_ask(mon
     out = service.product_prices({6: {"unit_price": 200.0}}, "jita")
     assert (out[6]["unit_price"], out[6]["price_source"], out[6]["order_book_unit_price"]) == (
         150.0, "order_book", 200.0)
+
+
+def _invent(fee=1_000.0, runs=10):
+    from eve_online_industry_tracker.application.daily_planner.models import AssignedAction
+    return AssignedAction(type_id=5, type_name="Thing II", action_type="invent", character_id=1, character_name="P",
+                          quantity=None, runs=runs, estimated_cost_isk=1e6, estimated_profit_isk=None,
+                          estimated_completion=None, notes="", estimated_job_fee_isk=fee,
+                          decryptor_type_id=DECRYPTOR, decryptor_type_name="Decryptor")
+
+
+DECRYPTOR = 34201
+
+
+def test_invents_sharing_corp_stock_reserve_what_they_will_buy(monkeypatch):
+    # The corp holds 10 decryptors; three invents each need 10 (one per attempt): 20 are bought at 100.
+    # The pot holds that net cost, not the gross estimated_cost_isk (1M each) before stock.
+    from eve_online_industry_tracker.application.daily_planner.wallet_budget import StockLedger, WalletBudget
+    from pricing_fakes import flat_book
+
+    assigner = ca.CharacterAssigner()
+    assigner._charger = ca._BuildCharger(
+        assigner, WalletBudget(balance=1e12, reserve_pct=0), StockLedger({DECRYPTOR: 10}),
+        {DECRYPTOR: flat_book(100.0)}, {}, [], {}, [], None)
+    planned = {1: [_invent(), _invent()], 2: [_invent()]}
+    monkeypatch.setattr(assigner, "_planned_invents",
+                        lambda decision, *a, **k: [(action, None) for action in planned[decision.type_id]])
+    monkeypatch.setattr(ca, "_row_bpcs", lambda *a, **k: [("bpc", None, 10)])
+    monkeypatch.setattr(ca, "_owner_by_item", lambda decision: {})
+    decisions = [SimpleNamespace(decision="build", type_id=t,
+                                 overview_row={"needs_invention": True, "t1_blueprint_type_id": 5}) for t in (1, 2)]
+    gate = SimpleNamespace(check=lambda bp, activity: (frozenset(), None))
+    out = assigner._science_candidates(decisions, {}, [], gate, {}, probability_floor=0.0, material_books={})
+    assert [cost for _d, _k, cost in out] == [pytest.approx(2_000.0 + 10 * 100), pytest.approx(1_000.0 + 10 * 100)]
+    # Pricing is a trial: the real stock and book are untouched.
+    assert assigner._charger._ledger.available(DECRYPTOR) == 10 and assigner._charger.books.bought == {}
+
+
+# --- Admin fee overrides reach every Realised Profit ledger ---------------------------
+
+def _broker_admin(rate):
+    from eve_online_industry_tracker.config.admin_settings import schema_default
+    return SimpleNamespace(get=lambda section, key: rate if key == "broker_fee_base" else schema_default(section, key))
+
+
+def test_a_corp_realised_profit_without_director_fees_uses_the_broker_override(monkeypatch, app_session):
+    from eve_online_industry_tracker.application.characters import realized_profit as rp
+    from eve_online_industry_tracker.application.corporations import service as corporations_service
+
+    seen: list[float] = []
+
+    class _Ledger(rp.CorporationRealizedProfitLedgerService):
+        def list_rows(self, **_):
+            # No director with stored fees in the DB: the fallback, which must follow the admin override.
+            seen.append(rp._director_fee_rates(app_session, 1, {}, self._admin_settings)[1])
+            return [{"row": 1}]
+
+        def stale_resolved_cost_owner_ids(self, rows):
+            return set()
+
+    monkeypatch.setattr(corporations_service, "CorporationRealizedProfitLedgerService", _Ledger)
+    monkeypatch.setattr(corporations_service, "summarize_realized_profit_rows", lambda rows: {})
+    monkeypatch.setattr(corporations_service, "require_known_corporation", lambda *a: None)
+    state = SimpleNamespace(
+        esi_service=SimpleNamespace(get_market_prices=lambda: []), admin_settings=_broker_admin(0.0123),
+        db_app=SimpleNamespace(session=app_session), db_sde=SimpleNamespace(session=None))
+    corporations_service.CorporationsService(state=state).get_realized_profit_ledger(corporation_id=1)
+    assert seen == [0.0123]
+
+
+def test_the_owned_stock_fifo_ledger_gets_the_admin_settings(monkeypatch):
+    from eve_online_industry_tracker.application.characters import realized_profit as rp
+    from eve_online_industry_tracker.application.industry.owned_assets import OwnedAssetsMixin
+
+    admin = _broker_admin(0.0123)
+    seen = []
+    monkeypatch.setattr(rp.CorporationRealizedProfitLedgerService, "fifo_unit_costs",
+                        lambda self, **kw: seen.append(self._admin_settings) or {})
+    OwnedAssetsMixin._owner_fifo_unit_costs(app_session=None, sde_session=None, owner_kind="corporation", owner_id=1,
+                                            quantities={34: 1}, market_prices=[], admin_settings=admin)
+    assert seen == [admin]

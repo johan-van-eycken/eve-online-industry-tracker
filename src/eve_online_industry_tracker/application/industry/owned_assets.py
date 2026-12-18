@@ -418,7 +418,7 @@ class OwnedAssetsMixin:
     @staticmethod
     def _owner_fifo_unit_costs(
         *, app_session: Any, sde_session: Any, owner_kind: str, owner_id: int, quantities: dict[int, int],
-        market_prices: list[dict[str, Any]],
+        market_prices: list[dict[str, Any]], admin_settings: Any,
     ) -> dict[int, tuple[float | None, str, int]]:
         """The ledger FIFO cost of the owner's on-hand units (fifo_unit_costs); {} after a DB error."""
         from eve_online_industry_tracker.application.characters.realized_profit import (
@@ -429,7 +429,7 @@ class OwnedAssetsMixin:
                          else CharacterRealizedProfitLedgerService)
         try:
             return service_class(app_session=app_session, sde_session=sde_session, market_prices=market_prices,
-                                 ).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
+                                 admin_settings=admin_settings).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
         except SQLAlchemyError as exc:
             logger.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
                             owner_kind, owner_id, exc)
@@ -717,7 +717,8 @@ class OwnedAssetsMixin:
                         market_prices = self._ledger_market_prices()
                     fifo_cache[key] = self._owner_fifo_unit_costs(
                         app_session=session, sde_session=sde_session, owner_kind=owner_kind, owner_id=owner_id,
-                        quantities=owner_quantities, market_prices=market_prices)
+                        quantities=owner_quantities, market_prices=market_prices,
+                        admin_settings=getattr(self._state, "admin_settings", None))
                 fifo = fifo_cache[key]
                 unpriced: dict[int, int] = {}
                 for type_id, quantity in owner_quantities.items():

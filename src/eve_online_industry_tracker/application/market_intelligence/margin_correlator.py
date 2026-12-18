@@ -105,6 +105,7 @@ class MarginCorrelator:
             realized_svc = CorporationRealizedProfitLedgerService(
                 app_session=None,
                 sde_session=None,
+                admin_settings=self._admin,
             )
             # Inject a fresh app session
             app_session2 = sessions.app_session()

@@ -279,3 +279,16 @@ def test_extra_units_past_an_emptied_book_cost_its_last_ask():
     ledger.take(34, 100)
     (line,) = _shopping([_job("A", 120)], ledger)
     assert line.estimated_total == pytest.approx(100 * 10 + 20 * 10)
+
+
+def test_an_unlisted_charge_for_an_invention_input_is_an_invention_input_line():
+    # The stock covers the invent's 2 decryptors on the list, but the wallet charge bought 2 anyway.
+    invent = AssignedAction(type_id=5, type_name="Thing II", action_type="invent", character_id=1, character_name="P",
+                            quantity=None, runs=2, estimated_cost_isk=None, estimated_profit_isk=None,
+                            estimated_completion=None, notes=None, decryptor_type_id=34201)
+    ledger = MaterialBookLedger({34201: SellBook(((7.0, 50),), None, None, None)})
+    ledger.take(34201, 2)
+    (line,) = ShoppingListBuilder().build(
+        assigned_actions=[invent], corp_assets=[SimpleNamespace(type_id=34201, quantity=2)], material_books={},
+        admin_settings=_Admin(), blueprint_data={}, meta_resolver=_NoBlueprints(), ledger=ledger)
+    assert (line.type_id, line.shopping_category, line.estimated_total) == (34201, "invention_input", 14.0)
