@@ -123,7 +123,7 @@ def test_an_unknown_facility_tax_makes_every_fee_unknown_with_its_reason() -> No
 
 @pytest.mark.parametrize("value, index, needle", [
     (None, 0.02, "EIV"),
-    (0.0, 0.02, "EIV"),
+    (-1.0, 0.02, "EIV"),
     (1_000.0, 0.0, "cost index"),
 ])
 def test_an_unknown_value_or_index_names_its_cause(value, index, needle) -> None:
