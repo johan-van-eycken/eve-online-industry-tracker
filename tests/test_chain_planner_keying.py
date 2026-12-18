@@ -846,7 +846,9 @@ def test_a_sub_batch_over_the_max_runs_records_each_job():
     # No overview row of the component; the parent's published fee per run is
     # 0 (_batch_materials' default: an unknown fee buys).
     free_fee = {"fee": 0.0, "fee_unknown_reason": None, "after_job": None}
-    assert sub.overview_row["sub_job_batches"] == [
+    jobs = sub.overview_row["sub_job_batches"]
+    assert all(j.pop("base_materials") == {34: 2} and 0 <= j.pop("material_reduction") < 1 for j in jobs)
+    assert jobs == [
         {"runs": 7, "output": 70, "quantity": 70, "materials": {34: 13}, "cost": 13.0, **free_fee},
         {"runs": 7, "output": 70, "quantity": 70, "materials": {34: 13}, "cost": 13.0, **free_fee},
         {"runs": 6, "output": 60, "quantity": 60, "materials": {34: 11}, "cost": 11.0, **free_fee},

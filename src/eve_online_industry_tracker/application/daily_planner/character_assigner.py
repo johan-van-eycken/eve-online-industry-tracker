@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from collections.abc import Callable
 from typing import Any
 
+from eve_online_industry_tracker.infrastructure.sde.blueprints import reduced_batch_quantity
 from eve_online_industry_tracker.application.daily_planner.values import attr as _job_attr, utc_now as _now
 from eve_online_industry_tracker.application.daily_planner.assigned_invention import (
     assigned_invention,
@@ -882,7 +883,14 @@ class CharacterAssigner:
             share = runs / int(job["runs"])
             per_run = job["output"] / job["runs"]
             fee = job.get("fee")
-            materials = {t: math.ceil(q * share) for t, q in job["materials"].items()}
+            if job.get("base_materials"):
+                # A cut job is one batch of its own: rounded once for its runs, like the planner's.
+                materials = {t: reduced_batch_quantity(q, runs, job["material_reduction"])
+                             for t, q in job["base_materials"].items()}
+            else:
+                # shortcut: a job without base_materials scales the full job's rounded quantities,
+                # up to 1 unit over per material; upgrade when every job carries base_materials.
+                materials = {t: math.ceil(q * share) for t, q in job["materials"].items()}
             # After the corp stock, on the run's shared book (peeked here, taken once charged and
             # claimed); without a charger, the planner's estimate.
             charger = getattr(self, "_charger", None)
@@ -3803,6 +3811,7 @@ class _BuildCharger:
         def cost_of(runs: int, commit: bool = False) -> float | None:
             if base is None or fee is None:
                 return None
+            # shortcut: a cut parent scales its full batch (up to 1 unit over per material), upgrade with per-run bases.
             materials = {t: -(-q * runs // batch_runs) for t, q in base.items()}
             built = 0.0
             for sub_type_id, (run_fee, out_per_run, inputs) in sub_runs.items():

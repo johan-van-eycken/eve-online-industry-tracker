@@ -113,3 +113,13 @@ def test_an_ahead_build_does_not_cover_todays_parent_purchase():
     ahead = _action("sub_manufacture", 54321, 100, ahead=True, materials={34: 20})
     bought = _shopping([parent, ahead], stock={}, phase1=_SUB_PHASE1)
     assert bought[54321] == 100
+
+
+def test_a_cut_ahead_job_rounds_its_own_batch():
+    sub = _ahead_sub(runs=10)
+    job = sub.overview_row["sub_job_batches"][0]
+    job.update({"materials": {34: 29}, "base_materials": {34: 3}, "material_reduction": 0.042, "cost": 29.0})
+    slots = {1: {"character_id": 1, "character_name": "Knight", "free_mfg": 1, "free_research": 0, "total_active_jobs": 0}}
+    (action,) = _assigner(8 * 3600 + 5)._ahead_sub_build(sub, slots, [], _Gate(), None)
+    assert action.runs == 8
+    assert action.materials == {34: 23}  # not ceil(29 * 0.8) = 24

@@ -2389,6 +2389,8 @@ class ChainPlanner:
                 "runs": runs_in_job,
                 "output": output,
                 "quantity": quantity,
+                "base_materials": base_materials,
+                "material_reduction": material_reduction,
                 "materials": {
                     mat_type_id: reduced_batch_quantity(base_qty, runs_in_job, material_reduction)
                     for mat_type_id, base_qty in base_materials.items()
