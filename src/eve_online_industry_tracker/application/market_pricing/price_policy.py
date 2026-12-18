@@ -64,10 +64,15 @@ def _walkable(book: SellBook, price: float) -> bool:
     return book.vwap is None or price <= OUTLIER_FACTOR * book.vwap
 
 
-def material_buy_price(quantity: float, book: SellBook | None) -> MaterialQuote:
+def _deepest_ask(book: SellBook) -> float | None:
+    asks = [price for price, _ in book.levels if _walkable(book, price)]
+    return max(asks) if asks else None
+
+
+def material_buy_price(quantity: float, book: SellBook | None, deepest_ask: float | None = None) -> MaterialQuote:
     """The unit price of buying `quantity` from the sell book: the listed units
     are walked, every unit the book lacks costs the vwap, else the last walked
-    ask. Each extra unit costs a positive price, so cost never falls as the
+    ask (`deepest_ask` when the book was consumed). Each extra unit costs a positive price, so cost never falls as the
     quantity rises (the planner's budget binary search relies on that). A
     quantity of 0 is quoted at the first unit's price, walking nothing."""
     book = book or SellBook((), None, None, None)
@@ -87,6 +92,8 @@ def material_buy_price(quantity: float, book: SellBook | None) -> MaterialQuote:
     if covered >= need:
         return MaterialQuote(isk / need, "jita_4_4_book", walked, None)
     reason_note = f"order book unavailable: {book.unknown_reason}" if book.unknown_reason else None
+    if book.vwap is None and deepest_ask is not None:
+        last_ask = deepest_ask
     fill = book.vwap if book.vwap is not None else last_ask
     if fill is None:
         return MaterialQuote(None, "unknown", 0.0,
@@ -104,11 +111,13 @@ class MaterialBookLedger:
 
     def __init__(self, books: Mapping[int, SellBook]):
         self._books = {int(type_id): book for type_id, book in books.items()}
+        # Remembered before takes consume levels, so an emptied book still prices at its last ask.
+        self._deepest = {type_id: _deepest_ask(book) for type_id, book in self._books.items()}
         self.spent: dict[int, float] = {}
         self.bought: dict[int, float] = {}
 
     def peek(self, type_id: int, quantity: float) -> MaterialQuote:
-        return material_buy_price(quantity, self._books.get(int(type_id)))
+        return material_buy_price(quantity, self._books.get(int(type_id)), self._deepest.get(int(type_id)))
 
     def take(self, type_id: int, quantity: float) -> MaterialQuote:
         """Quote `quantity` and consume only its walked units; units priced at vwap or the last ask consume nothing."""

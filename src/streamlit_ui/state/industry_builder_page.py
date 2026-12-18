@@ -30,12 +30,6 @@ _MARKET_SETTING_DEFAULTS: dict[str, str] = {
     "industry_builder_material_price_side": "sell",
     "industry_builder_product_price_side": "sell",
 }
-_PROFIT_FILTER_DEFAULTS: dict[str, Any] = {
-    "industry_builder_positive_profit_only": True,
-    "industry_builder_min_margin_pct": 0.0,
-    "industry_builder_min_isk_per_hour": 0.0,
-    "industry_builder_min_region_daily_volume": 0,
-}
 
 
 @st.cache_data(ttl=300, show_spinner=False)

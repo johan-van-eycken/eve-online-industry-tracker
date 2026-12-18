@@ -72,3 +72,20 @@ def test_the_ledger_takes_only_the_walked_units_and_records_the_spend():
     ledger.take(34, 100)                         # 80 walked, 20 at vwap
     assert ledger.peek(34, 10).unit_price == 11.0
     assert (ledger.bought[34], ledger.spent[34]) == (220, pytest.approx(600 + 640 + 80*12 + 20*11))
+
+
+def test_an_emptied_book_without_vwap_keeps_pricing_at_its_last_ask():
+    ledger = MaterialBookLedger({1: SellBook(((10.0, 5), (12.0, 5)), None, None, None)})
+    first = ledger.take(1, 15)
+    assert first.unit_price == pytest.approx((5*10 + 5*12 + 5*12) / 15)
+    assert first.source == "jita_4_4_book+last_ask"
+    peeked = ledger.peek(1, 1)
+    taken = ledger.take(1, 1)
+    assert taken.unit_price == 12.0 and taken.source == "jita_4_4_book+last_ask"
+    assert (peeked.unit_price, peeked.source) == (taken.unit_price, taken.source)
+
+
+def test_an_emptied_book_never_fills_with_a_troll_ask():
+    ledger = MaterialBookLedger({1: SellBook(((10.0, 5), (500.0, 5)), 11.0, None, None)})
+    ledger.take(1, 5)
+    assert ledger.take(1, 1).unit_price == 11.0
