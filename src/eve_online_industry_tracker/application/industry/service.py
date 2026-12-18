@@ -271,17 +271,16 @@ class IndustryService(
         cache's recent trade price (vwap_5d) and its cheapest sell order
         without our own (spot_sell_price), so the overview and the Daily
         Planner show the same margin. A type without a cache row is priced at
-        the lower of its order book and the average of its last 5 trading
-        days within 30 days (market history), so one troll order does not
+        the lower of its order book and the average of its last planner_vwap_days
+        trading days within 30 days (market history), so one troll order does not
         price it (Target Painter I at ~1M, trading at 61-98K, 2026-11-23); it
         keeps the order book without a recent trade. The order-book price
         stays as order_book_unit_price."""
-        from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel, MarketHistoryModel
+        from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel
         type_ids = [int(t) for t in price_map]
         if not type_ids:
             return price_map
         region_id = MarketPricingService.MARKET_HUBS.get(hub, {}).get("region_id")
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
         session = self._sessions.app_session()
         try:
             depth = {
@@ -289,17 +288,12 @@ class IndustryService(
                     MarketDepthCacheModel.type_id.in_(type_ids), MarketDepthCacheModel.hub == hub,
                 ).all()
             }
-            history: dict[int, list] = {}
-            missing = [t for t in type_ids if t not in depth]
-            if missing and region_id is not None:
-                for r in session.query(MarketHistoryModel).filter(
-                    MarketHistoryModel.type_id.in_(missing), MarketHistoryModel.region_id == region_id,
-                    MarketHistoryModel.date >= cutoff,
-                ).order_by(MarketHistoryModel.date.desc()).all():
-                    if r.close and r.volume and len(history.setdefault(int(r.type_id), [])) < 5:
-                        history[int(r.type_id)].append(r)
         finally:
             session.close()
+        missing = [t for t in type_ids if t not in depth]
+        history = (MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
+            missing, region_id=region_id, trading_days=int(self._adm("daily_planner", "planner_vwap_days")))
+            if missing and region_id is not None else {})
         out = dict(price_map)
         for type_id, entry in price_map.items():
             if not isinstance(entry, dict):
@@ -310,9 +304,7 @@ class IndustryService(
                 candidates = [("market_depth:vwap_5d", self._as_float(row.vwap_5d)),
                               ("market_depth:spot_sell_price", self._as_float(row.spot_sell_price))]
             else:
-                days = history.get(int(type_id)) or []
-                volume = sum(r.volume for r in days)
-                vwap = sum(r.close * r.volume for r in days) / volume if volume else None
+                vwap = history.get(int(type_id))
                 candidates = [("market_history:vwap_5d", vwap), ("order_book", book)] if vwap else []
             candidates = [(source, price) for source, price in candidates if price is not None and price > 0]
             if not candidates:

@@ -38,6 +38,7 @@ class _Session:
 def _service(depth, history=()):
     service = object.__new__(IndustryService)
     service._sessions = SimpleNamespace(app_session=lambda: _Session(list(depth), list(history)))
+    service._state = None
     return service
 
 

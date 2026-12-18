@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import statistics
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import and_, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -283,22 +283,35 @@ class MarketHistoryService:
     def get_recent_trade_price(
         self, *, type_id: int, region_id: int = JITA_REGION_ID, trading_days: int = 5, max_age_days: int = 30,
     ) -> float | None:
-        """The volume-weighted close of the last `trading_days` trading days
-        within `max_age_days` (the planner's vwap_5d), or None without a trade
-        in that time: an asking price is no trade price."""
+        return self.recent_trade_prices(
+            [type_id], region_id=region_id, trading_days=trading_days, max_age_days=max_age_days,
+        ).get(type_id)
+
+    def recent_trade_prices(
+        self, type_ids: Iterable[int], *, region_id: int = JITA_REGION_ID, trading_days: int, max_age_days: int = 30,
+    ) -> dict[int, float]:
+        """The one VWAP: per type the volume-weighted close of its last
+        `trading_days` days with a trade (volume and close > 0) within
+        `max_age_days`. A type without a trade in that time is left out: an
+        asking price is no trade price."""
+        ids = [int(t) for t in type_ids]
+        if not ids:
+            return {}
         cutoff = (datetime.utcnow() - timedelta(days=max_age_days)).date().isoformat()
         app_session = self._sessions.app_session()
         try:
             rows = app_session.query(MarketHistoryModel).filter(
-                MarketHistoryModel.type_id == type_id,
+                MarketHistoryModel.type_id.in_(ids),
                 MarketHistoryModel.region_id == region_id,
                 MarketHistoryModel.date >= cutoff,
-            ).order_by(MarketHistoryModel.date.desc()).limit(int(trading_days)).all()
+            ).order_by(MarketHistoryModel.date.desc()).all()
         finally:
             try:
                 app_session.close()
             except SQLAlchemyError:
                 pass
-        valid = [r for r in rows if r.volume and r.close]
-        volume = sum(r.volume for r in valid)
-        return float(sum(r.close * r.volume for r in valid) / volume) if volume > 0 else None
+        days: dict[int, list] = {}
+        for r in rows:
+            if r.volume and r.volume > 0 and r.close and r.close > 0 and len(days.setdefault(int(r.type_id), [])) < int(trading_days):
+                days[int(r.type_id)].append(r)
+        return {t: float(sum(r.close * r.volume for r in d) / sum(r.volume for r in d)) for t, d in days.items()}

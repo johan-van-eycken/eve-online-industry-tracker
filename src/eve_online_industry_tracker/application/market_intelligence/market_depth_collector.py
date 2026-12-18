@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA, AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
+from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.infrastructure.models import MarketHistoryModel
 from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
 from eve_online_industry_tracker.domain.eve_constants import JITA, MARKET_HUBS
@@ -130,31 +131,12 @@ class MarketDepthCollector:
 
     def _compute_vwap_5d(self, type_id: int, region_id: int, days: int | None = None) -> float | None:
         """The VWAP over the last planner_vwap_days trading days (5 by
-        default; the cache column keeps its vwap_5d name) from
-        MarketHistoryModel, within the last 30 days: a thin market's last
-        trades, not an asking price, price it. None without a trade in
-        those 30 days."""
+        default; the cache column keeps its vwap_5d name) within the last 30
+        days, None without a trade in them."""
         days = self._vwap_days() if days is None else int(days)   # run() reads it once per cycle
-        app_session = self._sessions.app_session()
-        try:
-            cutoff = (datetime.utcnow() - timedelta(days=_LAST_TRADES_MAX_AGE_DAYS)).date().isoformat()
-            rows = app_session.query(MarketHistoryModel).filter(
-                MarketHistoryModel.type_id == type_id,
-                MarketHistoryModel.region_id == region_id,
-                MarketHistoryModel.date >= cutoff,
-            ).order_by(MarketHistoryModel.date.desc()).limit(days).all()
-
-            # Only include rows where both close price and volume are present
-            valid_rows = [r for r in rows if r.volume and r.close]
-            total_vol = sum(r.volume for r in valid_rows)
-            if total_vol <= 0:
-                return None
-            return sum(r.close * r.volume for r in valid_rows) / total_vol
-        finally:
-            try:
-                app_session.close()
-            except SQLAlchemyError:
-                pass
+        return MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
+            [type_id], region_id=region_id, trading_days=days, max_age_days=_LAST_TRADES_MAX_AGE_DAYS,
+        ).get(type_id)
 
     def _get_avg_30d_stats(self, type_id: int, region_id: int) -> tuple[float | None, float | None]:
         """Returns (avg_30d, std_30d) for outlier filtering."""

@@ -306,6 +306,7 @@ def test_the_vwap_days_are_the_setting(session_provider, tmp_path):
     session.commit()
     collector = MarketDepthCollector.__new__(MarketDepthCollector)
     collector._sessions = session_provider
+    collector._state = None
     collector._admin = _manager(tmp_path)
     assert collector._compute_vwap_5d(34, 10000002) == pytest.approx(14.0)        # 5 days (the default)
     collector._admin.set("daily_planner", "planner_vwap_days", 3)
