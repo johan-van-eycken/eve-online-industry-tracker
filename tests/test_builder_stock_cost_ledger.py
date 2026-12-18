@@ -39,14 +39,14 @@ def _corp_buy(transaction_id: int, date: str, type_id: int, quantity: int, unit_
         total_price=unit_price * quantity)
 
 
-def _inventory(session_provider, rows, **kwargs):
+def _inventory(session_provider, rows, scope: str = "all", **kwargs):
     app_session = session_provider.app_session()
     app_session.add(CharacterModel(character_id=1, character_name="Builder"))
     app_session.add_all(rows)
     app_session.commit()
     app_session.close()
     service = _build_service(sessions=session_provider, characters=CHARS, corporations=[])
-    return service, service._get_owned_item_inventory(owned_blueprints_scope="all", **kwargs)
+    return service, service._get_owned_item_inventory(owned_blueprints_scope=scope, **kwargs)
 
 
 def test_take_cost_is_the_ledger_fifo_of_the_on_hand_units(session_provider) -> None:
@@ -82,7 +82,7 @@ def test_one_replay_per_owner_per_compute(session_provider, monkeypatch) -> None
     service._get_owned_item_inventory(owned_blueprints_scope="all", fifo_cache=fifo_cache)
 
     assert sorted(replays) == [1, 10]  # two types, two owners, two calls sharing the cache
-    assert set(fifo_cache) == {("character", 1), ("corporation", 10)}
+    assert {key[:2] for key in fifo_cache} == {("character", 1), ("corporation", 10)}
 
 
 def test_no_recorded_cost_is_unknown_not_a_market_estimate(session_provider) -> None:
@@ -100,9 +100,20 @@ def test_two_owners_are_weighted_by_their_own_stock(session_provider) -> None:
         _asset(CharacterAssetsModel, {"character_id": 1}, 1001, MATERIAL, 10),
         _asset(CorporationAssetsModel, {"corporation_id": 10}, 1002, MATERIAL, 30),
         _char_buy(1, "2026-11-01T00:00:00Z", MATERIAL, 10, 1_000_000.0),
-        # Older than the pilot's buy: the corp replay also merges its pilots' lots, behind its own.
-        _corp_buy(2, "2026-10-01T00:00:00Z", MATERIAL, 30, 2_000_000.0),
+        _corp_buy(2, "2026-11-05T00:00:00Z", MATERIAL, 30, 2_000_000.0),
     ])
 
     assert quantities[MATERIAL] == 40
     assert costs[MATERIAL] == pytest.approx((10 * 1_000_000.0 + 30 * 2_000_000.0) / 40)
+
+
+def test_a_pilot_out_of_scope_still_feeds_the_corp_queue(session_provider) -> None:
+    """The corp ledger merges its pilots' residual lots; only a pilot in scope prices them itself."""
+    _, (_, costs) = _inventory(session_provider, [
+        _asset(CharacterAssetsModel, {"character_id": 1}, 1001, MATERIAL, 10),
+        _asset(CorporationAssetsModel, {"corporation_id": 10}, 1002, MATERIAL, 30),
+        _char_buy(1, "2026-11-01T00:00:00Z", MATERIAL, 10, 1_000_000.0),
+        _corp_buy(2, "2026-11-05T00:00:00Z", MATERIAL, 30, 2_000_000.0),
+    ], scope="corporation:10")
+
+    assert costs[MATERIAL] == pytest.approx((10 * 1_000_000.0 + 20 * 2_000_000.0) / 30)

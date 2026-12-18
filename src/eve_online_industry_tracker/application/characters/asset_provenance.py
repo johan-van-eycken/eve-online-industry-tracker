@@ -77,6 +77,9 @@ class FifoLot:
     asset_history_id: Optional[int] = None
     #: When the corp asset history first saw a transfer lot's stack.
     observed_at: Optional[str] = None
+    #: A character's unstamped residual merged into the corp queue: as far as
+    #: the ledger knows, that character still holds these units.
+    held_by_character_id: Optional[int] = None
 
 
 def _parse_date(value: Any) -> Optional[datetime]:

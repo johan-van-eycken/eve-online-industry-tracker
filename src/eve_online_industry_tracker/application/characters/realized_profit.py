@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from sqlalchemy import or_
 
@@ -1003,10 +1003,15 @@ class _BaseRealizedProfitLedgerService:
                 out[int(type_id)] = (float(head.unit_price), f"fifo: {head.source or 'unknown'}")
         return out
 
-    def fifo_unit_costs(self, *, owner_id: int, quantities: Mapping[int, int]) -> dict[int, tuple[float | None, str]]:
+    def fifo_unit_costs(
+        self, *, owner_id: int, quantities: Mapping[int, int], exclude_character_ids: Collection[int] = (),
+    ) -> dict[int, tuple[float | None, str]]:
         """{type_id: (quantity-weighted unit cost of the oldest quantities[type_id] open
         units, over the priced ones, short label)} from one replay of the owner; (None,
-        reason) when none of them is priced. Read-only: no ledger rows."""
+        reason) when none of them is priced. Lots a character in exclude_character_ids
+        still holds (the corp's merged residuals) are skipped: that character's own
+        replay prices them. Read-only: no ledger rows."""
+        excluded = {int(character_id) for character_id in exclude_character_ids}
         lots_by_type = self._replay_owner(owner_id=int(owner_id))["lots_by_type"]
         out: dict[int, tuple[float | None, str]] = {}
         for type_id, quantity in quantities.items():
@@ -1014,6 +1019,8 @@ class _BaseRealizedProfitLedgerService:
             for lot in lots_by_type.get(int(type_id)) or []:
                 if remaining <= 0:
                     break
+                if lot.held_by_character_id is not None and int(lot.held_by_character_id) in excluded:
+                    continue
                 take = min(remaining, int(lot.quantity or 0))
                 if take <= 0:
                     continue
@@ -2164,7 +2171,8 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                         uncancelled[int(type_id)] += to_place
                     type_lots.append(replace(stamp, quantity=to_place))
             type_lots.extend(
-                lot for _, lot in residuals if lot.quantity and (lot.reference_type, lot.reference_id) not in stamped_keys)
+                replace(lot, held_by_character_id=owner) for owner, lot in residuals
+                if lot.quantity and (lot.reference_type, lot.reference_id) not in stamped_keys)
         return dict(uncancelled)
 
     def _load_owner_context(self, *, owner_id: int) -> dict[str, Any]:

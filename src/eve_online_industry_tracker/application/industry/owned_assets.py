@@ -385,14 +385,14 @@ class OwnedAssetsMixin:
         try:
             prices = esi_service.get_market_prices()
         except _ESI_ERRORS as exc:
-            logging.warning("Owned stock cost: market prices unavailable for the ledger FIFO: %s", exc)
+            logger.warning("Owned stock cost: market prices unavailable for the ledger FIFO: %s", exc)
             return []
         return prices if isinstance(prices, list) else []
 
     @staticmethod
     def _owner_fifo_unit_costs(
         *, app_session: Any, sde_session: Any, owner_kind: str, owner_id: int, quantities: dict[int, int],
-        market_prices: list[dict[str, Any]],
+        market_prices: list[dict[str, Any]], exclude_character_ids: frozenset[int] = frozenset(),
     ) -> dict[int, tuple[float | None, str]]:
         """The ledger FIFO cost of the owner's on-hand units (fifo_unit_costs); {} after a DB error."""
         from eve_online_industry_tracker.application.characters.realized_profit import (
@@ -403,9 +403,10 @@ class OwnedAssetsMixin:
                          else CharacterRealizedProfitLedgerService)
         try:
             return service_class(app_session=app_session, sde_session=sde_session, market_prices=market_prices,
-                                 ).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
+                                 ).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities,
+                                                   exclude_character_ids=exclude_character_ids)
         except SQLAlchemyError as exc:
-            logging.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
+            logger.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
                             owner_kind, owner_id, exc)
             return {}
 
@@ -590,7 +591,7 @@ class OwnedAssetsMixin:
         *,
         owned_blueprints_scope: str,
         corporation_hangar_flags: list[str] | None = None,
-        fifo_cache: dict[tuple[str, int], dict] | None = None,
+        fifo_cache: dict[tuple, dict] | None = None,
     ) -> tuple[dict[int, int], dict[int, float]]:
         session: Any = self._sessions.app_session()
         sde_session: Any = self._sessions.sde_session()
@@ -674,20 +675,28 @@ class OwnedAssetsMixin:
             # The ledger FIFO, else the owner's asset cost or asset history, else no cost
             # (the buy price, flagged uses_unknown_owned_cost_basis); owners weighted by their units.
             fifo_cache = {} if fifo_cache is None else fifo_cache
+            # A pilot in scope prices its own units: the corp's walk skips the residuals it merged from them.
+            pilots_in_scope = frozenset(int(character_id) for character_id in scoped_character_ids)
             market_prices: list[dict[str, Any]] | None = None
             cost_total: dict[int, float] = {}
             costed_qty: dict[int, int] = {}
             for (owner_kind, owner_id), owner_quantities in on_hand_by_owner.items():
-                if (owner_kind, owner_id) not in fifo_cache:
+                excluded = pilots_in_scope if owner_kind == "corporation" else frozenset()
+                key = (owner_kind, owner_id, frozenset(owner_quantities.items()), excluded)
+                if key not in fifo_cache:
                     if market_prices is None:
                         market_prices = self._ledger_market_prices()
-                    fifo_cache[(owner_kind, owner_id)] = self._owner_fifo_unit_costs(
+                    fifo_cache[key] = self._owner_fifo_unit_costs(
                         app_session=session, sde_session=sde_session, owner_kind=owner_kind, owner_id=owner_id,
-                        quantities=owner_quantities, market_prices=market_prices)
-                fifo = fifo_cache[(owner_kind, owner_id)]
+                        quantities=owner_quantities, market_prices=market_prices, exclude_character_ids=excluded)
+                # shortcut: a partly priced FIFO spreads the priced units' cost over the whole stack,
+                # upgrade when the unpriced units need their own fallback.
+                fifo = fifo_cache[key]
                 for type_id, quantity in owner_quantities.items():
                     unit_cost = (fifo.get(type_id) or (None, ""))[0]
                     if unit_cost is None:
+                        # shortcut: a corp's asset cost ignores corporation_hangar_flags (its cost over all its
+                        # hangars for the type), upgrade when hangars hold differently priced stock.
                         unit_cost = asset_cost(app_session=session, owner_kind=owner_kind, owner_id=owner_id,
                                                type_id=type_id)[0]
                     if unit_cost is None:
