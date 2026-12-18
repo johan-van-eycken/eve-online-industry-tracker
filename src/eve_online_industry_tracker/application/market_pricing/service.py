@@ -15,19 +15,14 @@ from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCH
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as market_orderbook_cache_repo
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS, JITA
 
 
 ProgressCallback = Callable[[float, str, dict[str, Any] | None], None]
 
 
 class MarketPricingService:
-    _MARKET_HUBS: dict[str, dict[str, Any]] = {
-        "jita": {"label": "Jita 4-4", "region_id": 10000002, "station_id": 60003760},
-        "amarr": {"label": "Amarr VIII (Oris)", "region_id": 10000043, "station_id": 60008494},
-        "dodixie": {"label": "Dodixie IX - Moon 20", "region_id": 10000032, "station_id": 60011866},
-        "rens": {"label": "Rens VI - Moon 8", "region_id": 10000030, "station_id": 60004588},
-        "hek": {"label": "Hek VIII - Moon 12", "region_id": 10000042, "station_id": 60005686},
-    }
+    MARKET_HUBS = MARKET_HUBS
 
     _region_volume_cache_lock = threading.Lock()
     _region_volume_cache: dict[str, tuple[float, dict[int, dict[str, Any]]]] = {}
@@ -46,10 +41,10 @@ class MarketPricingService:
         400 naming it), never priced as Jita."""
         normalized = str(hub or "").strip().lower()
         if not normalized:
-            return "jita"
-        if normalized not in cls._MARKET_HUBS:
+            return JITA
+        if normalized not in cls.MARKET_HUBS:
             raise ServiceError(
-                f"unknown market hub {normalized!r} (known: {', '.join(sorted(cls._MARKET_HUBS))})", status_code=400,
+                f"unknown market hub {normalized!r} (known: {', '.join(sorted(cls.MARKET_HUBS))})", status_code=400,
             )
         return normalized
 
@@ -68,7 +63,7 @@ class MarketPricingService:
         normalized_hub = self.normalize_market_hub(hub)
         # Every hub has its region and station (the removed market_defaults/default_region_id and
         # default_station_id never applied).
-        configured = self._MARKET_HUBS[normalized_hub]
+        configured = self.MARKET_HUBS[normalized_hub]
 
         return {
             "hub": normalized_hub,

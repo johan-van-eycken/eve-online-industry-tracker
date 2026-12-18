@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS
+
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.industry.service import IndustryService
 
@@ -58,8 +60,9 @@ def test_without_stored_fees_the_fee_context_is_computed_live():
     assert ctx["skills"] == {"accounting_level": 0, "broker_relations_level": 0}
 
 
-def test_another_hub_than_jita_is_computed_live():
+def test_another_hub_than_jita_is_computed_live(monkeypatch):
     # The stored fees are Jita 4-4's: another hub's station has its own owner standings.
+    monkeypatch.setitem(MARKET_HUBS, "amarr", {"label": "Amarr", "region_id": 1, "station_id": 2})
     ctx = _service({7: _untrained(_STORED)})._resolve_npc_market_fee_context(
         character_id=7, market_hub="amarr", product_price_side="sell")
     assert ctx["skills"] == {"accounting_level": 0, "broker_relations_level": 0}

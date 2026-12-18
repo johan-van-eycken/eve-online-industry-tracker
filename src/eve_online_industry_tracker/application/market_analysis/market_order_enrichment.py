@@ -24,6 +24,7 @@ from eve_online_industry_tracker.application.market_pricing.order_values import 
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
 from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import MARKET_ORDER_MAX_DURATION_DAYS
 
 Book = dict[int, list[dict[str, Any]]]
 
@@ -200,7 +201,7 @@ def enrich_market_order(
                 type_id=type_id,
                 current_price=order_price,
                 quantity=int(readable_int(order.get("volume_remain")) or 0),
-                order_duration_days=duration_days_int or 90,
+                order_duration_days=duration_days_int or MARKET_ORDER_MAX_DURATION_DAYS,
                 days_remaining=days_remaining_int,
                 corporation_id=corporation_id,
                 paid_broker_fee=(paid_broker_fees or {}).get(order.get("order_id")),

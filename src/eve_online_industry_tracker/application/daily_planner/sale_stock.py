@@ -14,11 +14,11 @@ from eve_online_industry_tracker.infrastructure.models import (
     CharacterAssetHistoryModel, CharacterAssetsModel, CharacterIndustryJobsModel,
     CorporationAssetHistoryModel, CorporationAssetsModel, CorporationIndustryJobsModel,
 )
+from eve_online_industry_tracker.domain.eve_constants import BLUEPRINT_CATEGORY_ID
+from eve_online_industry_tracker.domain.industry_activities import ACTIVITY_MANUFACTURING
 
 logger = logging.getLogger(__name__)
 
-BLUEPRINT_CATEGORY_ID = 9
-MANUFACTURING = 1
 IN_MARKET = "in Market"
 TO_DELIVER = "to deliver"
 
@@ -97,7 +97,7 @@ def sale_stock(
             if moment and (owner_id not in snapshots or moment > snapshots[owner_id]):
                 snapshots[owner_id] = moment
         for job in app_session.query(jobs).filter(
-                jobs.activity_id == MANUFACTURING, jobs.output_location_id.in_(container_ids)):
+                jobs.activity_id == ACTIVITY_MANUFACTURING, jobs.output_location_id.in_(container_ids)):
             owner_id = getattr(job, owner_col)
             if job.job_id in seen_jobs:
                 continue

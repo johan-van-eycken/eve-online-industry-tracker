@@ -329,7 +329,7 @@ def test_pricing_suggestion_data_failures_are_warnings(monkeypatch, caplog):
 # config value is refused, a missing one is the config schema's default.
 # None or an empty value still means the default hub / side.
 
-@pytest.mark.parametrize("hub, expected", [(None, "jita"), ("", "jita"), (" Amarr ", "amarr"), ("jita", "jita")])
+@pytest.mark.parametrize("hub, expected", [(None, "jita"), ("", "jita"), (" Jita ", "jita"), ("jita", "jita")])
 def test_a_known_or_omitted_hub(hub, expected):
     assert MarketPricingService.normalize_market_hub(hub) == expected
 

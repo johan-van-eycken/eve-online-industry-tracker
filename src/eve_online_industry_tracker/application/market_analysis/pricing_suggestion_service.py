@@ -18,6 +18,7 @@ from eve_online_industry_tracker.application.market_analysis.market_history_serv
 from eve_online_industry_tracker.application.market_pricing import MarketPricingService
 from eve_online_industry_tracker.infrastructure.models import CharacterAssetsModel, CharacterAssetHistoryModel, CharacterModel, CorporationAssetHistoryModel, CharacterIndustryJobsModel
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID, MARKET_ORDER_MAX_DURATION_DAYS
 
 
 def _fifo_acquisition_source(detail: str | None) -> str:
@@ -52,9 +53,9 @@ class PricingSuggestionService:
         type_id: int,
         current_price: float,
         hub: str = "jita",
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
         quantity: int = 0,
-        order_duration_days: int = 90,
+        order_duration_days: int = MARKET_ORDER_MAX_DURATION_DAYS,
         days_remaining: int | None = None,
         corporation_id: int | None = None,
         paid_broker_fee: float | None = None,
@@ -526,14 +527,14 @@ class PricingSuggestionService:
             return reasoning
         return f"{reasoning} ({fee_reason})" if isinstance(reasoning, str) else reasoning
 
-    def _get_orderbook_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+    def _get_orderbook_levels(self, *, type_id: int, region_id: int = JITA_REGION_ID) -> list[list[float]]:
         try:
             from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo
             app_session = self._sessions.app_session()
             try:
                 views = market_orderbook_view_cache_repo.get_views(
                     app_session,
-                    hub="jita", region_id=region_id, station_id=60003760,
+                    hub="jita", region_id=region_id, station_id=JITA_4_4_STATION_ID,
                     side="sell", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
@@ -560,7 +561,7 @@ class PricingSuggestionService:
         for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
             for order in app_session.query(model).filter(
                 model.type_id == type_id, model.is_buy_order == bool(is_buy),
-                model.location_id == 60003760,
+                model.location_id == JITA_4_4_STATION_ID,
             ):
                 if order.price and order.volume_remain:
                     own[int(order.order_id)] = (float(order.price), int(order.volume_remain))
@@ -593,7 +594,7 @@ class PricingSuggestionService:
             app_session = self._sessions.app_session()
             try:
                 views = market_orderbook_view_cache_repo.get_views(
-                    app_session, hub="jita", region_id=region_id, station_id=60003760,
+                    app_session, hub="jita", region_id=region_id, station_id=JITA_4_4_STATION_ID,
                     side="buy", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
@@ -606,7 +607,7 @@ class PricingSuggestionService:
             return None, f"cache read failed: {exc}"
         return None, "not cached"
 
-    def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+    def _get_buy_levels(self, *, type_id: int, region_id: int = JITA_REGION_ID) -> list[list[float]]:
         """The cached Jita 4-4 buy levels, best price first, minus our own buy
         orders (selling into our own order is no sale); [] when not cached
         (_buy_levels_unknown_reason tells that apart). A read book is the
@@ -615,7 +616,7 @@ class PricingSuggestionService:
         return self._get_buy_levels_with_reason(type_id=type_id, region_id=region_id)[0]
 
     def _get_buy_levels_with_reason(
-        self, *, type_id: int, region_id: int = 10000002,
+        self, *, type_id: int, region_id: int = JITA_REGION_ID,
     ) -> tuple[list[list[float]], str | None]:
         """(_get_buy_levels, _buy_levels_unknown_reason) from ONE cache read, so a TTL expiring in between cannot
         turn an unknown book into "no buyers"."""
@@ -628,7 +629,7 @@ class PricingSuggestionService:
                                             only_if_new=True)
         return levels, None
 
-    def _buy_levels_unknown_reason(self, type_id: int, region_id: int = 10000002) -> str | None:
+    def _buy_levels_unknown_reason(self, type_id: int, region_id: int = JITA_REGION_ID) -> str | None:
         """Why the type's buy book is unknown ("not cached", "cache read failed: ..."); None for a known book,
         an empty one included."""
         return self._read_buy_levels(type_id=type_id, region_id=region_id)[1]

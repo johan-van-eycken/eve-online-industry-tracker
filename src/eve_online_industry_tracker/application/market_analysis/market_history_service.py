@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.infrastructure.models import MarketHistoryModel
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID
 
 
 def _history_row_values(item: Any) -> dict[str, Any] | None:
@@ -45,7 +46,7 @@ class MarketHistoryService:
         self,
         *,
         type_id: int,
-        region_id: int = 10000002,  # Jita region by default
+        region_id: int = JITA_REGION_ID,  # Jita region by default
     ) -> str | None:
         """Fetch market history from ESI and store in database. A malformed
         row (None, no date, a None or non-numeric field) is skipped, never
@@ -115,7 +116,7 @@ class MarketHistoryService:
         self,
         *,
         type_id: int,
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
         days: int = 42 * 7,  # 42 weeks
     ) -> dict[str, Any]:
         """Get historical price statistics (42-week avg, 7d avg, etc)."""
@@ -125,7 +126,7 @@ class MarketHistoryService:
         self,
         *,
         type_ids: Any,
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
         days: int = 42 * 7,
     ) -> dict[int, dict[str, Any]]:
         """{type_id: get_price_stats} for every type, read in one query per
@@ -229,7 +230,7 @@ class MarketHistoryService:
         self,
         *,
         type_id: int,
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
         days: int = 30,
     ) -> dict[str, Any]:
         """Volume statistics over the last `days` calendar days. ESI history has
@@ -280,7 +281,7 @@ class MarketHistoryService:
                 pass
 
     def get_recent_trade_price(
-        self, *, type_id: int, region_id: int = 10000002, trading_days: int = 5, max_age_days: int = 30,
+        self, *, type_id: int, region_id: int = JITA_REGION_ID, trading_days: int = 5, max_age_days: int = 30,
     ) -> float | None:
         """The volume-weighted close of the last `trading_days` trading days
         within `max_age_days` (the planner's vwap_5d), or None without a trade

@@ -16,6 +16,7 @@ from threading import Lock
 from typing import Any
 
 from eve_online_industry_tracker.application.errors import ServiceError
+from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS, MAX_BLUEPRINT_ME, MAX_BLUEPRINT_TE
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +158,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "help": "Number of best orders used for volume-weighted price calculation.",
             },
             # default_region_id / default_station_id were removed: every market hub has its own region
-            # and station (MarketPricingService._MARKET_HUBS), so they never had an effect. A value still
+            # and station (eve_constants.MARKET_HUBS), so they never had an effect. A value still
             # stored is ignored with an INFO at load.
         },
     },
@@ -299,7 +300,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "int",
                 "default": 10,
                 "min": 1,
-                "max": 20,
+                "max": MAX_BLUEPRINT_ME,
                 "label": "Max blueprint ME",
                 "help": "Maximum material efficiency level for blueprints.",
             },
@@ -307,7 +308,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "int",
                 "default": 20,
                 "min": 0,
-                "max": 20,
+                "max": MAX_BLUEPRINT_TE,
                 "step": 2,
                 "label": "Max blueprint TE (%)",
                 "help": (
@@ -632,10 +633,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "select",
                 "strict": True,
                 "default": "jita",
-                # The hubs MarketDepthCollector.HUB_REGION maps to a region (pinned by a test).
-                "options": [
-                    {"value": "jita", "label": "Jita (The Forge)"},
-                ],
+                "options": [{"value": hub, "label": spec["label"]} for hub, spec in sorted(MARKET_HUBS.items())],
                 "label": "Market hub",
                 "help": "Primary market hub for shopping list price lookups and BPO analysis.",
             },

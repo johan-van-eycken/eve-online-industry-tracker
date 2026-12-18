@@ -402,7 +402,7 @@ def test_a_stored_value_is_ignored_not_invalid(tmp_path, caplog):
     assert "default_region_id" in caplog.text
 
 
-@pytest.mark.parametrize("hub", sorted(MarketPricingService._MARKET_HUBS))
+@pytest.mark.parametrize("hub", sorted(MarketPricingService.MARKET_HUBS))
 def test_each_hub_is_priced_in_its_own_region_and_station(hub):
     class _Admin:
         def get(self, category, key):
@@ -411,5 +411,5 @@ def test_each_hub_is_priced_in_its_own_region_and_station(hub):
     svc = MarketPricingService(state=SimpleNamespace(admin_settings=_Admin(),
                                                      esi_service=SimpleNamespace(_region_id=1, _station_id=2)))
     context = svc._market_hub_context(hub)
-    configured = MarketPricingService._MARKET_HUBS[hub]
+    configured = MarketPricingService.MARKET_HUBS[hub]
     assert (context["region_id"], context["station_id"]) == (configured["region_id"], configured["station_id"])

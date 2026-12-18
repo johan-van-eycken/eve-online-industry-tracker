@@ -58,6 +58,7 @@ from eve_online_industry_tracker.infrastructure.models import (
 from eve_online_industry_tracker.infrastructure.sde.industry import SdeIndustryDataMissing
 from eve_online_industry_tracker.infrastructure.sde.rig_effects import get_rig_effects_for_type_ids
 from eve_online_industry_tracker.infrastructure.sde.types import get_type_data
+from eve_online_industry_tracker.domain.eve_constants import MARKET_ORDER_MAX_DURATION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +351,7 @@ _CORP_TAX_RATE_TOLERANCE = 0.25
 # value x rate is its placement.
 _PLACEMENT_SHARE = 0.75
 # An order runs at most 90 days: its fills before its first known issue are no older.
-_MAX_ORDER_DURATION = timedelta(days=90)
+_MAX_ORDER_DURATION = timedelta(days=MARKET_ORDER_MAX_DURATION_DAYS)
 
 
 def _journal_entries(app_session: Any, owner_kind: str, owner_id: int, ref_type: str) -> list[Any]:

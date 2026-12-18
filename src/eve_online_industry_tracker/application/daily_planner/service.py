@@ -60,6 +60,7 @@ from eve_online_industry_tracker.infrastructure.models import (
     BuildPlanItemModel,
     BuildPlanModel,
 )
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID, MARKET_HUBS, TRITANIUM_TYPE_ID
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +69,6 @@ logger = logging.getLogger(__name__)
 _SCORED_WITHOUT_IT = "scored without it"
 
 #: The Forge and Jita IV - Moon 4 - Caldari Navy Assembly Plant: the buy books the plan sells into.
-_JITA_REGION_ID = 10000002
-_JITA_4_4 = 60003760
 
 
 def _db_read_unavailable(label: str, exc: BaseException, effect: str) -> str:
@@ -932,9 +931,9 @@ class DailyPlannerService:
             return {}, {}
         if getattr(getattr(self._market_pricing, "_state", None), "esi_service", None) is None:
             return {}, {t: "ESI unavailable" for t in type_ids}
-        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy")
+        raw = self._market_pricing._fetch_order_book(type_ids=type_ids, region_id=JITA_REGION_ID, side="buy")
         failed = self._market_pricing._order_book_unavailable_reasons(
-            type_ids=type_ids, region_id=_JITA_REGION_ID, side="buy", books=raw,
+            type_ids=type_ids, region_id=JITA_REGION_ID, side="buy", books=raw,
         )
         own = self._own_buy_order_ids()
         books: dict[int, list[tuple[float, int, int]]] = {}
@@ -944,7 +943,7 @@ class DailyPlannerService:
             levels = []
             for order in reversed(raw.get(type_id) or []):  # ESI sorts ascending
                 price, volume = readable_number(order.get("price")), readable_int(order.get("volume_remain"))
-                if (readable_int(order.get("location_id")) != _JITA_4_4 or order.get("order_id") in own
+                if (readable_int(order.get("location_id")) != JITA_4_4_STATION_ID or order.get("order_id") in own
                         or price is None or price <= 0 or not volume or volume <= 0):
                     continue
                 levels.append((price, volume, readable_int(order.get("min_volume")) or 1))
@@ -1445,7 +1444,7 @@ class DailyPlannerService:
         the compute, not read as "no stock"."""
         character_ids, corporation_ids = self._known_owner_ids()
         hub = str(_adm(self._admin, "planner_market_hub"))
-        station_id = MarketPricingService._MARKET_HUBS[hub]["station_id"]
+        station_id = MARKET_HUBS[hub]["station_id"]
         session = self._session_provider.app_session()
         try:
             from eve_online_industry_tracker.infrastructure.models import CharacterAssetsModel, CorporationAssetsModel
@@ -1581,8 +1580,8 @@ class DailyPlannerService:
             try:
                 cutoff = (_now() - timedelta(days=14)).date().isoformat()
                 rows = session.query(MarketHistoryModel).filter(
-                    MarketHistoryModel.type_id == 34,
-                    MarketHistoryModel.region_id == 10000002,
+                    MarketHistoryModel.type_id == TRITANIUM_TYPE_ID,
+                    MarketHistoryModel.region_id == JITA_REGION_ID,
                     MarketHistoryModel.date >= cutoff,
                 ).order_by(MarketHistoryModel.date.desc()).limit(14).all()
             finally:

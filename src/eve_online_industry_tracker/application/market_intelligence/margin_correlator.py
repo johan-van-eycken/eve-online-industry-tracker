@@ -9,8 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from eve_online_industry_tracker.application.daily_planner.admin_setting import schema_default
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID, TRITANIUM_TYPE_ID
 
-TRITANIUM_TYPE_ID = 34
 
 
 class MarginCorrelator:
@@ -77,10 +77,10 @@ class MarginCorrelator:
         min_days = self._get_min_days()
         threshold = self._get_threshold()
         sessions = StateSessionProvider(state=self._state)
-        region_id = 10000002
+        region_id = JITA_REGION_ID
 
         # Get Tritanium daily close prices for last 90 days
-        cutoff = (datetime.utcnow() - timedelta(days=90)).date().isoformat()
+        cutoff = (datetime.utcnow() - timedelta(days=MARKET_ORDER_MAX_DURATION_DAYS)).date().isoformat()
         app_session = sessions.app_session()
         try:
             trit_rows = app_session.query(MarketHistoryModel).filter(

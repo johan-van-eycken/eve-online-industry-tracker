@@ -34,6 +34,7 @@ from eve_online_industry_tracker.application.market_pricing.service import Marke
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.facilities import _ESI_ERRORS
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID, MARKET_ORDER_MAX_DURATION_DAYS, SKILL_ACCOUNTING, SKILL_BROKER_RELATIONS
 
 if TYPE_CHECKING:
     from eve_online_industry_tracker.application.industry.service import ProgressCallback
@@ -98,8 +99,6 @@ def apply_profit_metrics(row: dict[str, Any]) -> None:
 
 
 class MarketEnrichmentMixin:
-    _SKILL_ID_ACCOUNTING = 16622
-    _SKILL_ID_BROKER_RELATIONS = 3446
 
     def _relist_broker_fee_fraction(self, row: dict[str, Any]) -> tuple[float, str | None]:
         """(the broker fee fraction of a relist, the note when it is assumed).
@@ -190,8 +189,8 @@ class MarketEnrichmentMixin:
             corp_standing = float((stored.get("standings") or {}).get("corp_standing") or 0.0)
         elif character_id is not None:
             trained_skill_levels = self._get_character_trained_skill_levels(character_id=int(character_id))
-            accounting_level = int(trained_skill_levels.get(self._SKILL_ID_ACCOUNTING, 0) or 0)
-            broker_relations_level = int(trained_skill_levels.get(self._SKILL_ID_BROKER_RELATIONS, 0) or 0)
+            accounting_level = int(trained_skill_levels.get(SKILL_ACCOUNTING, 0) or 0)
+            broker_relations_level = int(trained_skill_levels.get(SKILL_BROKER_RELATIONS, 0) or 0)
             fee_settings = market_fees.MarketFeeSettings.from_admin(self._admin)
             sales_tax_fraction = market_fees.sales_tax_fraction(fee_settings, accounting_level=accounting_level)
 
@@ -469,7 +468,7 @@ class MarketEnrichmentMixin:
 
         pricing_service = MarketPricingService(state=self._state, sessions=self._sessions)
         hub_context = pricing_service._market_hub_context(market_hub)
-        region_id = int(hub_context.get("region_id") or 10000002)
+        region_id = int(hub_context.get("region_id") or JITA_REGION_ID)
 
         history_service = MarketHistoryService(state=self._state, sessions=self._sessions)
 
@@ -627,7 +626,7 @@ class MarketEnrichmentMixin:
         rows: list[dict],
         *,
         market_history_svc: "MarketHistoryService",
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
     ) -> None:
         app_session = self._sessions.app_session()
         try:
@@ -707,7 +706,7 @@ class MarketEnrichmentMixin:
                     count = margin_count.get(tid, 0)
                     historical_margins[tid] = margin_sum[tid] / count * 100 if count >= 2 else None
 
-            ORDER_DURATION_DAYS = 90.0
+            ORDER_DURATION_DAYS = float(MARKET_ORDER_MAX_DURATION_DAYS)
 
             for row in rows:
                 tid = row.get("type_id")

@@ -64,6 +64,7 @@ from eve_online_industry_tracker.application.industry.pilot_modifiers import Pil
 from eve_online_industry_tracker.application.industry.market_enrichment import MarketEnrichmentMixin
 from eve_online_industry_tracker.application.industry.owned_assets import OwnedAssetsMixin
 from eve_online_industry_tracker.application.industry.invention_planning import InventionPlanningMixin
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID
 
 
 logger = logging.getLogger(__name__)
@@ -279,7 +280,7 @@ class IndustryService(
         type_ids = [int(t) for t in price_map]
         if not type_ids:
             return price_map
-        region_id = MarketPricingService._MARKET_HUBS.get(hub, {}).get("region_id")
+        region_id = MarketPricingService.MARKET_HUBS.get(hub, {}).get("region_id")
         cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
         session = self._sessions.app_session()
         try:
@@ -4493,7 +4494,7 @@ class IndustryService(
         # After the profit step: the relist and builder-accuracy fields read profit_amount and net_proceeds.
         _mh_svc = MarketHistoryService(state=self._state, sessions=self._sessions)
         _ps = MarketPricingService(state=self._state, sessions=self._sessions)
-        _region_id = int((_ps._market_hub_context(normalized_market_hub).get("region_id")) or 10000002)
+        _region_id = int((_ps._market_hub_context(normalized_market_hub).get("region_id")) or JITA_REGION_ID)
         self._enrich_product_rows_with_market_trends(
             product_rows,
             market_history_svc=_mh_svc,

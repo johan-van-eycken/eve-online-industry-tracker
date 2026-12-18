@@ -70,11 +70,9 @@ from eve_online_industry_tracker.application.characters.asset_history import (
     sync_asset_history,
     enrich_assets_with_acquisition_costs,
 )
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, SKILL_ACCOUNTING, SKILL_BROKER_RELATIONS
 
 
-JITA_4_4_STATION_ID = 60003760
-SKILL_ID_ACCOUNTING = 16622
-SKILL_ID_BROKER_RELATIONS = 3446
 
 
 def industry_job_location_id(job: Dict[str, Any]) -> Optional[int]:
@@ -590,8 +588,8 @@ class Character:
                 self.save_character()
                 return
 
-            accounting_level = self._get_skill_level(skill_id=SKILL_ID_ACCOUNTING, skill_name="Accounting")
-            broker_rel_level = self._get_skill_level(skill_id=SKILL_ID_BROKER_RELATIONS, skill_name="Broker Relations")
+            accounting_level = self._get_skill_level(skill_id=SKILL_ACCOUNTING, skill_name="Accounting")
+            broker_rel_level = self._get_skill_level(skill_id=SKILL_BROKER_RELATIONS, skill_name="Broker Relations")
             sales_tax_fraction = market_fees.sales_tax_fraction(fee_settings, accounting_level=accounting_level)
 
             owner_corp_id: int | None = None

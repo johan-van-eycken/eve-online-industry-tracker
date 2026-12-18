@@ -5,11 +5,8 @@ from typing import Any
 from sqlalchemy import text
 
 from eve_online_industry_tracker.infrastructure.sde.localization import parse_localized
+from eve_online_industry_tracker.domain.eve_constants import SCIENCE_SKILL_GROUP_ID
 
-#: SDE groups.id "Science", the group of every invention skill (the same value
-#: as invention_model.SCIENCE_SKILL_GROUP_ID; infrastructure does not import
-#: the application layer).
-_SCIENCE_SKILL_GROUP_ID = 270
 
 
 def get_encryption_skill_type_ids(sde_session: Any) -> frozenset[int]:
@@ -19,7 +16,7 @@ def get_encryption_skill_type_ids(sde_session: Any) -> frozenset[int]:
     language, so the rule does not depend on a translation."""
     rows = sde_session.execute(
         text("SELECT id, name FROM types WHERE groupID = :gid AND published = 1"),
-        {"gid": _SCIENCE_SKILL_GROUP_ID},
+        {"gid": SCIENCE_SKILL_GROUP_ID},
     ).fetchall()
     return frozenset(
         int(type_id) for type_id, raw_name in rows

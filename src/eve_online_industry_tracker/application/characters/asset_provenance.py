@@ -39,6 +39,7 @@ from eve_online_industry_tracker.infrastructure.sde.blueprints import (
 )
 from eve_online_industry_tracker.infrastructure.sde.decryptors import get_t2_invention_decryptors
 from eve_online_industry_tracker.infrastructure.sde.skills import get_encryption_skill_type_ids
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID
 
 
 ASSET_SOURCE_INDUSTRY_BUILD = "industry_build"
@@ -2424,7 +2425,7 @@ def build_cost_map_for_assets(
 
 
 def stored_market_price_on_date(
-    *, app_session: Any, type_id: int, target_date: str, region_id: int = 10000002,
+    *, app_session: Any, type_id: int, target_date: str, region_id: int = JITA_REGION_ID,
 ) -> Optional[float]:
     """The closest stored daily close on or before target_date (the market_history table only), or None."""
     row = (
@@ -2446,7 +2447,7 @@ def _get_or_fetch_market_price_on_date(
     target_date: str,
     app_session: Any,
     esi_service: Any,
-    region_id: int = 10000002,
+    region_id: int = JITA_REGION_ID,
     unavailable: Optional[dict[int, str]] = None,
     transient: Optional[set[int]] = None,
 ) -> Optional[float]:
@@ -2537,7 +2538,7 @@ def backfill_historical_market_costs(
     esi_service: Any,
     job_model: Any,
     owner_filter: dict,
-    region_id: int = 10000002,
+    region_id: int = JITA_REGION_ID,
 ) -> None:
     """Re-estimate material costs for jobs that used market_snapshot_estimate at 0% coverage.
 

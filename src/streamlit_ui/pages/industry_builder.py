@@ -1,5 +1,6 @@
 import streamlit as st
 from typing import Any, cast
+from eve_online_industry_tracker.domain.eve_constants import JITA, MARKET_HUBS
 
 from streamlit_ui.components.aggrid_formatters import js_eu_isk_formatter, js_eu_number_formatter, js_eu_pct_formatter, js_icon_cell_renderer, js_margin_pct_cell_style
 from streamlit_ui.components.formatters import format_duration
@@ -1098,19 +1099,13 @@ def render() -> None:
         # MIDDLE COLUMN: Market
         with market_col:
             st.caption("**Market**")
-            hub_options = ["jita", "amarr", "dodixie", "rens", "hek"]
-            default_hub = str(st.session_state.get("industry_builder_market_hub", "jita"))
+            hub_options = sorted(MARKET_HUBS)
+            default_hub = str(st.session_state.get("industry_builder_market_hub", JITA))
             hub_index = hub_options.index(default_hub) if default_hub in hub_options else 0
             market_hub = st.selectbox(
                 "Trade Hub",
                 options=hub_options,
-                format_func=lambda v: {
-                    "jita": "Jita 4-4",
-                    "amarr": "Amarr VIII (Oris)",
-                    "dodixie": "Dodixie IX - Moon 20",
-                    "rens": "Rens VI - Moon 8",
-                    "hek": "Hek VIII - Moon 12",
-                }[v],
+                format_func=lambda v: MARKET_HUBS[v]["label"],
                 index=hub_index,
                 key="form_market_hub",
             )

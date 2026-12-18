@@ -12,6 +12,7 @@ from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCH
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
 from eve_online_industry_tracker.infrastructure.models import MarketHistoryModel
 from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import JITA, MARKET_HUBS
 
 #: How far back the VWAP looks for a thin market's last trades.
 # Without a trade in this many days there is no recent price (vwap_5d None): the planner does not build.
@@ -21,11 +22,6 @@ _LAST_TRADES_MAX_AGE_DAYS = 30
 #: the others are still refreshed.
 _DATA_ERRORS: tuple[type[Exception], ...] = (ValueError,)   # a TypeError is a bug: it propagates
 
-HUB_REGION: dict[str, int] = {
-    "jita": 10000002,
-}
-
-
 class MarketDepthCollector:
     def __init__(self, *, state: Any, admin_settings: Any = None):
         self._state = state
@@ -34,15 +30,15 @@ class MarketDepthCollector:
 
     def _get_hub_and_region(self) -> tuple[str, int]:
         """(daily_planner/planner_market_hub, its region). The setting is a
-        strict select of the HUB_REGION hubs: a stored invalid value raises
+        strict select of the MARKET_HUBS hubs: a stored invalid value raises
         AdminSettingInvalid naming it, so the cycle fails loudly (logged and
         kept as the job's last_error) instead of collecting Jita silently.
         Jita without a settings store."""
-        hub = "jita" if self._admin is None else self._admin.get("daily_planner", "planner_market_hub")
-        if hub not in HUB_REGION:
+        hub = JITA if self._admin is None else self._admin.get("daily_planner", "planner_market_hub")
+        if hub not in MARKET_HUBS:
             raise ValueError(f"daily_planner/planner_market_hub={hub!r} is not a hub with a known region "
-                             f"({', '.join(sorted(HUB_REGION))})")
-        return hub, HUB_REGION[hub]
+                             f"({', '.join(sorted(MARKET_HUBS))})")
+        return hub, MARKET_HUBS[hub]["region_id"]
 
     def _get_outlier_sigma(self) -> float:
         if self._admin:
