@@ -9,16 +9,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
+from eve_online_industry_tracker.config.admin_settings import schema_default  # noqa: F401  (re-exported)
 
 #: The fallback when none is given: the setting's schema default (no
 #: duplicated constant that can drift from it).
 SCHEMA_DEFAULT: Any = object()
-
-
-def schema_default(section: str, key: str) -> Any:
-    """The schema default of admin setting section/key."""
-    return ADMIN_SETTINGS_SCHEMA[section]["settings"][key]["default"]
 
 
 def admin_setting(admin_settings: Any, section: str, key: str, fallback: Any = SCHEMA_DEFAULT) -> Any:

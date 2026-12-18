@@ -32,13 +32,10 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from eve_online_industry_tracker.config.admin_settings import schema_default
+
 RESEARCH_ACTIVITIES = frozenset({"research_material", "research_time"})
 
-DEFAULT_SCC_SURCHARGE = 0.04
-DEFAULT_RESEARCH_SCC_SURCHARGE = 0.02
-DEFAULT_COPY_COST_EIV_MULTIPLIER = 0.02
-DEFAULT_INVENTION_COST_EIV_MULTIPLIER = 0.02
-DEFAULT_RESEARCH_COST_EIV_MULTIPLIER = 0.02
 
 #: EVE's rank-1 cumulative research seconds from level 0 to each level.
 RESEARCH_RANK1_LEVEL_SECONDS: dict[int, int] = {
@@ -55,8 +52,8 @@ class JobSurchargeRates:
     then unknown, never priced at a guessed 0 % tax."""
 
     facility_tax: float | None = 0.0
-    scc: float = DEFAULT_SCC_SURCHARGE
-    research_scc: float = DEFAULT_RESEARCH_SCC_SURCHARGE
+    scc: float = schema_default("industry", "scc_surcharge")
+    research_scc: float = schema_default("industry", "research_scc_surcharge")
     unknown_reason: str | None = None
 
     def rate(self, activity: str) -> float | None:

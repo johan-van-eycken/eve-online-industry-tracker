@@ -257,7 +257,7 @@ def test_the_orderbook_depth_and_material_price_ttl_are_the_settings_not_config(
 
 # --- the relist broker fee ------------------------------------------------------------------
 
-def test_the_relist_broker_fee_assumption_is_the_setting(tmp_path):
+def test_the_relist_broker_fee_assumption_is_the_base_fee_setting(tmp_path):
     from eve_online_industry_tracker.application.industry.service import IndustryService
 
     mgr = _manager(tmp_path)
@@ -269,10 +269,10 @@ def test_the_relist_broker_fee_assumption_is_the_setting(tmp_path):
     assert svc._relist_broker_fee_fraction(row(0.012)) == (0.012, None)
     assert svc._relist_broker_fee_fraction(row(0.0)) == (0.0, None)
     fraction, assumed = svc._relist_broker_fee_fraction(row(None))
-    assert fraction == 0.03 and "market_defaults/default_broker_fee" in assumed
+    assert fraction == 0.03 and "industry/broker_fee_base" in assumed
     fraction, assumed = svc._relist_broker_fee_fraction({})
-    assert fraction == 0.03 and "market_defaults/default_broker_fee" in assumed
-    mgr.set("market_defaults", "default_broker_fee", 0.05)
+    assert fraction == 0.03 and "industry/broker_fee_base" in assumed
+    mgr.set("industry", "broker_fee_base", 0.05)
     assert svc._relist_broker_fee_fraction({})[0] == 0.05
 
 

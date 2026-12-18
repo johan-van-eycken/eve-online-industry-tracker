@@ -345,9 +345,6 @@ _CORP_BROKER_ATTRIBUTION_WINDOW_SECONDS = 4 * 3600
 _CORP_BROKER_CLUSTER_GAP_SECONDS = 90 * 60
 # A matched tax may differ this much (relative) from the corp's observed sales tax rate.
 _CORP_TAX_RATE_TOLERANCE = 0.25
-# Last resort when neither the journal nor the corp director's stored market fees give a rate.
-_DEFAULT_CORP_TAX_RATE = 0.03375
-_DEFAULT_BROKER_RATE = 0.03
 # A placement pays the full broker rate on the order's value, a modification at most about half
 # of it (the relist discount): a fee at an order's first issue of at least this share of
 # value x rate is its placement.
@@ -385,6 +382,13 @@ def _order_records(app_session: Any, owner_kind: str, owner_id: int) -> list[Any
     ]
 
 
+def _fallback_fee_rates(admin_settings: Any) -> tuple[float, float]:
+    """(sales tax, broker fee) when neither the journal nor the corp director's stored market fees give a rate.
+    Accounting V: this rate only matches tax journal entries, and a corp director normally trains it."""
+    settings = market_fees.MarketFeeSettings.from_admin(admin_settings)
+    return market_fees.sales_tax_fraction(settings, accounting_level=5), settings.broker_fee_base
+
+
 def _character_fee_rates(app_session: Any, admin_settings: Any) -> dict[int, tuple[float, float]]:
     """{character_id: (sales tax, broker fee)} of the characters whose stored market fees are known."""
     # shortcut: the stored skills and standings are today's, so a fee or tax paid before a skill or
@@ -405,21 +409,22 @@ def _order_records_since(records: list[Any], *date_attrs: str) -> datetime | Non
 
 
 def _director_fee_rates(app_session: Any, corporation_id: int,
-                        rates_by_character: dict[int, tuple[float, float]]) -> tuple[float, float]:
-    """(sales tax, broker fee) of the corporation's director from rates_by_character; the constants without them."""
+                        rates_by_character: dict[int, tuple[float, float]],
+                        admin_settings: Any) -> tuple[float, float]:
+    """(sales tax, broker fee) of the corporation's director from rates_by_character; the fallback rates without them."""
     director = (app_session.query(CharacterModel)
                 .filter(CharacterModel.corporation_id == int(corporation_id), CharacterModel.is_corp_director.is_(True))
                 .first())
     rates = rates_by_character.get(int(director.character_id)) if director is not None else None
-    return rates or (_DEFAULT_CORP_TAX_RATE, _DEFAULT_BROKER_RATE)
+    return rates or _fallback_fee_rates(admin_settings)
 
 
 def _fallback_broker_rate(app_session: Any, owner_kind: str, owner_id: int,
-                         rates_by_character: dict[int, tuple[float, float]]) -> float:
+                         rates_by_character: dict[int, tuple[float, float]], admin_settings: Any) -> float:
     """The broker rate of a fee whose payer's rate is unknown: the corp director's, or the character's own."""
     if owner_kind == "corporation":
-        return _director_fee_rates(app_session, owner_id, rates_by_character)[1]
-    return (rates_by_character.get(int(owner_id)) or (None, _DEFAULT_BROKER_RATE))[1]
+        return _director_fee_rates(app_session, owner_id, rates_by_character, admin_settings)[1]
+    return (rates_by_character.get(int(owner_id)) or (None, _fallback_fee_rates(admin_settings)[1]))[1]
 
 
 def _broker_rate_cap(fee_entry: Any, broker_rate_by_character: dict[int, float] | None,
@@ -438,7 +443,7 @@ def order_broker_fees(app_session: Any, *, owner_kind: str, owner_id: int, admin
         _journal_entries(app_session, owner_kind, owner_id, "brokers_fee"),
         _order_records(app_session, owner_kind, owner_id),
         {cid: rate[1] for cid, rate in rates.items()},
-        fallback_broker_rate=_fallback_broker_rate(app_session, owner_kind, owner_id, rates),
+        fallback_broker_rate=_fallback_broker_rate(app_session, owner_kind, owner_id, rates, admin_settings),
     )[1]
 
 
@@ -446,7 +451,7 @@ def _link_order_broker_fees(
     brokers_fee_entries: list[Any],
     order_records: list[Any] | None,
     broker_rate_by_character: dict[int, float] | None = None,
-    fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
+    fallback_broker_rate: float | None = None,
 ) -> tuple[dict[int, dict[str, Any]], dict[int, float], set[int]]:
     """(orders, {order_id: linked broker fee}, consumed journal ids): each
     brokers_fee entry whose date equals a sell order's `issued` (placement or
@@ -455,6 +460,7 @@ def _link_order_broker_fees(
     character's broker rate x 1.05 (else the observed single-order rate,
     else fallback_broker_rate). An order keeps its first (issued, price), its
     fees' payer, and placed: its placement fee is among them."""
+    fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
     consumed_journal_ids: set[int] = set()
     # order_id -> type, location, volume_total, prices, {issued: weight}
     orders: dict[int, dict[str, Any]] = {}
@@ -548,9 +554,10 @@ def _parse_eve_date(date_str: Any) -> datetime | None:
 
 
 def _observed_tax_rate(sell_transactions: list[Any], transaction_tax_entries: list[Any],
-                       default_rate: float = _DEFAULT_CORP_TAX_RATE) -> float:
+                       default_rate: float | None = None) -> float:
     """Corp sales tax rate: median |tax| / gross over context_id matches, else over each sell's
     nearest NULL-context tax within the fallback window when plausible (0.5%-8%), else default_rate."""
+    default_rate = _fallback_fee_rates(None)[0] if default_rate is None else default_rate
     exact_by_ctx = {e.context_id: e for e in transaction_tax_entries if getattr(e, "context_id", None) is not None}
     null_ctx = sorted(
         ((d.replace(tzinfo=None), e) for e in transaction_tax_entries
@@ -592,7 +599,7 @@ def _corp_journal_fee_breakdown(
     expected_tax_rate: float | None = None,
     tax_rate_by_character: dict[int, float] | None = None,
     broker_rate_by_character: dict[int, float] | None = None,
-    fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
+    fallback_broker_rate: float | None = None,
     estimate_broker_fee: bool = False,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
@@ -613,6 +620,7 @@ def _corp_journal_fee_breakdown(
     With estimate_broker_fee (a sale before the corp's order records) a sale without a broker fee
     pays gross x the seller's (the tax entry's payer) broker rate, else fallback_broker_rate.
     """
+    fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
     notes: list[str] = []
     gross = float(gross_revenue)
 
@@ -663,7 +671,7 @@ def _corp_journal_fee_breakdown(
 
         def _deviation(e: Any) -> float:
             rate = ((tax_rate_by_character or {}).get(_safe_int(getattr(e, "first_party_id", None)))
-                    or expected_tax_rate or _DEFAULT_CORP_TAX_RATE)
+                    or expected_tax_rate or _fallback_fee_rates(None)[0])
             return abs(abs(float(_safe_float(getattr(e, "amount", None)) or 0.0)) / (gross * rate) - 1)
 
         entries = [e for _, e in _in_window(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)]
@@ -1726,7 +1734,7 @@ class CharacterRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         orders, order_fee, _consumed = _link_order_broker_fees(
             _journal_entries(self._app_session, "character", owner_id, "brokers_fee"), records,
             {cid: rate[1] for cid, rate in rates.items()},
-            fallback_broker_rate=_fallback_broker_rate(self._app_session, "character", owner_id, rates))
+            fallback_broker_rate=_fallback_broker_rate(self._app_session, "character", owner_id, rates, self._admin_settings))
         orders_by_type: dict[int | None, list[int]] = defaultdict(list)
         for order_id, order in orders.items():
             orders_by_type[order["type_id"]].append(order_id)
@@ -2172,7 +2180,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
 
         order_records = _order_records(self._app_session, "corporation", owner_id)
         rates_by_character = _character_fee_rates(self._app_session, self._admin_settings)
-        director_tax, director_broker = _director_fee_rates(self._app_session, owner_id, rates_by_character)
+        director_tax, director_broker = _director_fee_rates(self._app_session, owner_id, rates_by_character, self._admin_settings)
 
         estimated_placement_tx_ids: set[int] = set()
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
@@ -2206,7 +2214,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         brokers_fee_entries: list[Any],
         order_records: list[Any] | None = None,
         broker_rate_by_character: dict[int, float] | None = None,
-        fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
+        fallback_broker_rate: float | None = None,
         estimated_tx_ids: set[int] | None = None,
     ) -> tuple[dict[int, float], set[int]]:
         """Proportionally split corp market order broker fees across individual sell transactions.
@@ -2242,6 +2250,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         """
         if not brokers_fee_entries or not sell_transactions:
             return {}, set()
+        fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
 
         _MIN_RATE = 0.003
 
@@ -2429,7 +2438,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             expected_tax_rate=_safe_float(owner_context.get("expected_tax_rate")),
             tax_rate_by_character=owner_context.get("tax_rate_by_character"),
             broker_rate_by_character=owner_context.get("broker_rate_by_character"),
-            fallback_broker_rate=owner_context.get("fallback_broker_rate") or _DEFAULT_BROKER_RATE,
+            fallback_broker_rate=owner_context.get("fallback_broker_rate"),
             # Without any order records the corp keeps its journal-only fees.
             estimate_broker_fee=sell_date is not None and since is not None and sell_date.replace(tzinfo=None) < since,
         )

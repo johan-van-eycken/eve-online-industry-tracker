@@ -143,7 +143,7 @@ def test_the_price_suggestion_says_when_its_fees_are_assumed(monkeypatch, tmp_pa
 def test_the_relist_note_is_shown_next_to_the_relist_cost():
     from streamlit_ui.state.industry_builder_ui import relist_note
 
-    note = "relist cost as if the broker fee is 3.00% (its own is unknown; admin setting market_defaults/default_broker_fee)"
+    note = "relist cost as if the broker fee is 3.00% (its own is unknown; admin setting industry/broker_fee_base)"
     assert relist_note({"relist_broker_fee_assumed": note}) == note
     assert relist_note({"relist_broker_fee_assumed": None}) == ""
 
@@ -154,7 +154,7 @@ def test_the_producer_words_the_relist_note_like_the_other_assumed_notes(tmp_pat
     svc = IndustryService(state=SimpleNamespace(admin_settings=AdminSettingsManager(tmp_path / "a.json")))
     _, note = svc._relist_broker_fee_fraction({})
     assert note == ("relist cost as if the broker fee is 3.00% (its own is unknown; admin setting "
-                    "market_defaults/default_broker_fee)")
+                    "industry/broker_fee_base)")
 
 
 # --- the shopping tab ---------------------------------------------------------------------------

@@ -106,16 +106,16 @@ class MarketEnrichmentMixin:
         0.0 when the product sells into buy orders (no order to relist); else
         the product's own broker fee (manufacturing_job.market_fee_context)
         when known, 0.0 included; otherwise admin setting
-        market_defaults/default_broker_fee, with a note naming it."""
+        industry/broker_fee_base, with a note naming it."""
         context = (row.get("manufacturing_job") or {}).get("market_fee_context") or {}
         if context and not context.get("broker_fee_applies"):
             return 0.0, None
         own = self._as_float((context.get("rates") or {}).get("broker_fee_fraction"))
         if own is not None:
             return own, None
-        assumed = float(self._adm("market_defaults", "default_broker_fee"))
+        assumed = float(self._adm("industry", "broker_fee_base"))
         return assumed, (f"relist cost as if the broker fee is {assumed:.2%} (its own is unknown; admin setting "
-                         "market_defaults/default_broker_fee)")
+                         "industry/broker_fee_base)")
 
     def _seller_character_id(self, owned_blueprints_scope: str, character_id: int | None) -> int | None:
         """Who sells the overview's products: for a scope with a corporation the director of the character's
@@ -1310,7 +1310,7 @@ class MarketEnrichmentMixin:
     def _get_adjusted_market_price_map(self) -> dict[int, dict[str, Any]]:
         now = time.time()
         cache = getattr(self._state, "_industry_adjusted_market_price_cache", None)
-        if cache and isinstance(cache, tuple) and len(cache) == 2 and (now - float(cache[0]) < 86400):
+        if cache and isinstance(cache, tuple) and len(cache) == 2 and (now - float(cache[0]) < float(self._adm("cache_ttl", "market_prices_cache_ttl_seconds"))):
             return cache[1]
 
         if self._state.esi_service is None:

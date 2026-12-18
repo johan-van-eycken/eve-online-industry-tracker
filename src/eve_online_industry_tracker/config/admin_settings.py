@@ -148,18 +148,6 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "market_defaults": {
         "label": "Market Defaults",
         "settings": {
-            "default_broker_fee": {
-                "type": "float",
-                "default": 0.03,
-                "min": 0.0,
-                "max": 0.20,
-                "step": 0.005,
-                "format": "%.4f",
-                "label": "Assumed broker fee for relisting",
-                "help": "The broker fee the Industry Builder's relist-cost estimate assumes for a product whose "
-                        "own broker fee is unknown (no character to read Broker Relations and standings from). "
-                        "Sale proceeds themselves use the character's fee, or show it as unknown.",
-            },
             "orderbook_depth": {
                 "type": "int",
                 "default": 5,
@@ -900,6 +888,11 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
         },
     },
 }
+
+
+def schema_default(section: str, key: str) -> Any:
+    """The schema default of admin setting section/key."""
+    return ADMIN_SETTINGS_SCHEMA[section]["settings"][key]["default"]
 
 
 # ---------------------------------------------------------------------------

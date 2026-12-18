@@ -47,14 +47,14 @@ def test_the_corp_fallback_rates_are_the_directors_stored_fees(session_provider)
     session = session_provider.app_session()
     _add_director(session)
     rates = rp._character_fee_rates(session, None)
-    assert rp._director_fee_rates(session, CORP, rates) == pytest.approx(_director_rates())
+    assert rp._director_fee_rates(session, CORP, rates, None) == pytest.approx(_director_rates())
 
 
 def test_without_a_director_with_fees_the_constants_are_the_last_resort(session_provider):
     session = session_provider.app_session()
     _add_director(session, director=False)
     rates = rp._character_fee_rates(session, None)
-    assert rp._director_fee_rates(session, CORP, rates) == (rp._DEFAULT_CORP_TAX_RATE, rp._DEFAULT_BROKER_RATE)
+    assert rp._director_fee_rates(session, CORP, rates, None) == rp._fallback_fee_rates(None)
 
 
 def test_the_observed_tax_rate_falls_back_to_the_given_rate():

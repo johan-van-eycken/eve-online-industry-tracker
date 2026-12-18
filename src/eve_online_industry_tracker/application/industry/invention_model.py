@@ -198,10 +198,6 @@ def invention_probability(base_probability: float, skill_factor: float | None, d
     return min(1.0, float(base_probability) * factor * float(decryptor_multiplier))
 
 
-#: The schema default of industry.invention_probability_floor.
-DEFAULT_INVENTION_PROBABILITY_FLOOR = 0.01
-
-
 def effective_invention_probability(probability: float, floor: float) -> float:
     """The chance the attempt counts divide by: the admin floor, then the cap at 1."""
     return min(1.0, max(float(probability), float(floor)))

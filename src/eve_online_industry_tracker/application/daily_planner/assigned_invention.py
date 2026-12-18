@@ -44,11 +44,10 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting
+from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting, schema_default
 from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import price_map_unit_price
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.invention_model import (
-    DEFAULT_INVENTION_PROBABILITY_FLOOR,
     InventionSkillSet,
     effective_invention_probability,
     invention_attempts,
@@ -90,16 +89,17 @@ def invention_probability_floor(admin_settings: Any) -> float:
     """industry.invention_probability_floor, the producer's floor. The
     default when there is no settings store; a WARNING and the default for a
     value that is not a chance in (0, 1]."""
+    default = schema_default("industry", "invention_probability_floor")
     value = admin_setting(admin_settings, "industry", "invention_probability_floor", None)
     if value is None:
-        return DEFAULT_INVENTION_PROBABILITY_FLOOR
+        return default
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < float(value) <= 1:
         return float(value)
     logger.warning(
         "Daily planner: industry.invention_probability_floor=%r is not a chance in (0, 1]; using %s",
-        value, DEFAULT_INVENTION_PROBABILITY_FLOOR,
+        value, default,
     )
-    return DEFAULT_INVENTION_PROBABILITY_FLOOR
+    return default
 
 
 def _pct(probability: float) -> str:
