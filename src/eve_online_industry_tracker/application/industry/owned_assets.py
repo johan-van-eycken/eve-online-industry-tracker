@@ -17,7 +17,7 @@ from eve_online_industry_tracker.db_models import (
     CorporationAssetsModel,
     CorporationIndustryJobsModel,
 )
-from eve_online_industry_tracker.application.characters.cost_basis import asset_cost
+from eve_online_industry_tracker.application.characters.cost_basis import asset_costs, related_owner_costs
 from eve_online_industry_tracker.application.errors import ServiceError
 from eve_online_industry_tracker.infrastructure.persistence import blueprints_repo
 from eve_online_industry_tracker.application.industry.facilities import _ESI_ERRORS
@@ -25,6 +25,15 @@ from eve_online_industry_tracker.application.industry.facilities import _ESI_ERR
 
 # The service module's logger: it carries the QuietWarningsFilter (see service.py).
 logger = logging.getLogger("eve_online_industry_tracker.application.industry.service")
+
+
+class OwnedUnitCosts(dict):
+    """{type_id: unit cost of the costed units of the owned stock}; known_share[type_id] (below 1)
+    is the costed share of the on-hand units of a partly costed type: the rest has no cost."""
+
+    def __init__(self, costs: dict[int, float] | None = None, known_share: dict[int, float] | None = None) -> None:
+        super().__init__(costs or {})
+        self.known_share = dict(known_share or {})
 
 
 class OwnedAssetsMixin:
@@ -36,6 +45,20 @@ class OwnedAssetsMixin:
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    @classmethod
+    def _owned_take_unit_price(
+        cls, owned_costs: dict[int, float], type_id: int, buy_unit_price: float | None,
+    ) -> tuple[float | None, bool]:
+        """(unit price of owned stock taken, part of it has no cost): the costed share at its
+        cost, the share without one (OwnedUnitCosts.known_share) at the buy price."""
+        cost = cls._as_float(owned_costs.get(type_id))
+        if cost is None:
+            return buy_unit_price, True
+        share = getattr(owned_costs, "known_share", {}).get(type_id, 1.0)
+        if share >= 1.0 or buy_unit_price is None:
+            return cost, share < 1.0
+        return share * cost + (1.0 - share) * float(buy_unit_price), True
 
     @staticmethod
     def _optional_int(mapping: Any, key: str) -> int | None:
@@ -392,8 +415,8 @@ class OwnedAssetsMixin:
     @staticmethod
     def _owner_fifo_unit_costs(
         *, app_session: Any, sde_session: Any, owner_kind: str, owner_id: int, quantities: dict[int, int],
-        market_prices: list[dict[str, Any]], exclude_character_ids: frozenset[int] = frozenset(),
-    ) -> dict[int, tuple[float | None, str]]:
+        market_prices: list[dict[str, Any]],
+    ) -> dict[int, tuple[float | None, str, int]]:
         """The ledger FIFO cost of the owner's on-hand units (fifo_unit_costs); {} after a DB error."""
         from eve_online_industry_tracker.application.characters.realized_profit import (
             CharacterRealizedProfitLedgerService,
@@ -403,8 +426,7 @@ class OwnedAssetsMixin:
                          else CharacterRealizedProfitLedgerService)
         try:
             return service_class(app_session=app_session, sde_session=sde_session, market_prices=market_prices,
-                                 ).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities,
-                                                   exclude_character_ids=exclude_character_ids)
+                                 ).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
         except SQLAlchemyError as exc:
             logger.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
                             owner_kind, owner_id, exc)
@@ -592,7 +614,7 @@ class OwnedAssetsMixin:
         owned_blueprints_scope: str,
         corporation_hangar_flags: list[str] | None = None,
         fifo_cache: dict[tuple, dict] | None = None,
-    ) -> tuple[dict[int, int], dict[int, float]]:
+    ) -> tuple[dict[int, int], OwnedUnitCosts]:
         session: Any = self._sessions.app_session()
         sde_session: Any = self._sessions.sde_session()
         try:
@@ -670,41 +692,53 @@ class OwnedAssetsMixin:
                 owner_quantities[type_id] = owner_quantities.get(type_id, 0) + quantity
 
             if not quantity_by_type_id:
-                return {}, {}
+                return {}, OwnedUnitCosts()
 
-            # The ledger FIFO, else the owner's asset cost or asset history, else no cost
-            # (the buy price, flagged uses_unknown_owned_cost_basis); owners weighted by their units.
+            # Per owner, the ledger FIFO prices its units; the units it leaves unpriced take the owner's
+            # asset cost or asset history, else a related owner's recorded cost, else no cost (the
+            # buy price, flagged uses_unknown_owned_cost_basis). Owners are weighted by their units.
             fifo_cache = {} if fifo_cache is None else fifo_cache
-            # A pilot in scope prices its own units: the corp's walk skips the residuals it merged from them.
-            pilots_in_scope = frozenset(int(character_id) for character_id in scoped_character_ids)
             market_prices: list[dict[str, Any]] | None = None
             cost_total: dict[int, float] = {}
             costed_qty: dict[int, int] = {}
+
+            def add(type_id: int, unit_cost: float, quantity: int) -> None:
+                cost_total[type_id] = cost_total.get(type_id, 0.0) + float(unit_cost) * quantity
+                costed_qty[type_id] = costed_qty.get(type_id, 0) + quantity
+
             for (owner_kind, owner_id), owner_quantities in on_hand_by_owner.items():
-                excluded = pilots_in_scope if owner_kind == "corporation" else frozenset()
-                key = (owner_kind, owner_id, frozenset(owner_quantities.items()), excluded)
+                # The corp walk skips pilot residuals by the pilots' on-hand stock, read in the walk.
+                key = (owner_kind, owner_id, frozenset(owner_quantities.items()))
                 if key not in fifo_cache:
                     if market_prices is None:
                         market_prices = self._ledger_market_prices()
                     fifo_cache[key] = self._owner_fifo_unit_costs(
                         app_session=session, sde_session=sde_session, owner_kind=owner_kind, owner_id=owner_id,
-                        quantities=owner_quantities, market_prices=market_prices, exclude_character_ids=excluded)
-                # shortcut: a partly priced FIFO spreads the priced units' cost over the whole stack,
-                # upgrade when the unpriced units need their own fallback.
+                        quantities=owner_quantities, market_prices=market_prices)
                 fifo = fifo_cache[key]
+                unpriced: dict[int, int] = {}
                 for type_id, quantity in owner_quantities.items():
-                    unit_cost = (fifo.get(type_id) or (None, ""))[0]
-                    if unit_cost is None:
-                        # shortcut: a corp's asset cost ignores corporation_hangar_flags (its cost over all its
-                        # hangars for the type), upgrade when hangars hold differently priced stock.
-                        unit_cost = asset_cost(app_session=session, owner_kind=owner_kind, owner_id=owner_id,
-                                               type_id=type_id)[0]
-                    if unit_cost is None:
-                        continue
-                    cost_total[type_id] = cost_total.get(type_id, 0.0) + float(unit_cost) * quantity
-                    costed_qty[type_id] = costed_qty.get(type_id, 0) + quantity
-            unit_cost_by_type_id = {type_id: total / costed_qty[type_id] for type_id, total in cost_total.items()}
-
+                    unit_cost, _label, priced = fifo.get(type_id) or (None, "", 0)
+                    if unit_cost is not None and priced > 0:
+                        add(type_id, unit_cost, priced)
+                    if quantity > priced:
+                        unpriced[type_id] = quantity - priced
+                if not unpriced:
+                    continue
+                owner_costs: dict[int, tuple] = asset_costs(
+                    app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=unpriced,
+                    location_flags=corporation_hangar_flags if owner_kind == "corporation" else None)
+                missing = [type_id for type_id in unpriced if type_id not in owner_costs]
+                if missing:
+                    owner_costs.update(related_owner_costs(
+                        app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=missing))
+                for type_id, quantity in unpriced.items():
+                    if type_id in owner_costs:
+                        add(type_id, owner_costs[type_id][0], quantity)
+            unit_cost_by_type_id = OwnedUnitCosts(
+                {type_id: total / costed_qty[type_id] for type_id, total in cost_total.items()},
+                {type_id: qty / quantity_by_type_id[type_id] for type_id, qty in costed_qty.items()
+                 if qty < quantity_by_type_id[type_id]})
             return quantity_by_type_id, unit_cost_by_type_id
         finally:
             try:

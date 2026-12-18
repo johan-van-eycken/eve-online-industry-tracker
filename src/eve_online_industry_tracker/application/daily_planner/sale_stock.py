@@ -3,13 +3,14 @@ plus manufacturing jobs whose output is on its way into them. Read-only."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from eve_online_industry_tracker.application.characters.cost_basis import cost_basis
 from eve_online_industry_tracker.infrastructure.models import (
     CharacterAssetHistoryModel, CharacterAssetsModel, CharacterIndustryJobsModel,
     CorporationAssetHistoryModel, CorporationAssetsModel, CorporationIndustryJobsModel,
@@ -59,9 +60,11 @@ _OWNERS = (
 def sale_stock(
     app_session: Session, names: list[str], *, now: datetime,
     units_per_run: Callable[[int], int | None] | None = None,
+    fifo: Callable[[str, int], Mapping[int, tuple[float | None, str]]] | None = None,
 ) -> list[StockLine]:
     """Newest first. units_per_run(product_type_id) is the SDE fallback for a job without output_quantity;
-    without it such a job is skipped (logged)."""
+    without it such a job is skipped (logged). Stock in the containers costs the cost_basis chain, fifo(owner
+    kind, owner id) its ledger step (next_fifo_unit_costs); without fifo the chain starts at the assets."""
     # The planner's utc_now() is naive UTC; every stamp below is parsed aware.
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     lines: list[StockLine] = []
@@ -81,11 +84,14 @@ def sale_stock(
             type_names[row.type_id] = row.type_name
             if row.acquisition_reference_type == "industry_job" and row.acquisition_reference_id is not None:
                 seen_jobs.add(int(row.acquisition_reference_id))
-            if (row.acquisition_unit_cost or 0) > 0:
-                cost, source = float(row.acquisition_unit_cost), row.acquisition_source or "asset"
-            else:
-                cost, source = None, "unknown: no acquisition cost on the asset"
-            lines.append(StockLine(row.type_id, row.type_name, kind, getattr(row, owner_col), int(row.quantity),
+            owner_id = getattr(row, owner_col)
+            cost, acquisition, step, detail = cost_basis(
+                app_session=app_session, owner_kind=kind, owner_id=owner_id, type_id=row.type_id,
+                fifo=fifo(kind, owner_id) if fifo is not None else {})
+            source = (f"unknown: no cost basis ({detail})" if cost is None
+                      else f"related_owner: {detail}" if step == "related_owner"
+                      else step if step == "ledger_fifo" else acquisition or step)
+            lines.append(StockLine(row.type_id, row.type_name, kind, owner_id, int(row.quantity),
                                    cost, source, _parse(row.acquisition_date), IN_MARKET))
 
         snapshots: dict[int, datetime] = {}

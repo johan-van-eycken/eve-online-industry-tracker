@@ -73,7 +73,7 @@ def test_blueprints_never_count_though_is_blueprint_copy_is_0_for_items(app_engi
 def test_an_item_without_cost_says_why(app_engine):
     session = _db(app_engine, _asset(1, 34, unit_cost=None))
     (line,) = sale_stock(session, ["Market"], now=NOW)
-    assert line.unit_cost is None and "no acquisition cost" in line.cost_source
+    assert line.unit_cost is None and line.cost_source.startswith("unknown: no cost basis (fifo: no open lot")
 
 
 def test_an_ended_undelivered_job_shows_as_to_deliver(app_engine):

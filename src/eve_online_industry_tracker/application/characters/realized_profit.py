@@ -9,9 +9,9 @@ from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Collection, Mapping
+from typing import Any, Mapping
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value_map
@@ -36,6 +36,7 @@ from eve_online_industry_tracker.db_models import (
     IndustryProfilesModel,
     MapSolarSystems,
     CharacterAssetHistoryModel,
+    CharacterAssetsModel,
     CharacterIndustryJobsModel,
     CharacterModel,
     CharacterRealizedSalesLedgerModel,
@@ -984,13 +985,45 @@ class _BaseRealizedProfitLedgerService:
         rows = query.order_by(self.ledger_model.date.desc(), self.ledger_model.transaction_id.desc()).all()
         return [_normalize_untracked_payload(self._serialize_row(row)) for row in rows]
 
+    def _walkable_lots(self, lots_by_type: Mapping[int, list[FifoLot]]) -> dict[int, list[FifoLot]]:
+        """The owner's open lots minus the pilot residuals (held_by_character_id) that pilot
+        still holds: per pilot and type, its newest residual units up to its current on-hand
+        quantity are its own, its own replay prices them. Residual units beyond what the pilot
+        holds left it by a route no stamp recorded and stay in the walk. One asset query."""
+        pilots = {int(lot.held_by_character_id) for lots in lots_by_type.values() for lot in lots
+                  if lot.held_by_character_id is not None}
+        if not pilots:
+            return {int(type_id): list(lots) for type_id, lots in lots_by_type.items()}
+        held: dict[tuple[int, int], int] = {
+            (int(character_id), int(type_id)): int(quantity or 0)
+            for character_id, type_id, quantity in self._app_session.query(
+                CharacterAssetsModel.character_id, CharacterAssetsModel.type_id,
+                func.sum(CharacterAssetsModel.quantity),
+            ).filter(CharacterAssetsModel.character_id.in_(pilots), CharacterAssetsModel.quantity > 0)
+            .group_by(CharacterAssetsModel.character_id, CharacterAssetsModel.type_id)
+        }
+        out: dict[int, list[FifoLot]] = {}
+        for type_id, lots in lots_by_type.items():
+            kept: list[FifoLot] = []
+            for lot in reversed(lots):  # newest first: the pilot's FIFO sold its oldest units
+                if lot.held_by_character_id is not None:
+                    key = (int(lot.held_by_character_id), int(type_id))
+                    skipped = min(int(lot.quantity or 0), held.get(key, 0))
+                    if skipped:
+                        held[key] -= skipped
+                        lot = replace(lot, quantity=int(lot.quantity or 0) - skipped)
+                kept.append(lot)
+            out[int(type_id)] = kept[::-1]
+        return out
+
     def next_fifo_unit_costs(self, *, owner_id: int) -> dict[int, tuple[float | None, str]]:
         """{type_id: (unit cost of its oldest lot still open after replaying
         every buy, build, sale and job input, short source label)} from one
         replay of the owner; (None, reason) when that lot has no cost. Types
-        with an empty queue are left out. Read-only: no ledger rows."""
+        with an empty queue are left out. A pilot residual the pilot still
+        holds is no lot of the owner (_walkable_lots). Read-only: no ledger rows."""
         out: dict[int, tuple[float | None, str]] = {}
-        for type_id, lots in self._replay_owner(owner_id=int(owner_id))["lots_by_type"].items():
+        for type_id, lots in self._walkable_lots(self._replay_owner(owner_id=int(owner_id))["lots_by_type"]).items():
             head = next((lot for lot in lots if int(lot.quantity or 0) > 0), None)
             if head is None:
                 continue
@@ -1004,23 +1037,19 @@ class _BaseRealizedProfitLedgerService:
         return out
 
     def fifo_unit_costs(
-        self, *, owner_id: int, quantities: Mapping[int, int], exclude_character_ids: Collection[int] = (),
-    ) -> dict[int, tuple[float | None, str]]:
+        self, *, owner_id: int, quantities: Mapping[int, int],
+    ) -> dict[int, tuple[float | None, str, int]]:
         """{type_id: (quantity-weighted unit cost of the oldest quantities[type_id] open
-        units, over the priced ones, short label)} from one replay of the owner; (None,
-        reason) when none of them is priced. Lots a character in exclude_character_ids
-        still holds (the corp's merged residuals) are skipped: that character's own
-        replay prices them. Read-only: no ledger rows."""
-        excluded = {int(character_id) for character_id in exclude_character_ids}
-        lots_by_type = self._replay_owner(owner_id=int(owner_id))["lots_by_type"]
-        out: dict[int, tuple[float | None, str]] = {}
+        units, over the priced ones, short label, priced units)} from one replay of the
+        owner; (None, reason, 0) when none of them is priced. A pilot residual the pilot
+        still holds is skipped (_walkable_lots). Read-only: no ledger rows."""
+        lots_by_type = self._walkable_lots(self._replay_owner(owner_id=int(owner_id))["lots_by_type"])
+        out: dict[int, tuple[float | None, str, int]] = {}
         for type_id, quantity in quantities.items():
             remaining, total_cost, priced = int(quantity), 0.0, 0
             for lot in lots_by_type.get(int(type_id)) or []:
                 if remaining <= 0:
                     break
-                if lot.held_by_character_id is not None and int(lot.held_by_character_id) in excluded:
-                    continue
                 take = min(remaining, int(lot.quantity or 0))
                 if take <= 0:
                     continue
@@ -1029,8 +1058,8 @@ class _BaseRealizedProfitLedgerService:
                 if unit_price is not None and unit_price > 0:
                     total_cost += take * unit_price
                     priced += take
-            out[int(type_id)] = ((total_cost / priced, f"fifo: {priced} of {int(quantity)} units priced") if priced
-                                 else (None, f"fifo: no priced open lot of type {int(type_id)}"))
+            out[int(type_id)] = ((total_cost / priced, f"fifo: {priced} of {int(quantity)} units priced", priced)
+                                 if priced else (None, f"fifo: no priced open lot of type {int(type_id)}", 0))
         return out
 
     def _facility_reductions(self, job: Any) -> tuple[float, ...] | None:

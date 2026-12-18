@@ -507,11 +507,12 @@ class IndustryService(
             price_source = buy_price_source
             take_quantity = 0
             buy_quantity = quantity
+            take_unit_price, take_cost_unknown = cls._owned_take_unit_price(owned_item_unit_costs, type_id, buy_unit_price)
 
             if available_owned_quantity >= quantity:
                 # Full take from owned inventory
                 available_owned_quantities[type_id] = max(0, available_owned_quantity - quantity)
-                unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
+                unit_price = take_unit_price
                 price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
                 recommendation_action = "take"
                 take_quantity = quantity
@@ -521,7 +522,6 @@ class IndustryService(
                 take_quantity = available_owned_quantity
                 buy_quantity = quantity - take_quantity
                 available_owned_quantities[type_id] = 0
-                take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
                 if take_unit_price is not None and buy_unit_price is not None:
                     unit_price = (float(take_unit_price) * take_quantity + float(buy_unit_price) * buy_quantity) / quantity
                 elif buy_unit_price is not None:
@@ -549,7 +549,7 @@ class IndustryService(
                     "sourcing_strategy": recommendation_action,
                     "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
                     "uses_unknown_owned_cost_basis": bool(
-                        recommendation_action in ("take", "split") and preferred_owned_unit_cost is None
+                        recommendation_action in ("take", "split") and take_cost_unknown
                     ),
                     "line_total": line_total,
                 }
@@ -1174,7 +1174,7 @@ class IndustryService(
         owned_quantity_to_take = min(max(0, available_owned_quantity), child_quantity)
         if owned_quantity_to_take > 0:
             available_owned_item_quantities[child_type_id] = max(0, available_owned_quantity - owned_quantity_to_take)
-            take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
+            take_unit_price, _ = self._owned_take_unit_price(owned_item_unit_costs, child_type_id, buy_unit_price)
             take_price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
             line_total = (
                 float(take_unit_price) * float(owned_quantity_to_take)
@@ -2223,7 +2223,8 @@ class IndustryService(
             owned_quantity_to_take = min(max(0, available_owned_quantity), material_quantity)
             if owned_quantity_to_take > 0:
                 available_owned_item_quantities[material_type_id] = max(0, available_owned_quantity - owned_quantity_to_take)
-                take_unit_price = preferred_owned_unit_cost if preferred_owned_unit_cost is not None else buy_unit_price
+                take_unit_price, take_cost_unknown = self._owned_take_unit_price(
+                    owned_item_unit_costs, material_type_id, buy_unit_price)
                 take_price_source = "owned_asset_item_value" if preferred_owned_unit_cost is not None else buy_price_source
                 line_total = (
                     float(take_unit_price) * float(owned_quantity_to_take)
@@ -2242,7 +2243,7 @@ class IndustryService(
                         "price_source": take_price_source,
                         "sourcing_strategy": "take",
                         "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
-                        "uses_unknown_owned_cost_basis": bool(preferred_owned_unit_cost is None),
+                        "uses_unknown_owned_cost_basis": take_cost_unknown,
                         "line_total": line_total,
                     }
                 )

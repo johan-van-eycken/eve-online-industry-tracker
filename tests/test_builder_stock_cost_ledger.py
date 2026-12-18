@@ -108,12 +108,37 @@ def test_two_owners_are_weighted_by_their_own_stock(session_provider) -> None:
 
 
 def test_a_pilot_out_of_scope_still_feeds_the_corp_queue(session_provider) -> None:
-    """The corp ledger merges its pilots' residual lots; only a pilot in scope prices them itself."""
+    """The corp ledger merges its pilots' residual lots; the units a pilot still holds are its own,
+    in scope or not: here 4 of its 10, so 6 feed the corp queue."""
     _, (_, costs) = _inventory(session_provider, [
-        _asset(CharacterAssetsModel, {"character_id": 1}, 1001, MATERIAL, 10),
+        _asset(CharacterAssetsModel, {"character_id": 1}, 1001, MATERIAL, 4),
         _asset(CorporationAssetsModel, {"corporation_id": 10}, 1002, MATERIAL, 30),
         _char_buy(1, "2026-11-01T00:00:00Z", MATERIAL, 10, 1_000_000.0),
         _corp_buy(2, "2026-11-05T00:00:00Z", MATERIAL, 30, 2_000_000.0),
     ], scope="corporation:10")
 
-    assert costs[MATERIAL] == pytest.approx((10 * 1_000_000.0 + 20 * 2_000_000.0) / 30)
+    assert costs[MATERIAL] == pytest.approx((6 * 1_000_000.0 + 24 * 2_000_000.0) / 30)
+
+
+def test_a_pilot_and_its_corp_in_scope_never_cost_one_unit_twice(session_provider) -> None:
+    _, (quantities, costs) = _inventory(session_provider, [
+        _asset(CharacterAssetsModel, {"character_id": 1}, 1001, MATERIAL, 10),
+        _asset(CorporationAssetsModel, {"corporation_id": 10}, 1002, MATERIAL, 30),
+        _char_buy(1, "2026-11-01T00:00:00Z", MATERIAL, 10, 1_000_000.0),
+        _corp_buy(2, "2026-11-05T00:00:00Z", MATERIAL, 30, 2_000_000.0),
+    ])
+
+    assert quantities[MATERIAL] == 40
+    assert costs[MATERIAL] == pytest.approx((10 * 1_000_000.0 + 30 * 2_000_000.0) / 40)
+    assert MATERIAL not in costs.known_share
+
+
+def test_corp_stock_cost_honours_the_hangar_flags(session_provider) -> None:
+    _, (_, costs) = _inventory(session_provider, [
+        _asset(CorporationAssetsModel, {"corporation_id": 10}, 1001, MATERIAL, 10, acquisition_unit_cost=100.0),
+        CorporationAssetsModel(corporation_id=10, item_id=1002, type_id=MATERIAL, type_category_name="Material",
+                               location_id=6001, location_flag="CorpSAG2", is_singleton=False,
+                               is_blueprint_copy=False, quantity=10, acquisition_unit_cost=900.0),
+    ], scope="corporation:10", corporation_hangar_flags=["Hangar"])
+
+    assert costs[MATERIAL] == pytest.approx(100.0)

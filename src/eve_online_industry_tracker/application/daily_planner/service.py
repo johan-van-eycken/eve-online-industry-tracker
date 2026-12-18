@@ -52,7 +52,9 @@ from eve_online_industry_tracker.application.daily_planner.shopping_list_builder
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.type_metadata import TypeMetadataResolver
-from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
+from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import (
+    PricingSuggestionService, min_target_margin,
+)
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import (
@@ -884,11 +886,14 @@ class DailyPlannerService:
         return ledger, sales_tax_by_type
 
     def _get_sale_stock(self) -> list[Any]:
-        """No error handler: without the sale stock the jobs would be handed its share of the buy books."""
+        """No error handler: without the sale stock the jobs would be handed its share of the buy books.
+        Its cost is the Market Orders chain: the same ledger FIFO, read once per owner."""
         session = self._session_provider.app_session()
+        pricing = PricingSuggestionService(state=getattr(self._market_pricing, "_state", None),
+                                           sessions=self._session_provider)
         try:
             names = container_names(str(_adm(self._admin, "sale_stock_containers")))
-            return sale_stock(session, names, now=_now())
+            return sale_stock(session, names, now=_now(), fifo=pricing._fifo_unit_costs)
         finally:
             session.close()
 

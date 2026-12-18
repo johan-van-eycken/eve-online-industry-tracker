@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from eve_online_industry_tracker.application.characters.cost_basis import cost_basis
 from eve_online_industry_tracker.infrastructure.models import (
-    CharacterAssetHistoryModel, CharacterAssetsModel, CharacterIndustryJobsModel,
-    CorporationAssetHistoryModel,
+    CharacterAssetHistoryModel, CharacterAssetsModel, CharacterIndustryJobsModel, CharacterModel,
+    CorporationAssetHistoryModel, CorporationModel,
 )
 from tests.test_pricing_paid_order_broker_fees import _service, _suggest
 
@@ -57,6 +57,34 @@ def test_a_corp_order_uses_corp_assets_not_character_jobs(session_provider):
     assert cost_basis(app_session=s, owner_kind="corporation", owner_id=CORP, type_id=TYPE, fifo={})[:3] == (
         500.0, "industry_build", "asset_history")
     assert cost_basis(app_session=s, owner_kind="corporation", owner_id=CORP + 1, type_id=TYPE, fifo={})[0] is None
+
+
+def test_a_related_owner_cost_comes_before_unknown(session_provider):
+    """The owner has no cost of its own: the latest recorded cost at its corp or the corp's other
+    tracked pilots, a ledger source (buy or build) over an asset or history cost."""
+    s = session_provider.app_session()
+    s.add_all([
+        CharacterModel(character_id=CHAR, character_name="Baron", corporation_id=CORP),
+        CharacterModel(character_id=CHAR + 1, character_name="Knight", corporation_id=CORP),
+        CharacterModel(character_id=CHAR + 2, character_name="Stranger", corporation_id=CORP + 1),
+        CorporationModel(corporation_id=CORP, corporation_name="Corp X"),
+        CharacterIndustryJobsModel(character_id=CHAR + 1, job_id=9, status="delivered", activity_id=1,
+                                   product_type_id=TYPE, output_quantity=10, unit_build_cost=40.0,
+                                   completed_date="2026-11-01T00:00:00Z"),
+        CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at="2026-12-01", type_id=TYPE,
+                                     acquisition_unit_cost=500.0, acquisition_source="bought"),
+        CharacterAssetHistoryModel(character_id=CHAR + 2, item_id=2, observed_at="2026-12-05", type_id=TYPE,
+                                   acquisition_unit_cost=7.0),
+    ])
+    s.commit()
+
+    assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR, type_id=TYPE, fifo={}) == (
+        40.0, "manufactured", "related_owner", "from Knight build")
+    # The corp's own history answers before any related owner.
+    assert cost_basis(app_session=s, owner_kind="corporation", owner_id=CORP, type_id=TYPE, fifo={})[:3] == (
+        500.0, "bought", "asset_history")
+    # A pilot outside the corp is no related owner.
+    assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR + 2, type_id=TYPE + 1, fifo={})[0] is None
 
 
 def test_an_order_without_cost_basis_is_unknown_not_its_own_price():
