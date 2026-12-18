@@ -7,7 +7,6 @@ import statistics
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting
@@ -16,19 +15,10 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.application.industry.sales_history_service import SalesHistoryService
 from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.application.market_pricing import MarketPricingService
-from eve_online_industry_tracker.infrastructure.models import CharacterAssetsModel, CharacterAssetHistoryModel, CharacterModel, CorporationAssetHistoryModel, CharacterIndustryJobsModel
+from eve_online_industry_tracker.application.characters.cost_basis import cost_basis as cost_basis_chain
+from eve_online_industry_tracker.infrastructure.models import CharacterModel
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
 from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID, MARKET_ORDER_MAX_DURATION_DAYS
-
-
-def _fifo_acquisition_source(detail: str | None) -> str:
-    """The acquisition source of a FIFO lot from its label ("fifo: industry job N")."""
-    text = str(detail or "")
-    if "industry job" in text or "industry_build" in text:
-        return "manufactured"
-    if "wallet transaction" in text or "market_buy" in text:
-        return "bought"
-    return text.removeprefix("fifo: ") or "unknown"
 
 
 def min_target_margin(state: Any) -> float:
@@ -71,8 +61,7 @@ class PricingSuggestionService:
         market_data = self._market_history.get_price_stats(type_id=type_id, region_id=region_id)
         volume_data = self._market_history.get_volume_stats(type_id=type_id, region_id=region_id)
         cost_basis, acquisition_source, cost_source, cost_detail = self._get_cost_basis(
-            character_id=character_id, type_id=type_id, fallback_price=current_price,
-            corporation_id=corporation_id,
+            character_id=character_id, type_id=type_id, corporation_id=corporation_id,
         )
         # The book without our own orders: they are no competition and no market price.
         raw_orderbook = self._get_orderbook_levels(type_id=type_id, region_id=region_id)
@@ -181,7 +170,7 @@ class PricingSuggestionService:
         isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price), quantity=quantity, est_days=est_days_current)
         instant = self._instant_sell(
             buy_levels, quantity=quantity,
-            cost_basis=cost_basis if cost_source != "market_order_fallback" else None, sales_tax=sales_tax,
+            cost_basis=cost_basis, sales_tax=sales_tax,
         )
         slow_mover, sell_now = self._sell_now_signal(
             est_days_current=est_days_current, max_days=float(self._planner_setting("planner_max_days_to_sell")),
@@ -365,122 +354,16 @@ class PricingSuggestionService:
         return prices if isinstance(prices, list) else []
 
     def _get_cost_basis(
-        self, *, character_id: int, type_id: int, fallback_price: float | None = None,
-        corporation_id: int | None = None,
+        self, *, character_id: int, type_id: int, corporation_id: int | None = None,
     ) -> tuple[float | None, str | None, str | None, str | None]:
-        """(cost basis, acquisition source, cost basis source, detail): the owner's next
-        FIFO lot in the realized-profit ledger, else the asset costs as before (the
-        detail then says why the FIFO gave none)."""
-        owner_scope, owner_id = ("corporation", corporation_id) if corporation_id is not None else ("character", character_id)
-        fifo_cost, fifo_detail = self._fifo_unit_costs(owner_scope, int(owner_id)).get(int(type_id)) or (
-            None, f"fifo: no open lot of type {int(type_id)} for {owner_scope} {int(owner_id)}")
-        if fifo_cost is not None and fifo_cost > 0:
-            return float(fifo_cost), _fifo_acquisition_source(fifo_detail), "ledger_fifo", fifo_detail
-        cost, acquisition_source, cost_source = self._asset_cost_basis(
-            character_id=character_id, type_id=type_id, fallback_price=fallback_price, corporation_id=corporation_id)
-        return cost, acquisition_source, cost_source, fifo_detail
-
-    def _asset_cost_basis(
-        self, *, character_id: int, type_id: int, fallback_price: float | None = None,
-        corporation_id: int | None = None,
-    ) -> tuple[float | None, str | None, str | None]:
+        """(cost basis, acquisition source, cost basis source, detail) of the owner's stock:
+        the cost_basis chain; cost None when it has no answer."""
+        owner_kind, owner_id = ("corporation", corporation_id) if corporation_id is not None else ("character", character_id)
+        fifo = self._fifo_unit_costs(owner_kind, int(owner_id))
         app_session = self._sessions.app_session()
         try:
-            if corporation_id is not None:
-                # Corp order: skip character asset queries; use corp asset history first
-                corp_history_row = (
-                    app_session.query(CorporationAssetHistoryModel)
-                    .filter(
-                        and_(
-                            CorporationAssetHistoryModel.corporation_id == corporation_id,
-                            CorporationAssetHistoryModel.type_id == type_id,
-                            CorporationAssetHistoryModel.acquisition_unit_cost.isnot(None),
-                        )
-                    )
-                    .order_by(CorporationAssetHistoryModel.observed_at.desc())
-                    .first()
-                )
-                if corp_history_row and corp_history_row.acquisition_unit_cost and corp_history_row.acquisition_unit_cost > 0:
-                    return (
-                        float(corp_history_row.acquisition_unit_cost),
-                        corp_history_row.acquisition_source or "manufactured",
-                        "corp_asset_history",
-                    )
-
-                # Fallback: quantity-weighted average from character industry jobs
-                job_rows = (
-                    app_session.query(CharacterIndustryJobsModel)
-                    .filter(
-                        and_(
-                            CharacterIndustryJobsModel.product_type_id == type_id,
-                            CharacterIndustryJobsModel.unit_build_cost.isnot(None),
-                            CharacterIndustryJobsModel.status.in_(["delivered", "ready", "completed"]),
-                        )
-                    )
-                    .all()
-                )
-                if job_rows:
-                    total_cost = 0.0
-                    total_quantity = 0
-                    for job in job_rows:
-                        qty = int(job.output_quantity or 1)
-                        cost = float(job.unit_build_cost)
-                        total_cost += cost * qty
-                        total_quantity += qty
-                    if total_quantity > 0:
-                        avg_cost = total_cost / total_quantity
-                        return avg_cost, "manufactured", "char_industry_job"
-
-                if fallback_price and fallback_price > 0:
-                    return fallback_price, "market_order_fallback", "market_order_fallback"
-                return None, None, None
-
-            assets = app_session.query(CharacterAssetsModel).filter(
-                and_(
-                    CharacterAssetsModel.character_id == character_id,
-                    CharacterAssetsModel.type_id == type_id,
-                )
-            ).all()
-
-            if assets:
-                total_cost = 0.0
-                total_quantity = 0
-                sources: set[str] = set()
-                for asset in assets:
-                    cost = asset.acquisition_unit_cost
-                    qty = asset.quantity
-                    if cost and cost > 0 and qty and qty > 0:
-                        total_cost += cost * qty
-                        total_quantity += qty
-                    if asset.acquisition_source:
-                        sources.add(asset.acquisition_source)
-                if total_quantity > 0:
-                    avg_cost = total_cost / total_quantity
-                    source = (
-                        "manufactured" if "manufactured" in sources
-                        else "bought" if "bought" in sources or "market" in sources
-                        else list(sources)[0] if sources else None
-                    )
-                    return avg_cost, source, "asset"
-
-            history_row = (
-                app_session.query(CharacterAssetHistoryModel)
-                .filter(
-                    and_(
-                        CharacterAssetHistoryModel.character_id == character_id,
-                        CharacterAssetHistoryModel.type_id == type_id,
-                        CharacterAssetHistoryModel.acquisition_unit_cost.isnot(None),
-                    )
-                )
-                .order_by(CharacterAssetHistoryModel.observed_at.desc())
-                .first()
-            )
-            if history_row and history_row.acquisition_unit_cost and history_row.acquisition_unit_cost > 0:
-                return float(history_row.acquisition_unit_cost), history_row.acquisition_source or "unknown", "asset_history"
-
-            if fallback_price and fallback_price > 0:
-                return fallback_price, "market_order_fallback", "market_order_fallback"
-            return None, None, None
+            return cost_basis_chain(app_session=app_session, owner_kind=owner_kind, owner_id=int(owner_id),
+                              type_id=int(type_id), fifo=fifo)
         finally:
             try:
                 app_session.close()

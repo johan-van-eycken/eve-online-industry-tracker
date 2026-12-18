@@ -103,7 +103,7 @@ def _colored(value: str, *, color: str) -> str:
 
 
 def _has_real_cost(o: dict) -> bool:
-    return o.get("cost_basis_source") not in (None, "market_order_fallback")
+    return o.get("cost_basis_source") is not None
 
 
 def _order_pricing_issue(order: dict) -> str | None:
@@ -611,9 +611,7 @@ def _render_pricing_analysis(selected_order: dict) -> None:
             source = selected_order.get("acquisition_source", "unknown")
             cost_source = selected_order.get("cost_basis_source", "asset")
 
-            if cost_source == "market_order_fallback":
-                source_label = "Order Price (no cost record found)"
-            elif cost_source == "asset_history":
+            if cost_source == "asset_history":
                 base = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
                 source_label = f"{base} (from history)"
             else:
@@ -622,10 +620,7 @@ def _render_pricing_analysis(selected_order: dict) -> None:
                 source_label = f"{source_label}, next FIFO lot: {selected_order['cost_basis_detail'].removeprefix('fifo: ')}"
 
             st.metric("Your Cost", format_isk_short(cost_basis))
-            if cost_source == "market_order_fallback":
-                st.warning("No acquisition cost found — order price used as estimate. Margin figures are unreliable.")
-            else:
-                st.caption(f"({source_label})")
+            st.caption(f"({source_label})")
 
             break_even = selected_order.get("break_even_price")
             if break_even:
@@ -637,7 +632,7 @@ def _render_pricing_analysis(selected_order: dict) -> None:
                         f"{float(selected_order.get('relist_broker_fee_fraction') or 0):.4%} of it (modification fee)")
 
             hub_price = selected_order.get("hub_price")
-            if hub_price and cost_basis and selected_order.get("cost_basis_source") != "market_order_fallback":
+            if hub_price and cost_basis:
                 if float(hub_price) < float(cost_basis):
                     st.error(f"Market ({format_isk_short(hub_price)}) is **below your build cost** — manufacturing this item is currently unprofitable.")
                 elif break_even and float(hub_price) < float(break_even):

@@ -48,7 +48,7 @@ def test_without_a_fifo_lot_the_old_chain_applies(session_provider) -> None:
     cost, acquisition, source, detail = _service(session_provider)._get_cost_basis(
         character_id=1, type_id=MODULE, corporation_id=CORP)
 
-    assert (cost, acquisition, source) == (16_600_000.0, "industry_build", "corp_asset_history")
+    assert (cost, acquisition, source) == (16_600_000.0, "industry_build", "asset_history")
     assert detail and "no open lot" in detail
 
 
@@ -80,5 +80,5 @@ def test_a_failing_fifo_lookup_falls_back_to_the_old_chain(session_provider, mon
 
     cost, _, source, _ = _service(session_provider)._get_cost_basis(character_id=1, type_id=MODULE, corporation_id=CORP)
 
-    assert (cost, source) == (16_600_000.0, "corp_asset_history")
+    assert (cost, source) == (16_600_000.0, "asset_history")
     assert "FIFO cost basis unavailable" in caplog.text
