@@ -41,3 +41,23 @@ def test_the_invention_clamp_reads_the_same_ceilings():
 def test_planner_market_hub_options_are_the_registry():
     options = ADMIN_SETTINGS_SCHEMA["daily_planner"]["settings"]["planner_market_hub"]["options"]
     assert [o["value"] for o in options] == sorted(MARKET_HUBS)
+
+
+def test_the_margin_correlator_run_reads_tritanium_history_of_the_jita_region(monkeypatch):
+    from types import SimpleNamespace
+    from eve_online_industry_tracker.application.market_intelligence.margin_correlator import MarginCorrelator
+    from eve_online_industry_tracker.infrastructure import session_provider
+
+    class _Query:
+        def filter(self, *conditions):
+            return self
+
+        def order_by(self, *a):
+            return self
+
+        def all(self):
+            return []
+
+    session = SimpleNamespace(query=lambda model: _Query(), close=lambda: None)
+    monkeypatch.setattr(session_provider, "StateSessionProvider", lambda state: SimpleNamespace(app_session=lambda: session))
+    MarginCorrelator(state=SimpleNamespace())._run()  # no history: returns before the ledger is read

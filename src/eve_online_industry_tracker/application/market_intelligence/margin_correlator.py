@@ -80,7 +80,7 @@ class MarginCorrelator:
         region_id = JITA_REGION_ID
 
         # Get Tritanium daily close prices for last 90 days
-        cutoff = (datetime.utcnow() - timedelta(days=MARKET_ORDER_MAX_DURATION_DAYS)).date().isoformat()
+        cutoff = (datetime.utcnow() - timedelta(days=90)).date().isoformat()
         app_session = sessions.app_session()
         try:
             trit_rows = app_session.query(MarketHistoryModel).filter(

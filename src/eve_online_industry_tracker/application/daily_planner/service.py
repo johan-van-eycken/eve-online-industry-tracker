@@ -54,7 +54,6 @@ from eve_online_industry_tracker.application.industry import overview_row as oro
 from eve_online_industry_tracker.application.industry.type_metadata import TypeMetadataResolver
 from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
-from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import (
     BuildPlanItemModel,
@@ -67,8 +66,6 @@ logger = logging.getLogger(__name__)
 
 #: The effect of a failed modifier read on the score, in its reason text.
 _SCORED_WITHOUT_IT = "scored without it"
-
-#: The Forge and Jita IV - Moon 4 - Caldari Navy Assembly Plant: the buy books the plan sells into.
 
 
 def _db_read_unavailable(label: str, exc: BaseException, effect: str) -> str:

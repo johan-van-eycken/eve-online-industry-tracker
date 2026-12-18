@@ -8,7 +8,6 @@ from eve_online_industry_tracker.infrastructure.sde.localization import parse_lo
 from eve_online_industry_tracker.domain.eve_constants import SCIENCE_SKILL_GROUP_ID
 
 
-
 def get_encryption_skill_type_ids(sde_session: Any) -> frozenset[int]:
     """Type ids of the invention encryption skills: published skills of the
     SDE "Science" group whose English name ends in "Encryption Methods" (7 in
