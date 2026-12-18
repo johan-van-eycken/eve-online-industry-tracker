@@ -62,7 +62,7 @@ def test_the_advice_has_no_cost_times_1_05_floor():
     svc = ps.PricingSuggestionService.__new__(ps.PricingSuggestionService)
     out = svc._calculate_breakdown(
         my_sales={}, market_data={"has_data": False}, volume_data={"has_data": False}, hub_price=101.0,
-        hub_buy_price=None, cost_basis=100.0, current_price=101.0, orderbook_levels=[], recent_trade_price=None)
+        hub_buy_price=None, current_price=101.0, orderbook_levels=[], recent_trade_price=None)
     assert out["weighted_price"] == pytest.approx(101.0)
 
 

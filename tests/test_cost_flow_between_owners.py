@@ -158,8 +158,23 @@ def test_bundled_asset_costs_match_the_recorded_fixture_costs(session_provider) 
     # Hand-computed: MODULE (10 x 100 + 30 x 200) / 40, OTHER its latest history row, RIG its only
     # history row (no source), RIG + 1 only another corp's history.
     assert bundled == {MODULE: (175.0, "manufactured", "asset"), OTHER: (90.0, "manufactured", "asset_history"),
-                       RIG: (70.0, "unknown", "asset_history")}
+                       RIG: (70.0, "recorded", "asset_history")}
     assert per_type == {**bundled, RIG + 1: (None, None, None)}
+
+
+def test_current_assets_of_two_corps_with_the_same_type_never_mix(session_provider) -> None:
+    from eve_online_industry_tracker.application.characters.cost_basis import asset_costs
+
+    _seed(session_provider,
+          _asset(CorporationAssetsModel, {"corporation_id": CORP}, 1, MODULE, 10,
+                 acquisition_unit_cost=100.0, acquisition_source="bought"),
+          _asset(CorporationAssetsModel, {"corporation_id": CORP + 1}, 2, MODULE, 30,
+                 acquisition_unit_cost=200.0, acquisition_source="manufactured"))
+    app_session = session_provider.app_session()
+    kwargs = dict(app_session=app_session, owner_kind="corporation", type_ids=[MODULE])
+
+    assert asset_costs(owner_id=CORP, **kwargs) == {MODULE: (100.0, "bought", "asset")}
+    assert asset_costs(owner_id=CORP + 1, **kwargs) == {MODULE: (200.0, "manufactured", "asset")}
 
 
 def test_sale_stock_uses_the_cost_basis_chain(app_engine) -> None:

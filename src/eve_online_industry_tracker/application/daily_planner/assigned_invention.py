@@ -57,6 +57,7 @@ from eve_online_industry_tracker.application.industry.invention_model import (
 )
 
 logger = logging.getLogger(__name__)
+_WARNED_FLOORS: set[str] = set()
 
 DATACORE_NEED_UNKNOWN = "datacore need unknown"
 NO_INVENTION_PLAN_REASON = "the row carries no sized invention plan"
@@ -95,10 +96,12 @@ def invention_probability_floor(admin_settings: Any) -> float:
         return default
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < float(value) <= 1:
         return float(value)
-    logger.warning(
-        "Daily planner: industry.invention_probability_floor=%r is not a chance in (0, 1]; using %s",
-        value, default,
-    )
+    if repr(value) not in _WARNED_FLOORS:  # one compute assigns several times
+        _WARNED_FLOORS.add(repr(value))
+        logger.warning(
+            "Daily planner: industry.invention_probability_floor=%r is not a chance in (0, 1]; using %s",
+            value, default,
+        )
     return default
 
 

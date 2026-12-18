@@ -46,6 +46,19 @@ def test_asset_history_is_the_last_resort_before_unknown(session_provider):
         None, None, None, f"fifo: no open lot of type {TYPE + 1}")
 
 
+def test_a_history_row_without_source_is_recorded_unless_a_job_wrote_it(session_provider):
+    s = session_provider.app_session()
+    s.add_all([
+        CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at="2026-11-01", type_id=TYPE,
+                                     acquisition_unit_cost=5.0),
+        CorporationAssetHistoryModel(corporation_id=CORP, item_id=2, observed_at="2026-11-01", type_id=TYPE + 1,
+                                     acquisition_unit_cost=6.0, acquisition_reference_type="industry_job"),
+    ]); s.commit()
+    got = [cost_basis(app_session=s, owner_kind="corporation", owner_id=CORP, type_id=t, fifo={})[:3]
+           for t in (TYPE, TYPE + 1)]
+    assert got == [(5.0, "recorded", "asset_history"), (6.0, "manufactured", "asset_history")]
+
+
 def test_a_corp_order_uses_corp_assets_not_character_jobs(session_provider):
     s = session_provider.app_session()
     s.add(CharacterIndustryJobsModel(
@@ -87,7 +100,7 @@ def test_a_related_owner_cost_comes_before_unknown(session_provider):
     assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR + 2, type_id=TYPE, fifo={}) == (
         40.0, "manufactured", "related_owner", "from Knight build")
     assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR, type_id=TYPE + 1, fifo={}) == (
-        7.0, "unknown", "related_owner", "from Stranger history")
+        7.0, "recorded", "related_owner", "from Stranger history")
 
 
 def test_an_order_without_cost_basis_is_unknown_not_its_own_price():

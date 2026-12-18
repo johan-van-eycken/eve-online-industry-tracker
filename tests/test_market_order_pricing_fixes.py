@@ -125,7 +125,7 @@ def test_the_hub_price_comes_from_the_competitors_levels():
 
 def _breakdown(**kw):
     args = dict(my_sales={}, market_data={"has_data": False}, volume_data={"has_data": False}, hub_price=100.0,
-                hub_buy_price=None, cost_basis=50.0, current_price=100.0, orderbook_levels=[],
+                hub_buy_price=None, current_price=100.0, orderbook_levels=[],
                 recent_trade_price=None)
     args.update(kw)
     return _service()._calculate_breakdown(**args)

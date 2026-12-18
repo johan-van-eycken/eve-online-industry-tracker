@@ -256,6 +256,14 @@ def test_a_bad_floor_value_warns_and_uses_the_default(caplog):
                for r in caplog.records)
 
 
+def test_a_bad_floor_value_warns_once_per_value(caplog):
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            _invent(_row(), [_best_inventor(), _weaker_pilot()], jobs=[_busy(BEST_ID)], admin=_Admin(floor="y"))
+    assert sum("invention_probability_floor" in r.getMessage() for r in caplog.records) == 1
+
+
 def test_without_a_decryptor_only_the_datacores_scale():
     best = _invent(_row(multiplier=1.0, decryptor=False), [_best_inventor(), _weaker_pilot()], jobs=[_busy(WEAK_ID)])
     weak = _invent(_row(multiplier=1.0, decryptor=False), [_best_inventor(), _weaker_pilot()], jobs=[_busy(BEST_ID)])

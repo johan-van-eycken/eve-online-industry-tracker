@@ -432,7 +432,7 @@ class OwnedAssetsMixin:
                                  admin_settings=admin_settings).fifo_unit_costs(owner_id=int(owner_id), quantities=quantities)
         except SQLAlchemyError as exc:
             logger.warning("Owned stock cost: ledger FIFO unavailable for %s %s, using the asset costs: %s",
-                            owner_kind, owner_id, exc)
+                           owner_kind, owner_id, exc)
             return {}
 
     @staticmethod

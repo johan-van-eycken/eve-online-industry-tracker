@@ -114,7 +114,7 @@ class MaterialBookLedger:
         # Remembered before takes consume levels, so an emptied book still prices at its last ask.
         self._deepest = {type_id: _deepest_ask(book) for type_id, book in self._books.items()}
         self.spent: dict[int, float] = {}
-        self.bought: dict[int, float] = {}
+        self.bought: dict[int, float] = {}  # int while the takes are int
 
     def copy(self) -> "MaterialBookLedger":
         """An independent ledger in the same state; the books are immutable, so the dicts are copied only."""
@@ -144,7 +144,7 @@ class MaterialBookLedger:
             self._books[type_id] = replace(book, levels=tuple(levels))
         if quote.unit_price is not None and quantity > 0:
             self.spent[type_id] = self.spent.get(type_id, 0.0) + quote.unit_price * float(quantity)
-            self.bought[type_id] = self.bought.get(type_id, 0.0) + float(quantity)
+            self.bought[type_id] = self.bought.get(type_id, 0) + quantity
         return quote
 
 

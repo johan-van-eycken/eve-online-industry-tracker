@@ -89,3 +89,10 @@ def test_an_emptied_book_never_fills_with_a_troll_ask():
     ledger = MaterialBookLedger({1: SellBook(((10.0, 5), (500.0, 5)), 11.0, None, None)})
     ledger.take(1, 5)
     assert ledger.take(1, 1).unit_price == 11.0
+
+
+def test_ledger_units_stay_int_for_int_takes():
+    ledger = MaterialBookLedger({1: SellBook(((10.0, 5), (12.0, 5)), None, None, None)})
+    ledger.take(1, 3)
+    ledger.take(1, 4)
+    assert ledger.bought == {1: 7} and isinstance(ledger.bought[1], int)

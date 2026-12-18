@@ -3,7 +3,6 @@ from typing import Any, cast
 from eve_online_industry_tracker.domain.eve_constants import JITA, MARKET_HUBS
 
 from streamlit_ui.components.aggrid_formatters import js_eu_isk_formatter, js_eu_number_formatter, js_eu_pct_formatter, js_icon_cell_renderer, js_margin_pct_cell_style
-from streamlit_ui.components.formatters import format_duration
 from streamlit_ui.state.industry_builder_ui import (
     build_overview_grid_frame,
     build_debug_payload_preview,
@@ -15,7 +14,7 @@ from streamlit_ui.state.industry_snapshot_page import (
     prepare_shared_industry_snapshot_page,
     render_pricing_batch_panel,
 )
-from streamlit_ui.state.industry_builder_ui import estimated_item_value_cell, hub_liquidity_note, hub_price_note, invention_summary_lines, region_volume_note, relist_note, row_assumes_owned_t2_bpo, meta_group_label, ordered_meta_group_names, get_meta_group_name, total_cost_label
+from streamlit_ui.state.industry_builder_ui import estimated_item_value_cell, hub_liquidity_note, hub_price_note, invention_summary_lines, region_volume_note, relist_note, row_assumes_owned_t2_bpo, meta_group_label, ordered_meta_group_names, total_cost_label
 from streamlit_ui.components.webpage_ui import require_aggrid
 from streamlit_ui.api.industry_profiles import build_industry_profile_options
 from streamlit_ui.state.industry_builder_page import (

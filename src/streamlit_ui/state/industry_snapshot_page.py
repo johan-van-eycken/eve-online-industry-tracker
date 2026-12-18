@@ -39,7 +39,7 @@ from streamlit_ui.state.industry_builder_page import (
 )
 from streamlit_ui.api.industry_profiles import build_industry_profile_options
 from streamlit_ui.state.session_state import ensure_valid_state_value, ensure_state_defaults
-from streamlit_ui.state.industry_builder_ui import get_meta_group_name, meta_group_label, meta_group_toggle_key, ordered_meta_group_names
+from streamlit_ui.state.industry_builder_ui import meta_group_label, meta_group_toggle_key, ordered_meta_group_names
 from streamlit_ui.components.webpage_ui import render_job_status_panel
 
 logger = logging.getLogger(__name__)

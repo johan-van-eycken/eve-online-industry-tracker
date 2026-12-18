@@ -123,3 +123,19 @@ def test_a_cut_ahead_job_rounds_its_own_batch():
     (action,) = _assigner(8 * 3600 + 5)._ahead_sub_build(sub, slots, [], _Gate(), None)
     assert action.runs == 8
     assert action.materials == {34: 23}  # not ceil(29 * 0.8) = 24
+
+    # The job's own material_reduction sizes the batch: without it the same 8 runs need 3 x 8 = 24.
+    job["material_reduction"] = 0.0
+    slots[1]["free_mfg"] = 1
+    (plain,) = _assigner(8 * 3600 + 5)._ahead_sub_build(sub, slots, [], _Gate(), None)
+    assert plain.materials == {34: 24}
+
+
+def test_an_ahead_job_that_ends_before_the_next_check_is_not_cut():
+    slots = {1: {"character_id": 1, "character_name": "Knight", "free_mfg": 1, "free_research": 0, "total_active_jobs": 0}}
+    budget = SimpleNamespace(charged=[], charge=lambda amount: budget.charged.append(amount) or True)
+    (action,) = _assigner(24 * 3600)._ahead_sub_build(_ahead_sub(), slots, [], _Gate(), budget)
+    assert (action.runs, action.quantity) == (10, 100)
+    assert action.materials == {34: 20}
+    assert "cut from" not in action.notes
+    assert budget.charged == [20.0 + 10.0]

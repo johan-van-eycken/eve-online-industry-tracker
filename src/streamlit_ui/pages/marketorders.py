@@ -14,7 +14,6 @@ from streamlit_ui.api.market_orders import (
     refresh_corp_market_orders,
     fetch_corp_market_orders_enriched,
 )
-from streamlit_ui.api.client import api_get
 from streamlit_ui.api.realized_profit import fetch_realized_profit
 from streamlit_ui.components.batch_errors import show_batch_errors, show_errors
 from streamlit_ui.components.webpage_ui import AgGridRuntime, aggrid_height, require_aggrid
@@ -611,11 +610,9 @@ def _render_pricing_analysis(selected_order: dict) -> None:
             source = selected_order.get("acquisition_source", "unknown")
             cost_source = selected_order.get("cost_basis_source", "asset")
 
+            source_label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.replace("_", " ").title()
             if cost_source == "asset_history":
-                base = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
-                source_label = f"{base} (from history)"
-            else:
-                source_label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.title()
+                source_label = f"{source_label} (from history)"
             if cost_source == "ledger_fifo" and selected_order.get("cost_basis_detail"):
                 source_label = f"{source_label}, next FIFO lot: {selected_order['cost_basis_detail'].removeprefix('fifo: ')}"
 

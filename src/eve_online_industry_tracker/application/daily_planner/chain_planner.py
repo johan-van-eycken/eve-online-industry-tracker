@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
-from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr, utc_now as _now
+from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr
 from eve_online_industry_tracker.application.daily_planner import research_first
 from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting, planner_setting as _adm
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import (

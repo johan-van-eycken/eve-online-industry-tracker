@@ -3698,7 +3698,7 @@ class _BuildCharger:
         self.book_purchase(materials, commit=True)
         self.taken[id(action)] = (
             {t: v - spent.get(t, 0.0) for t, v in self.books.spent.items()},
-            {t: v - bought.get(t, 0.0) for t, v in self.books.bought.items()},
+            {t: v - bought.get(t, 0) for t, v in self.books.bought.items()},
             {t: held[t] - self._ledger.available(t) for t in materials},
         )
 

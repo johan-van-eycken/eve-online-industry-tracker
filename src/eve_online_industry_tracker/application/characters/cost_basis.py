@@ -39,6 +39,11 @@ def _models(owner_kind: OwnerKind) -> tuple[Any, Any, str]:
     return CharacterAssetsModel, CharacterAssetHistoryModel, "character_id"
 
 
+def _recorded_source(source: str | None, reference_type: str | None) -> str:
+    """The row's own source; a row without one is "manufactured" when an industry job recorded it, else "recorded"."""
+    return source or ("manufactured" if reference_type == "industry_job" else "recorded")
+
+
 def asset_costs(
     *, app_session: Any, owner_kind: OwnerKind, owner_id: int, type_ids: Iterable[int],
     location_flags: Collection[str] | None = None,
@@ -74,13 +79,13 @@ def asset_costs(
     if rest:
         rows = (
             app_session.query(history_model.type_id, history_model.acquisition_unit_cost,
-                              history_model.acquisition_source)
+                              history_model.acquisition_source, history_model.acquisition_reference_type)
             .filter(getattr(history_model, owner_col) == int(owner_id), history_model.type_id.in_(rest),
                     history_model.acquisition_unit_cost.isnot(None), history_model.acquisition_unit_cost > 0)
             .order_by(history_model.observed_at.desc(), history_model.id.desc())
         )
-        for type_id, unit_cost, source in rows:
-            out.setdefault(int(type_id), (float(unit_cost), source or "unknown", "asset_history"))
+        for type_id, unit_cost, source, reference_type in rows:
+            out.setdefault(int(type_id), (float(unit_cost), _recorded_source(source, reference_type), "asset_history"))
     return out
 
 
@@ -143,12 +148,12 @@ def related_owner_costs(
             assets_model, history_model, col = _models(kind)
             for model, date_col, label in ((assets_model, assets_model.acquisition_date, "assets"),
                                            (history_model, history_model.observed_at, "history")):
-                for owner, type_id, date, cost, source in app_session.query(
+                for owner, type_id, date, cost, source, reference_type in app_session.query(
                         getattr(model, col), model.type_id, date_col, model.acquisition_unit_cost,
-                        model.acquisition_source).filter(
+                        model.acquisition_source, model.acquisition_reference_type).filter(
                         getattr(model, col).in_(ids[kind]), model.type_id.in_(types),
                         model.acquisition_unit_cost > 0):
-                    yield kind, owner, type_id, date, cost, source or "unknown", label
+                    yield kind, owner, type_id, date, cost, _recorded_source(source, reference_type), label
 
     out = pick(ledger_lots())
     rest = wanted - set(out)
