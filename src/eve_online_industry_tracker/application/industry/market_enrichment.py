@@ -30,6 +30,7 @@ from eve_online_industry_tracker.infrastructure.models import (
 from eve_online_industry_tracker.application.market_analysis.market_history_service import (
     MarketHistoryService,
 )
+from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value
 from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.industry import overview_row as orow
@@ -1349,13 +1350,8 @@ class MarketEnrichmentMixin:
         another basis and pass as exact). `type_payload` is not read."""
         pricing = adjusted_price_map.get(int(type_id)) or {}
         adjusted_price = pricing.get("adjusted_price")
-        value: float | None = None
-        if adjusted_price is not None and not isinstance(adjusted_price, bool):
-            try:
-                value = float(adjusted_price)
-            except (TypeError, ValueError):
-                value = None
-        if value is not None and math.isfinite(value):
+        value = ccp_value(pricing, "eiv")
+        if value is not None:
             return value, "esi_adjusted_price"
         reason = (
             f"type_id={type_id} has no ESI adjusted price: its estimated item value is unknown"
@@ -1372,16 +1368,15 @@ class MarketEnrichmentMixin:
         cls, *, type_id: int, type_payload: dict[str, Any] | None, adjusted_price_map: dict[int, dict[str, Any]],
     ) -> tuple[float | None, str | None]:
         """A labelled reference value for an item (not an EIV): the ESI
-        adjusted, else average, else the SDE base price, with its source."""
+        average, else adjusted, else the SDE base price, with its source."""
         pricing = adjusted_price_map.get(int(type_id)) or {}
-        for value, source in (
-            (pricing.get("adjusted_price"), "esi_adjusted_price"),
-            (pricing.get("average_price"), "esi_average_price"),
-            ((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None, "sde_base_price"),
-        ):
-            number = cls._as_float(value)
-            if number is not None:
-                return number, source
+        value = ccp_value(pricing, "valuation")
+        if value is not None:
+            from_average = ccp_value({"average_price": pricing.get("average_price")}, "valuation") is not None
+            return value, "esi_average_price" if from_average else "esi_adjusted_price"
+        number = cls._as_float((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None)
+        if number is not None:
+            return number, "sde_base_price"
         return None, None
 
     @classmethod

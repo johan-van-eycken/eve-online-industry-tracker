@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from sqlalchemy import desc, func, or_
 
+from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value_map
 from eve_online_industry_tracker.application.industry.invention_model import (
     NO_DECRYPTOR,
     DecryptorOption,
@@ -125,20 +126,7 @@ def _coalesce_int(payload: dict[str, Any], *keys: str) -> Optional[int]:
 
 
 def build_market_price_map(rows: Iterable[dict[str, Any]] | None) -> dict[int, float]:
-    price_map: dict[int, float] = {}
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        type_id = _safe_int(row.get("type_id"))
-        if not type_id:
-            continue
-        average_price = _safe_float(row.get("average_price"))
-        adjusted_price = _safe_float(row.get("adjusted_price"))
-        candidates = [price for price in [average_price, adjusted_price] if price is not None and price > 0]
-        if not candidates:
-            continue
-        price_map[int(type_id)] = float(min(candidates))
-    return price_map
+    return ccp_value_map(rows, "valuation")
 
 
 def _output_quantity_per_run_for_job(*, sde_session: Any, blueprint_type_id: int, product_type_id: int) -> Optional[int]:
@@ -1912,7 +1900,7 @@ def build_fifo_remaining_lots_by_type(
       quantity has unknown cost basis).
     """
 
-    market_price_map = market_price_map_direct if market_price_map_direct else _build_price_map(market_prices)
+    market_price_map = market_price_map_direct if market_price_map_direct else ccp_value_map(market_prices, "valuation")
 
     tx_by_type: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for tx in wallet_transactions or []:
@@ -2166,41 +2154,6 @@ def fifo_allocate_cost_breakdown(
     }
 
 
-def _build_price_map(market_prices: list[dict[str, Any]] | None) -> dict[int, float]:
-    """Map type_id -> price using ESI /markets/prices/ payload.
-
-    Prefers average_price, falls back to adjusted_price.
-    """
-    out: dict[int, float] = {}
-    if not market_prices:
-        return out
-    for row in market_prices:
-        if not isinstance(row, dict):
-            continue
-        raw_type_id = row.get("type_id")
-        if raw_type_id is None:
-            continue
-        try:
-            type_id = int(raw_type_id)
-        except (TypeError, ValueError):
-            continue
-        if type_id <= 0:
-            continue
-        price = row.get("average_price")
-        if price is None:
-            price = row.get("adjusted_price")
-        if price is None:
-            continue
-        try:
-            price_f = float(price)
-        except (TypeError, ValueError):
-            continue
-        if price_f <= 0:
-            continue
-        out[type_id] = price_f
-    return out
-
-
 def _safe_float(x: Any) -> Optional[float]:
     try:
         if x is None:
@@ -2281,7 +2234,7 @@ def build_cost_map_for_assets(
     if not type_ids:
         return {}
 
-    market_price_map = _build_price_map(market_prices)
+    market_price_map = ccp_value_map(market_prices, "valuation")
 
     # Pull wallet transactions (buy + sell), newest first.
     tx_rows = (

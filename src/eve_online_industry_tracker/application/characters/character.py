@@ -1584,11 +1584,17 @@ class Character:
             faction_ids = set(t.factionID for t in type_data_map.values() if hasattr(t, "factionID") and t.factionID is not None)
             faction_data_map = {f.id: f for f in self._db_sde.session.query(Factions).filter(Factions.id.in_(faction_ids)).all()}
             blueprint_data_map = {bp["item_id"]: bp for bp in blueprints}
+            # First row per type wins, as the per-asset scan did; raw values, 0.0 when absent.
+            adjusted_by_type: dict[Any, Any] = {}
+            average_by_type: dict[Any, Any] = {}
+            for item in market_prices:
+                adjusted_by_type.setdefault(item.get("type_id"), item.get("adjusted_price", 0.0))
+                average_by_type.setdefault(item.get("type_id"), item.get("average_price", 0.0))
             for asset in assets:
                 type_id = asset.get("type_id")
                 type_data = type_data_map.get(type_id)
-                type_adjusted_price = next((item.get("adjusted_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
-                type_average_price = next((item.get("average_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
+                type_adjusted_price = adjusted_by_type.get(type_id, 0.0)
+                type_average_price = average_by_type.get(type_id, 0.0)
                 group_data = group_data_map.get(type_data.groupID) if type_data else None
                 category_data = category_data_map.get(group_data.categoryID) if group_data else None
                 race_data = race_data_map.get(type_data.raceID) if type_data and hasattr(type_data, "raceID") else None

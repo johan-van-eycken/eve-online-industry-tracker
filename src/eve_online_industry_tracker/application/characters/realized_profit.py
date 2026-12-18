@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy import or_
 
 from eve_online_industry_tracker.application import market_fees
+from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value_map
 from eve_online_industry_tracker.application.characters.asset_provenance import (
     ASSET_SOURCE_INDUSTRY_BUILD,
     ASSET_SOURCE_MARKET_BUY,
@@ -1165,13 +1166,7 @@ class _BaseRealizedProfitLedgerService:
                 }
             )
 
-        market_price_map = {
-            int(row.get("type_id")): float(row.get("average_price") or row.get("adjusted_price"))
-            for row in self._market_prices
-            if isinstance(row, dict)
-            and _safe_int(row.get("type_id")) is not None
-            and _safe_float(row.get("average_price") or row.get("adjusted_price")) is not None
-        }
+        market_price_map = ccp_value_map(self._market_prices, "valuation")
         for job in industry_jobs:
             lot = completed_job_output_lot(job, sde_session=self._sde_session, market_price_map=market_price_map)
             if lot is None:

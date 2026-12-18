@@ -6,6 +6,8 @@ import time
 from typing import Any
 
 from eve_online_industry_tracker.application.errors import ServiceError
+from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value_map
+from eve_online_industry_tracker.application.market_pricing.order_values import readable_number
 from eve_online_industry_tracker.infrastructure.esi_service import ESIService
 
 from eve_online_industry_tracker.infrastructure.static_data.facility_repo import (
@@ -159,30 +161,15 @@ def _adjusted_prices(esi_service: ESIService, type_ids: list[int]) -> dict[int, 
     IndustryService._get_adjusted_market_price_map). A type without an
     adjusted price is left out (no average or base price stands in)."""
     wanted = {int(t) for t in type_ids}
-    out: dict[int, float] = {}
-    unreadable: list[int] = []
-    for row in esi_service.get_market_prices() or []:
-        if not isinstance(row, dict) or row.get("adjusted_price") is None:
-            continue
-        try:
-            type_id = int(row.get("type_id"))
-        except (TypeError, ValueError):
-            continue
-        if type_id not in wanted:
-            continue
-        raw = row["adjusted_price"]
-        try:
-            price = None if isinstance(raw, bool) else float(raw)
-        except (TypeError, ValueError):
-            price = None
-        if price is None or not math.isfinite(price):
-            # Left out: the fee is then unknown, with its reason (_reprocessing_fee).
-            unreadable.append(type_id)
-            continue
-        out[type_id] = price
+    rows = esi_service.get_market_prices() or []
+    prices = ccp_value_map(rows, "eiv")
+    out = {type_id: price for type_id, price in prices.items() if type_id in wanted}
+    unreadable = sorted({int(r["type_id"]) for r in rows if isinstance(r, dict) and r.get("adjusted_price") is not None
+                         and readable_number(r.get("type_id")) in wanted and int(r["type_id"]) not in out})
     if unreadable:
-        logging.warning("Reprocessing fee: ESI adjusted_price of type(s) %s is not a number; left out, the fee "
-                        "is unknown", sorted(unreadable))
+        # Left out: the fee is then unknown, with its reason (_reprocessing_fee).
+        logging.warning("Reprocessing fee: ESI adjusted_price of type(s) %s is not a positive number; left out, "
+                        "the fee is unknown", unreadable)
     return out
 
 
