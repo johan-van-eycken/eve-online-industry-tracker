@@ -989,7 +989,8 @@ class _BaseRealizedProfitLedgerService:
         """The owner's open lots minus the pilot residuals (held_by_character_id) that pilot
         still holds: per pilot and type, its newest residual units up to its current on-hand
         quantity are its own, its own replay prices them. Residual units beyond what the pilot
-        holds left it by a route no stamp recorded and stay in the walk. One asset query."""
+        holds left it by a route no stamp recorded and stay in the walk. A pilot also holds the
+        units left on its own (non-corp) open sell orders. One asset and one order query."""
         pilots = {int(lot.held_by_character_id) for lots in lots_by_type.values() for lot in lots
                   if lot.held_by_character_id is not None}
         if not pilots:
@@ -1002,6 +1003,16 @@ class _BaseRealizedProfitLedgerService:
             ).filter(CharacterAssetsModel.character_id.in_(pilots), CharacterAssetsModel.quantity > 0)
             .group_by(CharacterAssetsModel.character_id, CharacterAssetsModel.type_id)
         }
+        for character_id, type_id, quantity in self._app_session.query(
+                CharacterMarketOrdersModel.character_id, CharacterMarketOrdersModel.type_id,
+                func.sum(CharacterMarketOrdersModel.volume_remain),
+        ).filter(CharacterMarketOrdersModel.character_id.in_(pilots),
+                 CharacterMarketOrdersModel.is_corporation.isnot(True),
+                 CharacterMarketOrdersModel.is_buy_order.isnot(True),
+                 CharacterMarketOrdersModel.volume_remain > 0,
+                 ).group_by(CharacterMarketOrdersModel.character_id, CharacterMarketOrdersModel.type_id):
+            key = (int(character_id), int(type_id))
+            held[key] = held.get(key, 0) + int(quantity or 0)
         out: dict[int, list[FifoLot]] = {}
         for type_id, lots in lots_by_type.items():
             kept: list[FifoLot] = []

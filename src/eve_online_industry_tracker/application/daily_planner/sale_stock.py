@@ -64,10 +64,27 @@ def sale_stock(
 ) -> list[StockLine]:
     """Newest first. units_per_run(product_type_id) is the SDE fallback for a job without output_quantity;
     without it such a job is skipped (logged). Stock in the containers costs the cost_basis chain, fifo(owner
-    kind, owner id) its ledger step (next_fifo_unit_costs); without fifo the chain starts at the assets."""
+    kind, owner id) its ledger step (next_fifo_unit_costs); without fifo the chain starts at the assets.
+    One chain lookup per (owner, type)."""
     # The planner's utc_now() is naive UTC; every stamp below is parsed aware.
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     lines: list[StockLine] = []
+    costs: dict[tuple[str, int, int], tuple[float | None, str]] = {}
+
+    def chain_cost(kind: str, owner_id: int, type_id: int) -> tuple[float | None, str]:
+        if (kind, owner_id, type_id) not in costs:
+            cost, acquisition, step, detail = cost_basis(
+                app_session=app_session, owner_kind=kind, owner_id=owner_id, type_id=type_id,
+                fifo=fifo(kind, owner_id) if fifo is not None else {})
+            if cost is None:
+                why = detail if fifo is not None else "no asset, asset history or related-owner cost"
+                source = f"unknown: no cost basis ({why})"
+            else:
+                source = (f"related_owner: {detail}" if step == "related_owner"
+                          else step if step == "ledger_fifo" else acquisition or step)
+            costs[(kind, owner_id, type_id)] = (cost, source)
+        return costs[(kind, owner_id, type_id)]
+
     for kind, owner_col, assets, history, jobs in _OWNERS:
         owner_of = lambda model, col=owner_col: getattr(model, col)  # noqa: E731
         container_ids = {
@@ -85,12 +102,7 @@ def sale_stock(
             if row.acquisition_reference_type == "industry_job" and row.acquisition_reference_id is not None:
                 seen_jobs.add(int(row.acquisition_reference_id))
             owner_id = getattr(row, owner_col)
-            cost, acquisition, step, detail = cost_basis(
-                app_session=app_session, owner_kind=kind, owner_id=owner_id, type_id=row.type_id,
-                fifo=fifo(kind, owner_id) if fifo is not None else {})
-            source = (f"unknown: no cost basis ({detail})" if cost is None
-                      else f"related_owner: {detail}" if step == "related_owner"
-                      else step if step == "ledger_fifo" else acquisition or step)
+            cost, source = chain_cost(kind, int(owner_id), int(row.type_id))
             lines.append(StockLine(row.type_id, row.type_name, kind, owner_id, int(row.quantity),
                                    cost, source, _parse(row.acquisition_date), IN_MARKET))
 

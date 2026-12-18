@@ -48,17 +48,20 @@ class OwnedAssetsMixin:
 
     @classmethod
     def _owned_take_unit_price(
-        cls, owned_costs: dict[int, float], type_id: int, buy_unit_price: float | None,
-    ) -> tuple[float | None, bool]:
-        """(unit price of owned stock taken, part of it has no cost): the costed share at its
-        cost, the share without one (OwnedUnitCosts.known_share) at the buy price."""
+        cls, owned_costs: dict[int, float], type_id: int, buy_unit_price: float | None, buy_price_source: Any,
+    ) -> tuple[float | None, Any, bool]:
+        """(unit price of owned stock taken, its price source, part of it has no cost): the costed
+        share at its cost, the share without one (OwnedUnitCosts.known_share) at the buy price.
+        A partly costed take is "owned_partial_cost", an estimate, not "owned_asset_item_value"."""
         cost = cls._as_float(owned_costs.get(type_id))
         if cost is None:
-            return buy_unit_price, True
+            return buy_unit_price, buy_price_source, True
         share = getattr(owned_costs, "known_share", {}).get(type_id, 1.0)
-        if share >= 1.0 or buy_unit_price is None:
-            return cost, share < 1.0
-        return share * cost + (1.0 - share) * float(buy_unit_price), True
+        if share >= 1.0:
+            return cost, "owned_asset_item_value", False
+        if buy_unit_price is None:
+            return cost, "owned_partial_cost", True
+        return share * cost + (1.0 - share) * float(buy_unit_price), "owned_partial_cost", True
 
     @staticmethod
     def _optional_int(mapping: Any, key: str) -> int | None:
@@ -725,6 +728,7 @@ class OwnedAssetsMixin:
                         unpriced[type_id] = quantity - priced
                 if not unpriced:
                     continue
+                # The hangar flags filter the corp's current assets only, not its asset history.
                 owner_costs: dict[int, tuple] = asset_costs(
                     app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=unpriced,
                     location_flags=corporation_hangar_flags if owner_kind == "corporation" else None)

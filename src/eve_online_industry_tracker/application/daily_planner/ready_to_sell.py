@@ -12,7 +12,7 @@ from eve_online_industry_tracker.application.daily_planner.buy_exit import (
     BuyBookLedger, planner_margin_ok,
 )
 from eve_online_industry_tracker.application.daily_planner.sale_stock import (
-    IN_MARKET, StockLine, container_names, sale_stock,
+    StockLine, container_names, sale_stock,
 )
 from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import min_target_margin
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
@@ -72,7 +72,7 @@ def ready_to_sell(
     names = container_names(raw_containers)
     if not names:
         return {"rows": [], "notes": ["no sale-stock containers set (admin setting sale_stock_containers)"]}
-    lines = sale_stock(app_session, names, now=now)
+    lines = sale_stock(app_session, names, now=now, fifo=pricing._fifo_unit_costs)  # Market Orders' chain
     groups = _group(lines)
     type_ids = sorted({g["line"].type_id for g in groups})
     books: dict[int, list[tuple]] = {}
@@ -99,14 +99,7 @@ def ready_to_sell(
         corp_id = line.owner_id if line.owner_kind == "corporation" else None
         character_id = fallback_character_id if corp_id is not None else line.owner_id
         cost, cost_reason = None, None
-        if line.status == IN_MARKET:  # always the FIFO next lot, as Market Orders; the asset's own cost is no gate
-            if character_id is None:
-                cost_reason = "no character to look the cost basis up with"
-            else:
-                cost, _src, _kind, detail = pricing._get_cost_basis(
-                    character_id=character_id, type_id=line.type_id, corporation_id=corp_id)
-                cost_reason = None if cost else f"no cost basis ({detail})"
-        elif g["unknown"]:
+        if g["unknown"]:
             cost_reason = g["unknown"].removeprefix("unknown: ")
         else:
             cost = g["cost_sum"] / g["units"]

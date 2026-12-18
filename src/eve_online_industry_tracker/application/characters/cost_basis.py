@@ -96,19 +96,16 @@ def related_owner_costs(
     *, app_session: Any, owner_kind: OwnerKind, owner_id: int, type_ids: Iterable[int],
 ) -> dict[int, tuple[float, str, str]]:
     """{type_id: (unit cost, acquisition source, "from <owner> <buy|build|assets|history>")}: the
-    most recent recorded unit cost of the type at a related owner (the owner's corp and every
-    tracked character of it, the owner itself left out). A ledger lot source (a market buy or
-    a finished build) wins over an asset or asset-history cost. Types without one are left out."""
+    most recent recorded unit cost of the type at a related owner: every tracked owner (each
+    characters and corporations row), the owner itself left out. A ledger lot source (a market
+    buy or a finished build) wins over an asset or asset-history cost. Types without one are left out."""
     wanted = {int(type_id) for type_id in type_ids}
-    corporation_id = int(owner_id) if owner_kind == "corporation" else app_session.query(
-        CharacterModel.corporation_id).filter(CharacterModel.character_id == int(owner_id)).scalar()
-    if not wanted or not corporation_id:
+    if not wanted:
         return {}
-    names = {("character", int(c)): n for c, n in app_session.query(
-        CharacterModel.character_id, CharacterModel.character_name).filter(
-        CharacterModel.corporation_id == int(corporation_id))}
-    names[("corporation", int(corporation_id))] = app_session.query(CorporationModel.corporation_name).filter(
-        CorporationModel.corporation_id == int(corporation_id)).scalar() or f"corporation {int(corporation_id)}"
+    names: dict[tuple[str, int], str] = {
+        ("character", int(c)): n for c, n in app_session.query(CharacterModel.character_id, CharacterModel.character_name)}
+    names.update({("corporation", int(c)): n or f"corporation {int(c)}" for c, n in app_session.query(
+        CorporationModel.corporation_id, CorporationModel.corporation_name)})
     names.pop((owner_kind, int(owner_id)), None)
     ids = {kind: [i for k, i in names if k == kind] for kind in ("character", "corporation")}
     if not names:

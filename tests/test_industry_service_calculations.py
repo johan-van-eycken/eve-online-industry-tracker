@@ -1340,6 +1340,18 @@ def test_a_component_with_an_owned_blueprint_is_still_built(monkeypatch, owned) 
     assert child["invention_materials"] == []
 
 
+def test_a_sub_builds_owned_input_without_cost_counts_as_estimated(monkeypatch) -> None:
+    row = _invention_overview(
+        monkeypatch, blueprint_rows=_parent_with_cheap_component_rows(), prices={34: 5.0, 6200: 1000.0},
+        owned_assets=([], [_component_bp()], {}, {}, {}), owned_item_inventory=({34: 10}, {}),
+    )[7200]
+    # The sub-build takes the 10 owned Tritanium (no cost: priced at the buy price); the parent buys its 5.
+    tritanium = row["manufacturing_job"]["procurement_materials"]["34"]
+
+    assert (tritanium["take_quantity"], tritanium["buy_quantity"]) == (10, 5)
+    assert tritanium["uses_unknown_owned_cost_basis"] is True and tritanium["owned_cost_basis_known"] is False
+
+
 def test_owned_datacores_are_valued_once_across_a_rows_inventions(monkeypatch) -> None:
     # Parent 9100 (invented) and its component 5002 (invented) each need 4
     # amortized datacores over 10 runs; 5 are owned at 60, the market is 100.

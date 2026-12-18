@@ -60,8 +60,8 @@ def test_a_corp_order_uses_corp_assets_not_character_jobs(session_provider):
 
 
 def test_a_related_owner_cost_comes_before_unknown(session_provider):
-    """The owner has no cost of its own: the latest recorded cost at its corp or the corp's other
-    tracked pilots, a ledger source (buy or build) over an asset or history cost."""
+    """The owner has no cost of its own: the latest recorded cost at any other tracked owner (corp
+    or pilot), a ledger source (buy or build) over an asset or history cost."""
     s = session_provider.app_session()
     s.add_all([
         CharacterModel(character_id=CHAR, character_name="Baron", corporation_id=CORP),
@@ -73,7 +73,7 @@ def test_a_related_owner_cost_comes_before_unknown(session_provider):
                                    completed_date="2026-11-01T00:00:00Z"),
         CorporationAssetHistoryModel(corporation_id=CORP, item_id=1, observed_at="2026-12-01", type_id=TYPE,
                                      acquisition_unit_cost=500.0, acquisition_source="bought"),
-        CharacterAssetHistoryModel(character_id=CHAR + 2, item_id=2, observed_at="2026-12-05", type_id=TYPE,
+        CharacterAssetHistoryModel(character_id=CHAR + 2, item_id=2, observed_at="2026-12-05", type_id=TYPE + 1,
                                    acquisition_unit_cost=7.0),
     ])
     s.commit()
@@ -83,8 +83,11 @@ def test_a_related_owner_cost_comes_before_unknown(session_provider):
     # The corp's own history answers before any related owner.
     assert cost_basis(app_session=s, owner_kind="corporation", owner_id=CORP, type_id=TYPE, fifo={})[:3] == (
         500.0, "bought", "asset_history")
-    # A pilot outside the corp is no related owner.
-    assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR + 2, type_id=TYPE + 1, fifo={})[0] is None
+    # Every tracked owner is related, a pilot of another corp too.
+    assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR + 2, type_id=TYPE, fifo={}) == (
+        40.0, "manufactured", "related_owner", "from Knight build")
+    assert cost_basis(app_session=s, owner_kind="character", owner_id=CHAR, type_id=TYPE + 1, fifo={}) == (
+        7.0, "unknown", "related_owner", "from Stranger history")
 
 
 def test_an_order_without_cost_basis_is_unknown_not_its_own_price():

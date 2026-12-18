@@ -4,6 +4,8 @@ the buy price. Fake ids and values throughout."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
+
+from eve_online_industry_tracker.application.characters import cost_basis as cost_basis_module
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,7 @@ from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_
 from eve_online_industry_tracker.db_models import (
     CharacterAssetHistoryModel,
     CharacterAssetsModel,
+    CharacterIndustryJobsModel,
     CharacterModel,
     CharacterWalletTransactionsModel,
     CorporationAssetHistoryModel,
@@ -22,6 +25,7 @@ from eve_online_industry_tracker.db_models import (
     CorporationIndustryJobsModel,
     CorporationModel,
 )
+from eve_online_industry_tracker.infrastructure.models import CharacterMarketOrdersModel
 from test_industry_service_history_fallback import _build_service
 
 PILOT, CORP, RIG, MODULE, OTHER = 1, 10, 31_000, 12_200, 12_201
@@ -123,9 +127,11 @@ def test_partly_known_stock_prices_only_the_unknown_part_at_buy_price(session_pr
     assert line["sourcing_strategy"] == "take"
     assert line["unit_price"] == pytest.approx((10 * 100.0 + 5 * 160.0) / 15)
     assert line["uses_unknown_owned_cost_basis"] is True
+    # Partly costed is an estimate: not a known owned cost, nor the certain owned_asset_item_value.
+    assert line["owned_cost_basis_known"] is False and line["price_source"] == "owned_partial_cost"
 
 
-def test_bundled_asset_costs_equal_the_per_type_lookup(session_provider) -> None:
+def test_bundled_asset_costs_match_the_recorded_fixture_costs(session_provider) -> None:
     from eve_online_industry_tracker.application.characters.cost_basis import asset_costs
 
     types = [MODULE, OTHER, RIG, RIG + 1]
@@ -149,9 +155,11 @@ def test_bundled_asset_costs_equal_the_per_type_lookup(session_provider) -> None
     per_type = {t: asset_cost(app_session=app_session, owner_kind="corporation", owner_id=CORP, type_id=t)
                 for t in types}
 
-    assert {t: bundled.get(t, (None, None, None)) for t in types} == per_type
-    assert per_type == {MODULE: (175.0, "manufactured", "asset"), OTHER: (90.0, "manufactured", "asset_history"),
-                        RIG: (70.0, "unknown", "asset_history"), RIG + 1: (None, None, None)}
+    # Hand-computed: MODULE (10 x 100 + 30 x 200) / 40, OTHER its latest history row, RIG its only
+    # history row (no source), RIG + 1 only another corp's history.
+    assert bundled == {MODULE: (175.0, "manufactured", "asset"), OTHER: (90.0, "manufactured", "asset_history"),
+                       RIG: (70.0, "unknown", "asset_history")}
+    assert per_type == {**bundled, RIG + 1: (None, None, None)}
 
 
 def test_sale_stock_uses_the_cost_basis_chain(app_engine) -> None:
@@ -180,3 +188,69 @@ def test_sale_stock_uses_the_cost_basis_chain(app_engine) -> None:
     assert by_type[MODULE] == (120.0, "ledger_fifo")
     assert by_type[RIG] == (55.0, "related_owner: from Knight history")
     assert by_type[OTHER][0] is None and by_type[OTHER][1].startswith("unknown: no cost basis")
+
+
+def test_a_pilot_in_an_untracked_corp_takes_the_cost_of_any_tracked_owner(session_provider) -> None:
+    """Baron's corp is not tracked: the corp-built rigs fitted on him and Knight's builds in his cargo
+    still take their recorded cost."""
+    baron = 2
+    app_session = session_provider.app_session()
+    app_session.add(CharacterModel(character_id=baron, character_name="Baron", corporation_id=CORP + 50))
+    app_session.commit()
+    app_session.close()
+    _seed(session_provider,
+          _asset(CharacterAssetsModel, {"character_id": baron}, 1001, RIG, 3),
+          _asset(CharacterAssetsModel, {"character_id": baron}, 1002, MODULE, 5),
+          _corp_job(7, RIG, 10, 4_000_000.0, "2026-11-01T00:00:00Z"),
+          CharacterIndustryJobsModel(character_id=PILOT, job_id=8, status="delivered", activity_id=1,
+                                     product_type_id=MODULE, output_quantity=5, unit_build_cost=900.0,
+                                     completed_date="2026-11-02T00:00:00Z"))
+    chars = [{"character_id": baron, "character_name": "Baron", "corporation_id": CORP + 50}]
+    service = _build_service(sessions=session_provider, characters=chars, corporations=[])
+    _, costs = service._get_owned_item_inventory(owned_blueprints_scope=f"character:{baron}")
+
+    assert (costs[RIG], costs[MODULE]) == (pytest.approx(4_000_000.0), pytest.approx(900.0))
+    app_session = session_provider.app_session()
+    assert cost_basis(app_session=app_session, owner_kind="character", owner_id=baron, type_id=MODULE,
+                      fifo={})[2:] == ("related_owner", "from Knight build")
+
+
+def test_units_on_a_pilots_own_sell_order_are_still_its_own(session_provider) -> None:
+    """The pilot's residual sits on its personal sell order, not in its assets: no corp lot."""
+    _seed(session_provider,
+          _pilot_buy(1, "2026-11-01T00:00:00Z", MODULE, 10, 1_000_000.0),
+          CharacterMarketOrdersModel(character_id=PILOT, order_id=1, type_id=MODULE, is_corporation=False,
+                                     is_buy_order=False, price=2_000_000.0, volume_total=10, volume_remain=10),
+          _corp_job(675169231, MODULE, 40, 13_540_000.0, "2026-11-14T00:00:00Z"))
+
+    pricing = PricingSuggestionService(state=SimpleNamespace(), sessions=session_provider)
+
+    assert pricing._get_cost_basis(character_id=PILOT, type_id=MODULE, corporation_id=CORP)[0] == 13_540_000.0
+
+
+def test_sale_stock_looks_each_owner_type_up_once(app_engine, monkeypatch) -> None:
+    from sqlalchemy.orm import sessionmaker
+    session = sessionmaker(bind=app_engine, future=True)()
+    session.add_all([
+        CorporationAssetsModel(corporation_id=CORP, item_id=5000, type_id=17366, location_id=1, quantity=1,
+                               is_container=True, container_name="Market", is_singleton=True,
+                               is_blueprint_copy=False),
+        *[CorporationAssetsModel(corporation_id=CORP, item_id=item_id, type_id=MODULE, type_category_id=7,
+                                 location_id=5000, quantity=2, is_singleton=False, is_blueprint_copy=False,
+                                 is_container=False) for item_id in (1, 2, 3)],
+    ])
+    session.commit()
+    calls: list[tuple] = []
+    real = cost_basis_module.cost_basis
+
+    def counted(**kwargs):
+        calls.append((kwargs["owner_kind"], kwargs["owner_id"], kwargs["type_id"]))
+        return real(**kwargs)
+
+    import eve_online_industry_tracker.application.daily_planner.sale_stock as sale_stock_module
+    monkeypatch.setattr(sale_stock_module, "cost_basis", counted)
+
+    lines = sale_stock(session, ["Market"], now=datetime(2026, 12, 10, tzinfo=timezone.utc))
+
+    assert len(lines) == 3 and calls == [("corporation", CORP, MODULE)]
+    assert "fifo" not in lines[0].cost_source.lower()  # no ledger was consulted
