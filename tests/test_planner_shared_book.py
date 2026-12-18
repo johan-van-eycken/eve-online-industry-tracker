@@ -261,3 +261,21 @@ def test_a_failed_bpc_claim_on_the_ahead_path_takes_nothing():
     ahead.overview_row["sub_job_batches"][0]["blueprint_item_id"] = 7
     plan = _plan([_parent("A", mat={35: 1})], books={34: BOOK, 35: BOOK}, ahead=ahead, claim=lambda sub, item: False)
     assert 34 not in plan.ledger.bought and plan.wallet_spent == pytest.approx(10.0)
+
+
+def test_a_charge_for_a_type_without_a_line_gets_its_own_line():
+    # The wallet paid for 5 of type 35 that no job line lists: Capital Reserved must still hold it.
+    ledger = MaterialBookLedger({**BOOKS, 35: SellBook(((7.0, 50),), None, None, None)})
+    ledger.take(34, 60)
+    ledger.take(35, 5)
+    lines = _shopping([_job("A", 60)], ledger)
+    assert sorted((line.type_id, line.quantity, line.estimated_total) for line in lines) == pytest.approx(
+        [(34, 60, 600.0), (35, 5, 35.0)])
+    assert sum(line.estimated_total for line in lines) == pytest.approx(sum(ledger.spent.values()))
+
+
+def test_extra_units_past_an_emptied_book_cost_its_last_ask():
+    ledger = MaterialBookLedger({34: SellBook(((10.0, 100),), None, None, None)})
+    ledger.take(34, 100)
+    (line,) = _shopping([_job("A", 120)], ledger)
+    assert line.estimated_total == pytest.approx(100 * 10 + 20 * 10)

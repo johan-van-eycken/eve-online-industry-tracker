@@ -281,7 +281,7 @@ class MarketHistoryService:
                 pass
 
     def get_recent_trade_price(
-        self, *, type_id: int, region_id: int = JITA_REGION_ID, trading_days: int = 5, max_age_days: int = 30,
+        self, *, type_id: int, region_id: int = JITA_REGION_ID, trading_days: int, max_age_days: int = 30,
     ) -> float | None:
         return self.recent_trade_prices(
             [type_id], region_id=region_id, trading_days=trading_days, max_age_days=max_age_days,

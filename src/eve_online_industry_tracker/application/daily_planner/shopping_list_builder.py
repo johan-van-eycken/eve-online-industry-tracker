@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from eve_online_industry_tracker.application.daily_planner.chain_planner import (
     build_invention_source_index,
@@ -144,7 +144,7 @@ class ShoppingListBuilder:
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
                 shopping.append(_line(mat_type_id, mat_name, net_required, "invention_input"))
 
-        return _price_lines(_merge_lines(shopping), material_books, ledger)
+        return _price_lines(_merge_lines(shopping), material_books, ledger, lambda t: meta_resolver.type_name(t))
 
     @staticmethod
     def _get_materials_and_output_for_action(
@@ -395,6 +395,7 @@ def _line(type_id: int, type_name: str, quantity: int, category: str) -> Shoppin
 
 def _price_lines(
     lines: list[ShoppingItem], books: Mapping[int, SellBook], ledger: MaterialBookLedger | None,
+    type_name: Callable[[int], str] = str,
 ) -> list[ShoppingItem]:
     """Cost each line, in place. A material the ledger bought costs its spend,
     split over its lines by quantity, so the lines sum to what the wallet was
@@ -402,7 +403,8 @@ def _price_lines(
     in it). Lines that buy more than the charge did WARN; their extra units
     cost the ledger's next levels. Otherwise each line walks the untouched
     book. Without a price the line keeps its quantity and an unknown (None)
-    cost: dropping it under-bought the material and made Capital Reserved look exact."""
+    cost: dropping it under-bought the material and made Capital Reserved look exact.
+    A type the ledger bought that no line lists gets its own line at its spend."""
     quantity: dict[int, int] = {}
     for line in lines:
         quantity[line.type_id] = quantity.get(line.type_id, 0) + line.quantity
@@ -423,6 +425,13 @@ def _price_lines(
         elif total < bought - 1e-6:
             logger.info("ShoppingListBuilder: material type_id=%s: the wallet charge bought %s for lines of %s "
                         "(a rounding buffer); the lines carry its whole cost", type_id, f"{bought:g}", total)
+    for type_id, bought in (ledger.bought.items() if ledger is not None else ()):
+        if bought > 1e-6 and type_id not in quantity:
+            logger.warning("ShoppingListBuilder: material type_id=%s: the wallet charge bought %s that no line "
+                           "lists; it gets its own line", type_id, f"{bought:g}")
+            lines.append(_line(type_id, type_name(type_id) or str(type_id), math.ceil(bought - 1e-6), "current_job"))
+            quantity[type_id] = lines[-1].quantity
+            charged[type_id] = ledger.spent[type_id]
     for line in lines:
         if line.type_id in charged:
             total = charged[line.type_id]

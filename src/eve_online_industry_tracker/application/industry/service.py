@@ -1129,6 +1129,21 @@ class IndustryService(
             "missing_blueprint_copy_runs": missing_blueprint_copy_runs,
         }
 
+    def _uncovered_buy_quote(
+        self, material: dict[str, Any], type_id: int, quantity: int, remaining_quantity: int,
+        whole_quote: tuple[float | None, str | None, str | None],
+        sell_price_map: dict[int, dict[str, Any]] | None, adjusted_market_price_map: dict[int, dict[str, Any]],
+    ) -> tuple[float | None, str | None, str | None]:
+        """(unit price, source, note) of the `quantity` bought beside a part build: the book walk
+        for those units, as for a top-level material; `whole_quote` when they are the whole remainder."""
+        if quantity <= 0 or quantity == remaining_quantity:
+            return whole_quote
+        notes: list[str] = []
+        unit_price, source = self._resolve_preferred_unit_value(
+            type_id=type_id, type_payload=material, sell_price_map=sell_price_map,
+            adjusted_price_map=adjusted_market_price_map, quantity=quantity, notes=notes)
+        return unit_price, source, notes[0] if notes else None
+
     def _source_chain_material(
         self,
         *,
@@ -1261,9 +1276,15 @@ class IndustryService(
             )
             uncovered_child_quantity = max(0, remaining_child_quantity - planned_child_quantity)
             build_total_cost = self._build_total_cost_or_none(child_plan)
+            whole_buy_total_cost = float(buy_unit_price) * float(remaining_child_quantity) if buy_unit_price is not None else None
+            uncovered_unit_price, uncovered_price_source, uncovered_price_note = self._uncovered_buy_quote(
+                material, child_type_id, uncovered_child_quantity, remaining_child_quantity,
+                (buy_unit_price, buy_price_source, buy_price_note), sell_price_map, adjusted_market_price_map)
+            # Building replaces the deepest asks of the whole remainder: its cost minus that of the rest.
             buy_total_cost = (
-                float(buy_unit_price) * float(planned_child_quantity)
-                if buy_unit_price is not None and planned_child_quantity > 0
+                whole_buy_total_cost - float(uncovered_unit_price or 0.0) * float(uncovered_child_quantity)
+                if whole_buy_total_cost is not None and planned_child_quantity > 0
+                and (uncovered_unit_price is not None or uncovered_child_quantity == 0)
                 else None
             )
             choose_build = (
@@ -1316,17 +1337,17 @@ class IndustryService(
                 )
                 if uncovered_child_quantity > 0:
                     uncovered_buy_total_cost = (
-                        float(buy_unit_price) * float(uncovered_child_quantity)
-                        if buy_unit_price is not None and uncovered_child_quantity > 0
+                        float(uncovered_unit_price) * float(uncovered_child_quantity)
+                        if uncovered_unit_price is not None
                         else None
                     )
                     out["leaf_materials"].append(
                         {
                             **dict(material),
                             "quantity": uncovered_child_quantity,
-                            "unit_price": buy_unit_price,
-                            "price_source": buy_price_source,
-                            "price_note": buy_price_note,
+                            "unit_price": uncovered_unit_price,
+                            "price_source": uncovered_price_source,
+                            "price_note": uncovered_price_note,
                             "line_total": uncovered_buy_total_cost,
                         }
                     )
@@ -1347,8 +1368,8 @@ class IndustryService(
                             total_job_cost=None,
                             material_cost=uncovered_buy_total_cost,
                             total_cost=uncovered_buy_total_cost,
-                            unit_price=buy_unit_price,
-                            price_source=buy_price_source,
+                            unit_price=uncovered_unit_price,
+                            price_source=uncovered_price_source,
                             children=[],
                         )
                     )
@@ -1360,7 +1381,7 @@ class IndustryService(
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
                         "price_note": buy_price_note,
-                        "line_total": buy_total_cost,
+                        "line_total": whole_buy_total_cost,
                     }
                 )
                 out["material_nodes"].append(
@@ -1379,8 +1400,8 @@ class IndustryService(
                         duration_seconds=None,
                         job_cost=None,
                         total_job_cost=None,
-                        material_cost=buy_total_cost,
-                        total_cost=buy_total_cost,
+                        material_cost=whole_buy_total_cost,
+                        total_cost=whole_buy_total_cost,
                         unit_price=buy_unit_price,
                         price_source=buy_price_source,
                         children=[],
@@ -2411,9 +2432,15 @@ class IndustryService(
             )
             uncovered_child_quantity = max(0, remaining_material_quantity - planned_child_quantity)
             build_total_cost = self._build_total_cost_or_none(child_plan)
+            whole_buy_total_cost = float(buy_unit_price) * float(remaining_material_quantity) if buy_unit_price is not None else None
+            uncovered_unit_price, uncovered_price_source, uncovered_price_note = self._uncovered_buy_quote(
+                material, material_type_id, uncovered_child_quantity, remaining_material_quantity,
+                (buy_unit_price, buy_price_source, buy_price_note), sell_price_map, adjusted_market_price_map)
+            # Building replaces the deepest asks of the whole remainder: its cost minus that of the rest.
             buy_total_cost = (
-                float(buy_unit_price) * float(planned_child_quantity)
-                if buy_unit_price is not None and planned_child_quantity > 0
+                whole_buy_total_cost - float(uncovered_unit_price or 0.0) * float(uncovered_child_quantity)
+                if whole_buy_total_cost is not None and planned_child_quantity > 0
+                and (uncovered_unit_price is not None or uncovered_child_quantity == 0)
                 else None
             )
             choose_build = (
@@ -2460,7 +2487,8 @@ class IndustryService(
                     # purchase when it cannot build it (material_reprice).
                     "blueprint_type_id": child_plan.get("blueprint_type_id"),
                     "leaf_materials": [
-                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total")}
+                        {key: entry.get(key) for key in ("type_id", "quantity", "take_quantity", "buy_quantity", "line_total",
+                                                          "uses_unknown_owned_cost_basis")}
                         for entry in (child_plan.get("leaf_materials") or []) if isinstance(entry, dict)
                     ],
                     "invention_materials": [
@@ -2498,17 +2526,17 @@ class IndustryService(
                 )
                 if uncovered_child_quantity > 0:
                     uncovered_line_total = (
-                        float(buy_unit_price) * float(uncovered_child_quantity)
-                        if buy_unit_price is not None and uncovered_child_quantity > 0
+                        float(uncovered_unit_price) * float(uncovered_child_quantity)
+                        if uncovered_unit_price is not None
                         else None
                     )
                     procurement_materials.append(
                         {
                             **dict(material),
                             "quantity": uncovered_child_quantity,
-                            "unit_price": buy_unit_price,
-                            "price_source": buy_price_source,
-                            "price_note": buy_price_note,
+                            "unit_price": uncovered_unit_price,
+                            "price_source": uncovered_price_source,
+                            "price_note": uncovered_price_note,
                             "line_total": uncovered_line_total,
                         }
                     )
@@ -2529,8 +2557,8 @@ class IndustryService(
                             total_job_cost=None,
                             material_cost=uncovered_line_total,
                             total_cost=uncovered_line_total,
-                            unit_price=buy_unit_price,
-                            price_source=buy_price_source,
+                            unit_price=uncovered_unit_price,
+                            price_source=uncovered_price_source,
                             children=[],
                         )
                     )
@@ -2542,7 +2570,7 @@ class IndustryService(
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
                         "price_note": buy_price_note,
-                        "line_total": buy_total_cost,
+                        "line_total": whole_buy_total_cost,
                     }
                 )
                 material_nodes.append(
@@ -2561,8 +2589,8 @@ class IndustryService(
                         duration_seconds=None,
                         job_cost=None,
                         total_job_cost=None,
-                        material_cost=buy_total_cost,
-                        total_cost=buy_total_cost,
+                        material_cost=whole_buy_total_cost,
+                        total_cost=whole_buy_total_cost,
                         unit_price=buy_unit_price,
                         price_source=buy_price_source,
                         children=[],

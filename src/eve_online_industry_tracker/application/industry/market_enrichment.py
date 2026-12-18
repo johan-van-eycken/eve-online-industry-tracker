@@ -9,7 +9,6 @@ import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
-import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -96,6 +95,11 @@ def apply_profit_metrics(row: dict[str, Any]) -> None:
     row["profit_margin_fraction"] = margin_fraction
     row["isk_per_hour"] = isk_per_hour
     row["isk_per_hour_effective"] = isk_per_hour_effective
+
+
+def _is_certain_price_source(price_source: str) -> bool:
+    """A fully walked Jita 4-4 book, an owned cost or an explicit price; a book topped up at vwap or the last ask is estimated."""
+    return price_source == "jita_4_4_book" or price_source.startswith(("owned_asset_item_value", "market_", "explicit"))
 
 
 class MarketEnrichmentMixin:
@@ -1369,10 +1373,10 @@ class MarketEnrichmentMixin:
         """A labelled reference value for an item (not an EIV): the ESI
         average, else adjusted, else the SDE base price, with its source."""
         pricing = adjusted_price_map.get(int(type_id)) or {}
-        value = ccp_value(pricing, "valuation")
+        average = ccp_value({"average_price": pricing.get("average_price")}, "valuation")
+        value = average if average is not None else ccp_value(pricing, "eiv")
         if value is not None:
-            from_average = ccp_value({"average_price": pricing.get("average_price")}, "valuation") is not None
-            return value, "esi_average_price" if from_average else "esi_adjusted_price"
+            return value, "esi_average_price" if average is not None else "esi_adjusted_price"
         number = cls._as_float((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None)
         if number is not None:
             return number, "sde_base_price"
@@ -1479,9 +1483,9 @@ class MarketEnrichmentMixin:
         book = sell_pricing.get("book")
         if quantity is not None and isinstance(book, SellBook):
             quote = material_buy_price(quantity, book)
+            if quote.note and notes is not None:
+                notes.append(quote.note)
             if quote.unit_price is not None:
-                if quote.note and notes is not None:
-                    notes.append(quote.note)
                 return quote.unit_price, quote.source
         sell_unit_price = cls._as_float(sell_pricing.get("unit_price"))
         if sell_unit_price is not None and sell_unit_price > 0:
@@ -1751,12 +1755,7 @@ class MarketEnrichmentMixin:
                     material_cost += float(line_total)
                     priced_material_count += 1
                     price_source = str(material.get("price_source") or "").lower()
-                    is_certain = (
-                        price_source.startswith("owned_asset_item_value")
-                        or price_source.startswith(("market_", "jita_4_4_book"))
-                        or price_source.startswith("explicit")
-                    )
-                    if is_certain:
+                    if _is_certain_price_source(price_source):
                         certain_material_cost += float(line_total)
                     else:
                         estimated_material_cost += float(line_total)
@@ -1788,7 +1787,7 @@ class MarketEnrichmentMixin:
                         invention_material_cost += line_total
                         invention_priced_count += 1
                         price_source = str(material.get("price_source") or "").lower()
-                        if price_source.startswith(("owned_asset_item_value", "market_", "jita_4_4_book", "explicit")):
+                        if _is_certain_price_source(price_source):
                             certain_material_cost += line_total
                         else:
                             estimated_material_cost += line_total

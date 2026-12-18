@@ -750,7 +750,8 @@ class CharacterAssigner:
                     decision, char_slots, characters, bpcs, self._owners(decision, bpc_pool), inv_qualified,
                     probability_floor=probability_floor, material_books=material_books,
                 )
-                costs = [science_cost(action) for action, _bpc in planned]
+                charger = getattr(self, "_charger", None)
+                costs = [science_cost(action) if charger is None else charger.science_cost(action) for action, _bpc in planned]
                 out.append((decision, "invent", None if not costs or None in costs else sum(costs)))
             elif (
                 row.get("has_t1_bpo") and _row_copy_bpos(row, t1, bpc_pool.get("bpos") or set())
