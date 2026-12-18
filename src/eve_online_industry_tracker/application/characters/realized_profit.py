@@ -987,8 +987,8 @@ class _BaseRealizedProfitLedgerService:
 
     def _walkable_lots(self, lots_by_type: Mapping[int, list[FifoLot]]) -> dict[int, list[FifoLot]]:
         """The owner's open lots minus the pilot residuals (held_by_character_id) that pilot
-        still holds: per pilot and type, its newest residual units up to its current on-hand
-        quantity are its own, its own replay prices them. Residual units beyond what the pilot
+        still holds: per pilot and type, its oldest residual units up to its current on-hand
+        quantity are its own, as its own replay's FIFO prices them. Residual units beyond what the pilot
         holds left it by a route no stamp recorded and stay in the walk. A pilot also holds the
         units left on its own (non-corp) open sell orders. One asset and one order query."""
         pilots = {int(lot.held_by_character_id) for lots in lots_by_type.values() for lot in lots
@@ -1016,7 +1016,11 @@ class _BaseRealizedProfitLedgerService:
         out: dict[int, list[FifoLot]] = {}
         for type_id, lots in lots_by_type.items():
             kept: list[FifoLot] = []
-            for lot in reversed(lots):  # newest first: the pilot's FIFO sold its oldest units
+            # shortcut: the pilot's own walk can start on non-residual lots of its queue (units still in its
+            # ledger the corp never saw), so it may price fewer residual units than it holds; skipping the
+            # oldest residuals up to the held count matches it only when its queue is residuals first.
+            # Upgrade by skipping exactly the residual units the pilot's fifo_unit_costs walk takes.
+            for lot in lots:  # oldest first: the pilot's own FIFO prices its oldest units
                 if lot.held_by_character_id is not None:
                     key = (int(lot.held_by_character_id), int(type_id))
                     skipped = min(int(lot.quantity or 0), held.get(key, 0))
@@ -1024,7 +1028,7 @@ class _BaseRealizedProfitLedgerService:
                         held[key] -= skipped
                         lot = replace(lot, quantity=int(lot.quantity or 0) - skipped)
                 kept.append(lot)
-            out[int(type_id)] = kept[::-1]
+            out[int(type_id)] = kept
         return out
 
     def next_fifo_unit_costs(self, *, owner_id: int) -> dict[int, tuple[float | None, str]]:

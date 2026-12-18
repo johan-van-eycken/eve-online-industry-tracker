@@ -248,6 +248,15 @@ def test_the_admin_floor_applies_to_the_assigned_pilot():
     assert invent.runs == 5
 
 
+@pytest.fixture(autouse=True)
+def _fresh_floor_warnings():
+    """The floor warning is deduplicated per process: each test starts without the earlier ones."""
+    from eve_online_industry_tracker.application.daily_planner import assigned_invention
+    assigned_invention._WARNED_FLOORS.clear()
+    yield
+    assigned_invention._WARNED_FLOORS.clear()
+
+
 def test_a_bad_floor_value_warns_and_uses_the_default(caplog):
     with caplog.at_level(logging.WARNING):
         invent = _invent(_row(), [_best_inventor(), _weaker_pilot()], jobs=[_busy(BEST_ID)], admin=_Admin(floor="x"))

@@ -47,11 +47,12 @@ def _recorded_source(source: str | None, reference_type: str | None) -> str:
 def asset_costs(
     *, app_session: Any, owner_kind: OwnerKind, owner_id: int, type_ids: Iterable[int],
     location_flags: Collection[str] | None = None,
-) -> dict[int, tuple[float, str | None, str]]:
-    """{type_id: (unit cost, acquisition source, "asset" | "asset_history")}: per type the
-    quantity-weighted cost of the owner's current assets (in location_flags, when given), else
-    the owner's latest asset-history row with a cost. Types without either are left out.
-    One asset query and one history query."""
+) -> dict[int, tuple[float, str | None, str, int | None]]:
+    """{type_id: (unit cost, acquisition source, "asset" | "asset_history", costed units)}: per
+    type the quantity-weighted cost of the owner's current assets (in location_flags, when given)
+    over the units of the rows that carry a cost (costed units), else the owner's latest
+    asset-history row with a cost (costed units None: a per-type cost). Types without either
+    are left out. One asset query and one history query."""
     assets_model, history_model, owner_col = _models(owner_kind)
     wanted = {int(type_id) for type_id in type_ids}
     if not wanted:
@@ -68,13 +69,13 @@ def asset_costs(
             total[1] += asset.quantity
         if asset.acquisition_source:
             total[2].add(asset.acquisition_source)
-    out: dict[int, tuple[float, str | None, str]] = {}
+    out: dict[int, tuple[float, str | None, str, int | None]] = {}
     for type_id, (total_cost, total_qty, sources) in totals.items():
         if total_qty > 0:
             source = ("manufactured" if "manufactured" in sources
                       else "bought" if "bought" in sources or "market" in sources
                       else sorted(sources)[0] if sources else None)
-            out[type_id] = (total_cost / total_qty, source, "asset")
+            out[type_id] = (total_cost / total_qty, source, "asset", total_qty)
     rest = wanted - set(out)
     if rest:
         rows = (
@@ -85,16 +86,16 @@ def asset_costs(
             .order_by(history_model.observed_at.desc(), history_model.id.desc())
         )
         for type_id, unit_cost, source, reference_type in rows:
-            out.setdefault(int(type_id), (float(unit_cost), _recorded_source(source, reference_type), "asset_history"))
+            out.setdefault(int(type_id), (float(unit_cost), _recorded_source(source, reference_type), "asset_history", None))
     return out
 
 
 def asset_cost(
     *, app_session: Any, owner_kind: OwnerKind, owner_id: int, type_id: int,
 ) -> tuple[float | None, str | None, str | None]:
-    """asset_costs of one type; (None, None, None) without one."""
-    return asset_costs(app_session=app_session, owner_kind=owner_kind, owner_id=owner_id,
-                       type_ids=[type_id]).get(int(type_id)) or (None, None, None)
+    """asset_costs of one type without its costed units; (None, None, None) without one."""
+    found = asset_costs(app_session=app_session, owner_kind=owner_kind, owner_id=owner_id, type_ids=[type_id])
+    return found[int(type_id)][:3] if int(type_id) in found else (None, None, None)
 
 
 def related_owner_costs(

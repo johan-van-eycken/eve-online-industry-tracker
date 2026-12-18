@@ -327,3 +327,29 @@ def test_distinct_products_are_all_kept_in_order(session_provider):
     b = dict(GOOD_ROW, type_id=2)
     svc = _service(session_provider, [a, b])
     assert [r.type_id for r in svc._build_input_rows([a, b])] == [1, 2]
+
+
+def test_the_sale_stock_cost_reads_the_state_the_service_was_given(session_provider, monkeypatch):
+    import eve_online_industry_tracker.application.daily_planner.service as service_module
+    seen: list = []
+
+    class _Pricing:
+        def __init__(self, *, state, sessions):
+            seen.append(state)
+
+        def _fifo_unit_costs(self, owner_scope, owner_id):
+            return {}
+
+    monkeypatch.setattr(service_module, "PricingSuggestionService", _Pricing)
+    state = SimpleNamespace(admin_settings=None, esi_service=None)
+    svc = DailyPlannerService(
+        industry_service=SimpleNamespace(), corporations_service=SimpleNamespace(),
+        characters_service=SimpleNamespace(), sales_history_service=SimpleNamespace(),
+        market_pricing_service=SimpleNamespace(), repo=SimpleNamespace(),
+        admin_settings=SimpleNamespace(get=lambda section, key: ADMIN_SETTINGS_SCHEMA[section]["settings"][key]["default"]),
+        session_provider=session_provider, state=state,
+    )
+
+    svc._get_sale_stock()
+
+    assert seen == [state]  # not a private attribute of the market pricing service

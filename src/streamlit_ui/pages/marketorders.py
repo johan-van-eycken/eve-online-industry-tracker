@@ -101,6 +101,22 @@ def _colored(value: str, *, color: str) -> str:
     return f"<span style='color:{color}'>{value}</span>"
 
 
+def _cost_source_label(order: dict) -> str:
+    """Where the order's cost basis came from: "Built", "Bought (from history)", "Built, next FIFO
+    lot: …", or "Built, from Knight X1 build" for another owner's recorded cost."""
+    source = order.get("acquisition_source") or "unknown"
+    cost_source = order.get("cost_basis_source") or "asset"
+    detail = order.get("cost_basis_detail")
+    label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.replace("_", " ").title()
+    if cost_source == "asset_history":
+        label = f"{label} (from history)"
+    if cost_source == "ledger_fifo" and detail:
+        label = f"{label}, next FIFO lot: {detail.removeprefix('fifo: ')}"
+    if cost_source == "related_owner" and detail:
+        label = f"{label}, {detail}"
+    return label
+
+
 def _has_real_cost(o: dict) -> bool:
     return o.get("cost_basis_source") is not None
 
@@ -607,17 +623,8 @@ def _render_pricing_analysis(selected_order: dict) -> None:
     with col3:
         if selected_order.get("cost_basis"):
             cost_basis = selected_order.get("cost_basis", 0)
-            source = selected_order.get("acquisition_source", "unknown")
-            cost_source = selected_order.get("cost_basis_source", "asset")
-
-            source_label = "Built" if source == "manufactured" else "Bought" if source == "bought" else source.replace("_", " ").title()
-            if cost_source == "asset_history":
-                source_label = f"{source_label} (from history)"
-            if cost_source == "ledger_fifo" and selected_order.get("cost_basis_detail"):
-                source_label = f"{source_label}, next FIFO lot: {selected_order['cost_basis_detail'].removeprefix('fifo: ')}"
-
             st.metric("Your Cost", format_isk_short(cost_basis))
-            st.caption(f"({source_label})")
+            st.caption(f"({_cost_source_label(selected_order)})")
 
             break_even = selected_order.get("break_even_price")
             if break_even:

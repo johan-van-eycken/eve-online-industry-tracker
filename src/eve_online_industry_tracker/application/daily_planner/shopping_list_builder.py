@@ -91,10 +91,14 @@ class ShoppingListBuilder:
                 if qty is not None:
                     sub_built[int(action.type_id)] = sub_built.get(int(action.type_id), 0) + qty
 
+        # The inputs of stock jobs and of the other jobs: an unlisted wallet charge's category.
+        stock_inputs: set[int] = set()
+        job_inputs: set[int] = set()
         for action in current_job_actions:
             for mat_type_id, mat_name, qty_needed in self._material_needs(
                 action, blueprint_data, product_to_blueprint
             ):
+                (stock_inputs if getattr(action, "for_stock", False) else job_inputs).add(mat_type_id)
                 if action.action_type == "manufacture" and sub_built.get(mat_type_id):
                     covered = min(qty_needed, sub_built[mat_type_id])
                     sub_built[mat_type_id] -= covered
@@ -146,7 +150,8 @@ class ShoppingListBuilder:
                 action.short_type_ids = (*action.short_type_ids, mat_type_id)
                 shopping.append(_line(mat_type_id, mat_name, net_required, "invention_input"))
 
-        return _price_lines(_merge_lines(shopping), material_books, ledger, meta_resolver, invention_inputs)
+        return _price_lines(_merge_lines(shopping), material_books, ledger, meta_resolver, invention_inputs,
+                            stock_inputs - job_inputs)
 
     @staticmethod
     def _get_materials_and_output_for_action(
@@ -398,6 +403,7 @@ def _line(type_id: int, type_name: str, quantity: int, category: str) -> Shoppin
 def _price_lines(
     lines: list[ShoppingItem], books: Mapping[int, SellBook], ledger: MaterialBookLedger | None,
     meta_resolver: Any = None, invention_inputs: set[int] | frozenset[int] = frozenset(),
+    stock_only_inputs: set[int] | frozenset[int] = frozenset(),
 ) -> list[ShoppingItem]:
     """Cost each line, in place. A material the ledger bought costs its spend,
     split over its lines by quantity, so the lines sum to what the wallet was
@@ -432,7 +438,8 @@ def _price_lines(
             logger.warning("ShoppingListBuilder: material type_id=%s: the wallet charge bought %s that no line "
                            "lists; it gets its own line", type_id, f"{bought:g}")
             name = (meta_resolver.type_name(type_id) if meta_resolver is not None else "") or str(type_id)
-            category = "invention_input" if type_id in invention_inputs else "current_job"
+            category = ("invention_input" if type_id in invention_inputs
+                        else "component_stock" if type_id in stock_only_inputs else "current_job")
             lines.append(_line(type_id, name, math.ceil(bought - 1e-6), category))
             quantity[type_id] = lines[-1].quantity
             charged[type_id] = ledger.spent[type_id]

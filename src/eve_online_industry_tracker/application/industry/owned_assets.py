@@ -29,11 +29,14 @@ logger = logging.getLogger("eve_online_industry_tracker.application.industry.ser
 
 class OwnedUnitCosts(dict):
     """{type_id: unit cost of the costed units of the owned stock}; known_share[type_id] (below 1)
-    is the costed share of the on-hand units of a partly costed type: the rest has no cost."""
+    is the costed share of the on-hand units of a partly costed type: the rest has no cost.
+    related: the types part of whose cost is another owner's (related_owner_costs), a proxy."""
 
-    def __init__(self, costs: dict[int, float] | None = None, known_share: dict[int, float] | None = None) -> None:
+    def __init__(self, costs: dict[int, float] | None = None, known_share: dict[int, float] | None = None,
+                 related: set[int] | None = None) -> None:
         super().__init__(costs or {})
         self.known_share = dict(known_share or {})
+        self.related = set(related or ())
 
 
 class OwnedAssetsMixin:
@@ -52,13 +55,17 @@ class OwnedAssetsMixin:
     ) -> tuple[float | None, Any, bool]:
         """(unit price of owned stock taken, its price source, part of it has no cost): the costed
         share at its cost, the share without one (OwnedUnitCosts.known_share) at the buy price.
-        A partly costed take is "owned_partial_cost", an estimate, not "owned_asset_item_value"."""
+        A partly costed take is "owned_partial_cost" and one costed at another owner's cost
+        "owned_related_cost": both estimates, unlike the certain "owned_asset_item_value"."""
+        # shortcut: pro-rata and stateless, every take of a partly costed type mixes the same share, whatever
+        # was taken before; upgrade by consuming the costed units first when the order of takes matters.
         cost = cls._as_float(owned_costs.get(type_id))
         if cost is None:
             return buy_unit_price, buy_price_source, True
         share = getattr(owned_costs, "known_share", {}).get(type_id, 1.0)
         if share >= 1.0:
-            return cost, "owned_asset_item_value", False
+            related = type_id in getattr(owned_costs, "related", ())
+            return cost, "owned_related_cost" if related else "owned_asset_item_value", False
         if buy_unit_price is None:
             return cost, "owned_partial_cost", True
         return share * cost + (1.0 - share) * float(buy_unit_price), "owned_partial_cost", True
@@ -704,6 +711,7 @@ class OwnedAssetsMixin:
             market_prices: list[dict[str, Any]] | None = None
             cost_total: dict[int, float] = {}
             costed_qty: dict[int, int] = {}
+            related_types: set[int] = set()
 
             def add(type_id: int, unit_cost: float, quantity: int) -> None:
                 cost_total[type_id] = cost_total.get(type_id, 0.0) + float(unit_cost) * quantity
@@ -734,16 +742,21 @@ class OwnedAssetsMixin:
                     app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=unpriced,
                     location_flags=corporation_hangar_flags if owner_kind == "corporation" else None)
                 missing = [type_id for type_id in unpriced if type_id not in owner_costs]
-                if missing:
-                    owner_costs.update(related_owner_costs(
-                        app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=missing))
+                related = related_owner_costs(
+                    app_session=session, owner_kind=owner_kind, owner_id=owner_id, type_ids=missing) if missing else {}
                 for type_id, quantity in unpriced.items():
                     if type_id in owner_costs:
-                        add(type_id, owner_costs[type_id][0], quantity)
+                        # Current assets cost only the units of their rows with a cost; the rest stay unknown.
+                        unit_cost, _source, _kind, costed_units = owner_costs[type_id]
+                        add(type_id, unit_cost, quantity if costed_units is None else min(quantity, costed_units))
+                    elif type_id in related:
+                        add(type_id, related[type_id][0], quantity)
+                        related_types.add(type_id)
             unit_cost_by_type_id = OwnedUnitCosts(
                 {type_id: total / costed_qty[type_id] for type_id, total in cost_total.items()},
                 {type_id: qty / quantity_by_type_id[type_id] for type_id, qty in costed_qty.items()
-                 if qty < quantity_by_type_id[type_id]})
+                 if qty < quantity_by_type_id[type_id]},
+                related_types)
             return quantity_by_type_id, unit_cost_by_type_id
         finally:
             try:

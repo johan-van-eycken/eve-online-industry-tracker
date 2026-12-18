@@ -308,6 +308,7 @@ class DailyPlannerService:
         repo: Any,
         admin_settings: Any,
         session_provider: Any,
+        state: Any = None,
     ) -> None:
         self._industry = industry_service
         self._corporations = corporations_service
@@ -317,6 +318,7 @@ class DailyPlannerService:
         self._repo = repo
         self._admin = admin_settings
         self._session_provider = session_provider
+        self._state = state  # the app state: the sale stock's Market Orders cost chain reads its ESI and settings
 
         # Thread-safe status tracking (no AppState dependency)
         self._lock = threading.Lock()
@@ -889,8 +891,7 @@ class DailyPlannerService:
         """No error handler: without the sale stock the jobs would be handed its share of the buy books.
         Its cost is the Market Orders chain: the same ledger FIFO, read once per owner."""
         session = self._session_provider.app_session()
-        pricing = PricingSuggestionService(state=getattr(self._market_pricing, "_state", None),
-                                           sessions=self._session_provider)
+        pricing = PricingSuggestionService(state=self._state, sessions=self._session_provider)
         try:
             names = container_names(str(_adm(self._admin, "sale_stock_containers")))
             return sale_stock(session, names, now=_now(), fifo=pricing._fifo_unit_costs)

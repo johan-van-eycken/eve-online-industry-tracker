@@ -44,3 +44,11 @@ def test_market_orders_est_profit_is_unchanged_in_isk():
     order = {"cost_basis_source": "market_buy", "price": 100.0, "total_price": 1000.0,
              "net_profit_per_unit_current": 15.0, "net_margin_pct_current": 1500 / 95}
     assert page._compute_sell_stats([order])["est_profit_current"] == pytest.approx(150)
+
+
+def test_a_related_owner_cost_names_its_owner_and_a_missing_source_does_not_crash():
+    assert page._cost_source_label({"acquisition_source": "manufactured", "cost_basis_source": "related_owner",
+                                    "cost_basis_detail": "from Knight X1 build"}) == "Built, from Knight X1 build"
+    assert page._cost_source_label({"acquisition_source": None, "cost_basis_source": "asset"}) == "Unknown"
+    assert page._cost_source_label({"acquisition_source": "industry_build",
+                                    "cost_basis_source": "asset_history"}) == "Industry Build (from history)"

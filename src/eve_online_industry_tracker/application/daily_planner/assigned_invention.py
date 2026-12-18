@@ -96,6 +96,8 @@ def invention_probability_floor(admin_settings: Any) -> float:
         return default
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < float(value) <= 1:
         return float(value)
+    # shortcut: deduplicated per process, so a bad value warns once until restart; upgrade to once per
+    # compute if a fixed-then-broken-again setting must warn again.
     if repr(value) not in _WARNED_FLOORS:  # one compute assigns several times
         _WARNED_FLOORS.add(repr(value))
         logger.warning(

@@ -292,3 +292,15 @@ def test_an_unlisted_charge_for_an_invention_input_is_an_invention_input_line():
         assigned_actions=[invent], corp_assets=[SimpleNamespace(type_id=34201, quantity=2)], material_books={},
         admin_settings=_Admin(), blueprint_data={}, meta_resolver=_NoBlueprints(), ledger=ledger)
     assert (line.type_id, line.shopping_category, line.estimated_total) == (34201, "invention_input", 14.0)
+
+
+def test_an_unlisted_charge_for_a_stock_job_input_is_a_component_stock_line():
+    # The stock covers the stock job's 5 Tritanium on the list, but the wallet charge bought 5 anyway.
+    stock_job = _job("Stock", 5)
+    stock_job.for_stock = True
+    ledger = MaterialBookLedger(BOOKS)
+    ledger.take(34, 5)
+    (line,) = ShoppingListBuilder().build(
+        assigned_actions=[stock_job], corp_assets=[SimpleNamespace(type_id=34, quantity=5)], material_books={},
+        admin_settings=_Admin(), blueprint_data={}, meta_resolver=_NoBlueprints(), ledger=ledger)
+    assert (line.type_id, line.shopping_category) == (34, "component_stock")

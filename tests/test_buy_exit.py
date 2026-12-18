@@ -95,6 +95,7 @@ def _planner(app_engine, pricing):
     svc._market_pricing = pricing
     svc._session_provider = SimpleNamespace(app_session=sessionmaker(bind=app_engine, future=True))
     svc._admin = None
+    svc._state = getattr(pricing, "_state", None)
     return svc
 
 

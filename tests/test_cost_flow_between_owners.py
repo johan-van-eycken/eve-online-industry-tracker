@@ -157,9 +157,9 @@ def test_bundled_asset_costs_match_the_recorded_fixture_costs(session_provider) 
 
     # Hand-computed: MODULE (10 x 100 + 30 x 200) / 40, OTHER its latest history row, RIG its only
     # history row (no source), RIG + 1 only another corp's history.
-    assert bundled == {MODULE: (175.0, "manufactured", "asset"), OTHER: (90.0, "manufactured", "asset_history"),
-                       RIG: (70.0, "recorded", "asset_history")}
-    assert per_type == {**bundled, RIG + 1: (None, None, None)}
+    assert bundled == {MODULE: (175.0, "manufactured", "asset", 40), OTHER: (90.0, "manufactured", "asset_history", None),
+                       RIG: (70.0, "recorded", "asset_history", None)}
+    assert per_type == {**{t: cost[:3] for t, cost in bundled.items()}, RIG + 1: (None, None, None)}
 
 
 def test_current_assets_of_two_corps_with_the_same_type_never_mix(session_provider) -> None:
@@ -173,8 +173,8 @@ def test_current_assets_of_two_corps_with_the_same_type_never_mix(session_provid
     app_session = session_provider.app_session()
     kwargs = dict(app_session=app_session, owner_kind="corporation", type_ids=[MODULE])
 
-    assert asset_costs(owner_id=CORP, **kwargs) == {MODULE: (100.0, "bought", "asset")}
-    assert asset_costs(owner_id=CORP + 1, **kwargs) == {MODULE: (200.0, "manufactured", "asset")}
+    assert asset_costs(owner_id=CORP, **kwargs) == {MODULE: (100.0, "bought", "asset", 10)}
+    assert asset_costs(owner_id=CORP + 1, **kwargs) == {MODULE: (200.0, "manufactured", "asset", 30)}
 
 
 def test_sale_stock_uses_the_cost_basis_chain(app_engine) -> None:
@@ -269,3 +269,58 @@ def test_sale_stock_looks_each_owner_type_up_once(app_engine, monkeypatch) -> No
 
     assert len(lines) == 3 and calls == [("corporation", CORP, MODULE)]
     assert "fifo" not in lines[0].cost_source.lower()  # no ledger was consulted
+
+
+def _two_residuals_one_moved(session_provider) -> None:
+    """Pilot residuals L1 10 @ 1M (Nov 1) and L2 10 @ 2M (Nov 10); the pilot holds 10 and moved 10 to
+    the corp unstamped. The pilot's own FIFO prices its 10 at L1, so the corp's 10 are L2."""
+    _seed(session_provider,
+          _pilot_buy(1, "2026-11-01T00:00:00Z", MODULE, 10, 1_000_000.0),
+          _pilot_buy(2, "2026-11-10T00:00:00Z", MODULE, 10, 2_000_000.0),
+          _asset(CharacterAssetsModel, {"character_id": PILOT}, 1001, MODULE, 10),
+          _asset(CorporationAssetsModel, {"corporation_id": CORP}, 1002, MODULE, 10))
+
+
+def test_the_builder_never_costs_one_residual_lot_twice(session_provider) -> None:
+    _two_residuals_one_moved(session_provider)
+    service = _build_service(sessions=session_provider, characters=CHARS, corporations=[])
+    _, costs = service._get_owned_item_inventory(owned_blueprints_scope="all")
+
+    assert costs[MODULE] == pytest.approx((10 * 1_000_000.0 + 10 * 2_000_000.0) / 20)
+
+
+def test_a_corp_sell_order_takes_the_residual_the_pilot_no_longer_prices(session_provider) -> None:
+    _two_residuals_one_moved(session_provider)
+    pricing = PricingSuggestionService(state=SimpleNamespace(), sessions=session_provider)
+
+    assert pricing._get_cost_basis(character_id=PILOT, type_id=MODULE, corporation_id=CORP)[0] == 2_000_000.0
+
+
+def test_a_related_owner_cost_is_labelled_and_counted_as_an_estimate(session_provider) -> None:
+    from eve_online_industry_tracker.application.industry.market_enrichment import _is_certain_price_source
+    _seed(session_provider,
+          _asset(CharacterAssetsModel, {"character_id": PILOT}, 1001, RIG, 3),
+          _corp_job(7, RIG, 10, 4_000_000.0, "2026-11-01T00:00:00Z"))
+    service = _build_service(sessions=session_provider, characters=CHARS, corporations=[])
+    _, costs = service._get_owned_item_inventory(owned_blueprints_scope=f"character:{PILOT}")
+
+    lines, _ = IndustryService._plan_take_or_buy_material_nodes(
+        [{"type_id": RIG, "type_name": "Fake Item", "quantity": 3}],
+        available_owned_item_quantity_by_type_id={RIG: 3}, owned_item_unit_cost_by_type_id=costs,
+        sell_price_map={RIG: {"unit_price": 5_000_000.0}}, adjusted_price_map={})
+    (line,) = lines
+    assert (line["unit_price"], line["price_source"]) == (pytest.approx(4_000_000.0), "owned_related_cost")
+    assert line["uses_unknown_owned_cost_basis"] is False  # a related cost is a cost, not unknown
+    assert not _is_certain_price_source(line["price_source"])  # but a proxy: estimated
+
+
+def test_stock_without_an_asset_cost_of_its_own_stays_unknown(session_provider) -> None:
+    # The pilot holds 100: 10 carry an acquisition cost, 90 do not, and the ledger has no lot.
+    _seed(session_provider,
+          _asset(CharacterAssetsModel, {"character_id": PILOT}, 1001, MODULE, 10, acquisition_unit_cost=50.0),
+          _asset(CharacterAssetsModel, {"character_id": PILOT}, 1002, MODULE, 90))
+    service = _build_service(sessions=session_provider, characters=CHARS, corporations=[])
+    _, costs = service._get_owned_item_inventory(owned_blueprints_scope=f"character:{PILOT}")
+
+    assert costs[MODULE] == pytest.approx(50.0)
+    assert costs.known_share[MODULE] == pytest.approx(0.1)
