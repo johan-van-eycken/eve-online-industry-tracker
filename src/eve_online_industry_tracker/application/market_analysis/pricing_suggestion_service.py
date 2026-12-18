@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application import market_fees
+from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
 from eve_online_industry_tracker.application.industry.sales_history_service import SalesHistoryService
@@ -30,26 +31,8 @@ def _fifo_acquisition_source(detail: str | None) -> str:
 
 
 def min_target_margin(state: Any) -> float:
-    """defaults.market_advisory.min_target_margin_pct as a fraction, clamped to 0-0.5; 0.08 when not set."""
-    try:
-        cfg_manager = getattr(state, "cfg_manager", None)
-        if cfg_manager:
-            cfg = cfg_manager.all() or {}
-            advisory_cfg = ((cfg.get("defaults") or {}).get("market_advisory") or {})
-            if "min_target_margin_pct" in advisory_cfg:
-                raw_fraction = float(advisory_cfg["min_target_margin_pct"]) / 100
-                fraction = max(0.0, min(0.50, raw_fraction))
-                if fraction != raw_fraction:
-                    logging.warning(
-                        "defaults.market_advisory.min_target_margin_pct=%s is outside 0-50; using %s%%",
-                        advisory_cfg["min_target_margin_pct"], f"{fraction * 100:g}",
-                    )
-                return fraction
-    except (AttributeError, TypeError, ValueError) as exc:
-        logging.warning(
-            "defaults.market_advisory.min_target_margin_pct is unreadable (%s); using the default 8%%", exc
-        )
-    return 0.08
+    """daily_planner/planner_min_margin_pct as a fraction: the one minimum margin of the app."""
+    return float(admin_setting(getattr(state, "admin_settings", None), "daily_planner", "planner_min_margin_pct")) / 100
 
 
 class PricingSuggestionService:
@@ -945,9 +928,6 @@ class PricingSuggestionService:
         else:
             weighted_price = current_price
 
-        if cost_basis and cost_basis > 0:
-            weighted_price = max(weighted_price, cost_basis * 1.05)
-
         return {
             "components": components,
             "weighted_price": float(weighted_price),
@@ -1298,7 +1278,7 @@ class PricingSuggestionService:
         if breakdown.get("floored_to_break_even"):
             reasoning += " (Price raised to break-even — weighted average did not cover fees.)"
         if breakdown.get("floored_to_target_margin"):
-            m = breakdown.get("min_target_margin_pct", 8)
+            m = breakdown["min_target_margin_pct"]
             reasoning += f" (Price raised to meet {m}% target margin.)"
         if breakdown.get("gap_positioned"):
             gap = breakdown.get("gap_price", 0)

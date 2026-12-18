@@ -152,21 +152,6 @@ def test_an_unreadable_standing_row_is_a_warning(caplog):
     assert any("Unreadable standing row" in r.getMessage() for r in caplog.records)
 
 
-# --- pricing suggestion: the configured target margin --------------------------------------
-
-def test_an_unreadable_min_target_margin_is_a_warning_and_uses_the_default(caplog):
-    from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import (
-        PricingSuggestionService,
-    )
-
-    svc = PricingSuggestionService.__new__(PricingSuggestionService)
-    cfg = {"defaults": {"market_advisory": {"min_target_margin_pct": "ten"}}}
-    svc._state = SimpleNamespace(cfg_manager=SimpleNamespace(all=lambda: cfg))
-    with caplog.at_level(logging.WARNING):
-        assert svc._get_min_target_margin() == 0.08
-    assert any("min_target_margin_pct" in r.getMessage() for r in caplog.records)
-
-
 # --- structure lookup via characters --------------------------------------------------------
 
 def _locations(chars):

@@ -473,7 +473,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "step": 0.5,
                 "format": "%.1f",
                 "label": "Minimum margin % for build decision",
-                "help": "Items with a profit margin below this are not built.",
+                "help": "The one minimum margin of the app. Items with a profit margin below this are not built, the Market Orders advice never prices below it, Ready to sell needs it for a buy-order exit, the Industry Builder flags margins under it as fragile and starts its Min Margin filter at it, and a type is proven when its sales average at least this.",
             },
             "planner_max_days_to_sell": {
                 "type": "float",

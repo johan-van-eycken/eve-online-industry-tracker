@@ -5001,9 +5001,9 @@ class IndustryService(
 
         Status rules (based on last `lookback_days` days of CorporationRealizedSalesLedgerModel):
         - No rows for type_id in period -> "untested", avg_margin_fraction=None, sale_count=0
-        - Has rows and avg realized_margin_fraction >= 0.10 -> "proven"
+        - Has rows and avg realized_margin_fraction >= planner_min_margin_pct -> "proven"
         - Has rows and avg realized_margin_fraction < 0.0 -> "unprofitable"
-        - Has rows and 0.0 <= avg realized_margin_fraction < 0.10 -> "marginal"
+        - Has rows and 0.0 <= avg realized_margin_fraction < planner_min_margin_pct -> "marginal"
         """
         from datetime import datetime, timedelta
 
@@ -5023,6 +5023,7 @@ class IndustryService(
                 for tid in type_ids
             }
 
+        proven_from = float(self._adm("daily_planner", "planner_min_margin_pct")) / 100
         cutoff_str = (datetime.fromisoformat(today_iso) - timedelta(days=lookback_days)).isoformat()[:10]
 
         session: Any = self._sessions.app_session()
@@ -5058,7 +5059,7 @@ class IndustryService(
                     }
                 else:
                     avg = margin_totals[tid] / count
-                    if avg >= 0.10:
+                    if avg >= proven_from:
                         status = "proven"
                     elif avg < 0.0:
                         status = "unprofitable"

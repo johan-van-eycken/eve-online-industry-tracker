@@ -440,9 +440,9 @@ def test_manufacture_window_reads_elapsed_not_amortized_time() -> None:
         "days_of_supply": 0.5,
         "manufacturing_job": {"time_seconds": 3600.0, "elapsed_time_seconds": 2 * 86400.0},
     }
-    out = IndustryService._enrich_product_rows_with_manufacturing_signals(
-        cast(Any, object.__new__(IndustryService)), [row],
-    )
+    service = object.__new__(IndustryService)
+    service._state = SimpleNamespace()
+    out = IndustryService._enrich_product_rows_with_manufacturing_signals(cast(Any, service), [row])
     # Amortized 1 h would say it sells in time; the real 2 days do not.
     assert out[0]["manufacture_window_ok"] is False
 

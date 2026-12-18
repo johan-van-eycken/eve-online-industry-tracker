@@ -875,7 +875,7 @@ def _render_overview_columns_about() -> None:
         )
         st.markdown("**Fragile Margin**")
         st.caption(
-            "⚠ flagged when profit margin is between 0% and 5%. "
+            "⚠ flagged when profit margin is between 0% and the minimum margin (admin setting Minimum margin % for build decision). "
             "A single undercut or small price move can eliminate the profit entirely. "
             "High execution risk."
         )

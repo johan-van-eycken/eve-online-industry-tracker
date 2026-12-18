@@ -1216,6 +1216,7 @@ class MarketEnrichmentMixin:
         if not product_rows:
             return product_rows
 
+        min_margin_fraction = float(self._adm("daily_planner", "planner_min_margin_pct")) / 100
         for row in product_rows:
             if not isinstance(row, dict):
                 continue
@@ -1259,11 +1260,11 @@ class MarketEnrichmentMixin:
                 prep_secs = float(preparation_time_seconds or 0.0)
                 prep_time_fraction_pct = (prep_secs / time_seconds) * 100.0
 
-            # Fragile margin: profitable but margin < 5 %
+            # Fragile margin: profitable but under the minimum margin
             fragile_margin = (
                 profit_margin_fraction is not None
                 and profit_margin_fraction > 0
-                and profit_margin_fraction < 0.05
+                and profit_margin_fraction < min_margin_fraction
             )
 
             # Blueprint SDE fallback: theoretical row, no owned blueprint
