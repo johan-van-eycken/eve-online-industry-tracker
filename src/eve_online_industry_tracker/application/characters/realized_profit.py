@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from sqlalchemy import or_
 
@@ -1001,6 +1001,29 @@ class _BaseRealizedProfitLedgerService:
                     str(head.reference_type or head.source).replace("_", " "), int(head.reference_id)))
             else:
                 out[int(type_id)] = (float(head.unit_price), f"fifo: {head.source or 'unknown'}")
+        return out
+
+    def fifo_unit_costs(self, *, owner_id: int, quantities: Mapping[int, int]) -> dict[int, tuple[float | None, str]]:
+        """{type_id: (quantity-weighted unit cost of the oldest quantities[type_id] open
+        units, over the priced ones, short label)} from one replay of the owner; (None,
+        reason) when none of them is priced. Read-only: no ledger rows."""
+        lots_by_type = self._replay_owner(owner_id=int(owner_id))["lots_by_type"]
+        out: dict[int, tuple[float | None, str]] = {}
+        for type_id, quantity in quantities.items():
+            remaining, total_cost, priced = int(quantity), 0.0, 0
+            for lot in lots_by_type.get(int(type_id)) or []:
+                if remaining <= 0:
+                    break
+                take = min(remaining, int(lot.quantity or 0))
+                if take <= 0:
+                    continue
+                remaining -= take
+                unit_price = _safe_float(lot.unit_price)
+                if unit_price is not None and unit_price > 0:
+                    total_cost += take * unit_price
+                    priced += take
+            out[int(type_id)] = ((total_cost / priced, f"fifo: {priced} of {int(quantity)} units priced") if priced
+                                 else (None, f"fifo: no priced open lot of type {int(type_id)}"))
         return out
 
     def _facility_reductions(self, job: Any) -> tuple[float, ...] | None:

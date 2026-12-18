@@ -3056,8 +3056,8 @@ class IndustryService(
         )
         available_owned_item_quantity_by_type_id_base, owned_item_unit_cost_by_type_id = self._get_owned_item_inventory(
             owned_blueprints_scope=owned_blueprints_scope,
-            material_price_map=material_price_map,
             corporation_hangar_flags=_corporation_hangar_flags,
+            fifo_cache={},  # one ledger replay per owner for this compute
         )
         (
             character_blueprint_assets, corporation_blueprint_assets,
