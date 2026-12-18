@@ -8,7 +8,7 @@ import threading
 from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import or_
@@ -348,6 +348,12 @@ _CORP_TAX_RATE_TOLERANCE = 0.25
 # Last resort when neither the journal nor the corp director's stored market fees give a rate.
 _DEFAULT_CORP_TAX_RATE = 0.03375
 _DEFAULT_BROKER_RATE = 0.03
+# A placement pays the full broker rate on the order's value, a modification at most about half
+# of it (the relist discount): a fee at an order's first issue of at least this share of
+# value x rate is its placement.
+_PLACEMENT_SHARE = 0.75
+# An order runs at most 90 days: its fills before its first known issue are no older.
+_MAX_ORDER_DURATION = timedelta(days=90)
 
 
 def _journal_entries(app_session: Any, owner_kind: str, owner_id: int, ref_type: str) -> list[Any]:
@@ -447,7 +453,8 @@ def _link_order_broker_fees(
     modification) belongs to that order, split by price x volume_remain when
     several orders share the second, capped per order at the paying
     character's broker rate x 1.05 (else the observed single-order rate,
-    else fallback_broker_rate)."""
+    else fallback_broker_rate). An order keeps its first (issued, price), its
+    fees' payer, and placed: its placement fee is among them."""
     consumed_journal_ids: set[int] = set()
     # order_id -> type, location, volume_total, prices, {issued: weight}
     orders: dict[int, dict[str, Any]] = {}
@@ -459,7 +466,7 @@ def _link_order_broker_fees(
             continue
         order = orders.setdefault(int(order_id), {
             "type_id": _safe_int(getattr(rec, "type_id", None)), "location_id": None,
-            "volume_total": 0, "prices": set(), "issues": {},
+            "volume_total": 0, "prices": set(), "issues": {}, "first": None, "payer": None, "placed": False,
         })
         order["location_id"] = order["location_id"] or _safe_int(getattr(rec, "location_id", None))
         order["volume_total"] = max(order["volume_total"], _safe_int(getattr(rec, "volume_total", None)) or 0)
@@ -470,6 +477,8 @@ def _link_order_broker_fees(
                                  or _safe_int(getattr(rec, "volume_total", None)) or 0)
         key = issued.replace(tzinfo=None)
         order["issues"][key] = max(order["issues"].get(key, 0.0), weight)
+        if order["first"] is None or key < order["first"][0]:
+            order["first"] = (key, float(price))
 
     orders_by_issued: dict[datetime, list[int]] = defaultdict(list)
     for order_id, order in orders.items():
@@ -484,7 +493,7 @@ def _link_order_broker_fees(
             continue
         fee_amount = abs(float(_safe_float(getattr(fee_entry, "amount", None)) or 0.0))
         linked_fees.append((fee_amount, {oid: orders[oid]["issues"][fee_date.replace(tzinfo=None)] for oid in sharing},
-                            _safe_int(getattr(fee_entry, "first_party_id", None))))
+                            _safe_int(getattr(fee_entry, "first_party_id", None)), fee_date.replace(tzinfo=None)))
         journal_id = _safe_int(getattr(fee_entry, "wallet_journal_id", None))
         if journal_id is not None:
             consumed_journal_ids.add(int(journal_id))
@@ -493,20 +502,23 @@ def _link_order_broker_fees(
     # batch is still known, cap each order at the paying character's broker rate (else the
     # corp's observed placement rate); the rest belongs to orders we no longer know.
     single_rates = [
-        rate for fee_amount, weights, _payer in linked_fees
+        rate for fee_amount, weights, _payer, _issued in linked_fees
         if len(weights) == 1 and (weight := next(iter(weights.values()))) > 0
         and 0.006 <= (rate := fee_amount / weight) <= 0.05
     ]
     observed_rate = statistics.median(single_rates) if single_rates else fallback_broker_rate
     order_fee: dict[int, float] = defaultdict(float)
-    for fee_amount, weights, payer in linked_fees:
-        placement_cap = ((broker_rate_by_character or {}).get(payer) or observed_rate) * 1.05
+    for fee_amount, weights, payer, issued in linked_fees:
+        rate = (broker_rate_by_character or {}).get(payer) or observed_rate
         total_weight = sum(weights.values())
         for oid, weight in weights.items():
-            if total_weight > 0:
-                order_fee[oid] += min(fee_amount * weight / total_weight, weight * placement_cap)
-            else:
-                order_fee[oid] += fee_amount / len(weights)
+            share = (min(fee_amount * weight / total_weight, weight * rate * 1.05) if total_weight > 0
+                     else fee_amount / len(weights))
+            order_fee[oid] += share
+            order = orders[oid]
+            order["payer"] = payer or order["payer"]
+            if weight > 0 and issued == order["first"][0] and share >= _PLACEMENT_SHARE * weight * rate:
+                order["placed"] = True
 
     return orders, dict(order_fee), consumed_journal_ids
 
@@ -2162,12 +2174,14 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         rates_by_character = _character_fee_rates(self._app_session, self._admin_settings)
         director_tax, director_broker = _director_fee_rates(self._app_session, owner_id, rates_by_character)
 
+        estimated_placement_tx_ids: set[int] = set()
         per_unit_broker_fees, pre_consumed_journal_ids = self._precompute_per_unit_broker_fees(
             sell_transactions=sell_transactions,
             brokers_fee_entries=brokers_fee_entries,
             order_records=order_records,
             broker_rate_by_character={cid: rates[1] for cid, rates in rates_by_character.items()},
             fallback_broker_rate=director_broker,
+            estimated_tx_ids=estimated_placement_tx_ids,
         )
 
         return {
@@ -2178,6 +2192,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             "broker_rate_by_character": {cid: rates[1] for cid, rates in rates_by_character.items()},
             "fallback_broker_rate": director_broker,
             "per_unit_broker_fees": per_unit_broker_fees,
+            "estimated_placement_tx_ids": estimated_placement_tx_ids,
             # The corp's earliest known order issue: the order history reaches back to it.
             "order_records_since": _order_records_since(order_records, "issued"),
             # Initialise used_journal_ids with entries already consumed by pre-computation
@@ -2192,6 +2207,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         order_records: list[Any] | None = None,
         broker_rate_by_character: dict[int, float] | None = None,
         fallback_broker_rate: float = _DEFAULT_BROKER_RATE,
+        estimated_tx_ids: set[int] | None = None,
     ) -> tuple[dict[int, float], set[int]]:
         """Proportionally split corp market order broker fees across individual sell transactions.
 
@@ -2203,6 +2219,14 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         A sell linked to exactly one order (type, location, a known price, after its first
         issue) pays that order's fees / volume_total per unit. Those fees and sells are
         left out of the cluster fallback below.
+
+        A known order without a linked placement (placed or modified before we recorded every
+        issued) pays an estimated placement, volume_total x its first price x its payer's broker
+        rate (else fallback_broker_rate), per unit over all its fills, on top of its linked fees,
+        unless the cluster fallback linked a placement to its fills. Its fills are the sells
+        linked to it and, before its first issue, those of its type and place at another price
+        when no other unplaced order could have made them and they fit its volume_total. Their
+        transaction ids are added to estimated_tx_ids.
 
         Cluster fallback, for each remaining broker_fee journal entry (oldest-first):
         1. Find unmatched sell transactions that occurred AFTER the fee within
@@ -2251,14 +2275,48 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             _safe_int(getattr(tx, "transaction_id", None)): _safe_int(getattr(tx, "location_id", None))
             for tx in sell_transactions
         }
-        for date, tx_id, type_id, unit_price, quantity in sell_data:
+        fills: dict[int, list[tuple[datetime, int, int, float, int]]] = defaultdict(list)
+        for sell in sell_data:
+            date, tx_id, type_id, unit_price, quantity = sell
             candidates = _matching_sell_orders(orders, orders_by_type.get(type_id, []), unit_price=unit_price,
                                                location_id=tx_location.get(tx_id), date=date)
+            if len(candidates) == 1:
+                fills[candidates[0]].append(sell)
             # An order with no matched fee (placed before our snapshots) is left to the fallback.
             if len(candidates) == 1 and order_fee.get(candidates[0]) and orders[candidates[0]]["volume_total"] > 0:
                 order = orders[candidates[0]]
                 per_unit_broker_fee[tx_id] = order_fee[candidates[0]] / order["volume_total"] * quantity
                 matched_tx_ids.add(tx_id)
+        order_linked_tx_ids = set(matched_tx_ids)
+
+        # A sell at another price before an unplaced order's first issue filled it at a price it
+        # had before a modification we never saw, if no other unplaced order could have been open.
+        # shortcut: an order we never knew of could also have made it; volume_total is the only check.
+        filled = {sell[1] for order_fills in fills.values() for sell in order_fills}
+        earlier_fills: dict[int, list[tuple[datetime, int, int, float, int]]] = defaultdict(list)
+        for sell in sell_data:
+            location_id = tx_location.get(sell[1])
+            open_then = [
+                oid for oid in orders_by_type.get(sell[2], [])
+                if not orders[oid]["placed"]
+                and (location_id is None or orders[oid]["location_id"] in (None, location_id))
+                and timedelta(0) < orders[oid]["first"][0] - sell[0].replace(tzinfo=None) <= _MAX_ORDER_DURATION
+            ]
+            if sell[1] not in filled and len(open_then) == 1:
+                earlier_fills[open_then[0]].append(sell)
+        for oid, order_fills in earlier_fills.items():
+            if sum(sell[4] for sell in (*fills.get(oid, ()), *order_fills)) <= orders[oid]["volume_total"]:
+                fills[oid].extend(order_fills)
+
+        placement_per_unit: dict[int, float] = {}
+        for oid, order_fills in fills.items():
+            order = orders[oid]
+            if order["placed"] or not order["volume_total"]:
+                continue
+            earliest = min(order_fills)
+            first_price = earliest[3] if earliest[0].replace(tzinfo=None) < order["first"][0] else order["first"][1]
+            placement_per_unit[oid] = first_price * (
+                (broker_rate_by_character or {}).get(order["payer"]) or fallback_broker_rate)
 
         fee_entries_sorted = sorted(
             brokers_fee_entries,
@@ -2329,6 +2387,17 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
                 if journal_id is not None:
                     consumed_journal_ids.add(int(journal_id))
 
+        for oid, per_unit in placement_per_unit.items():
+            order_fills = fills[oid]
+            cluster_fee = sum(per_unit_broker_fee.get(sell[1], 0.0) for sell in order_fills
+                              if sell[1] not in order_linked_tx_ids)
+            if cluster_fee >= _PLACEMENT_SHARE * per_unit * orders[oid]["volume_total"]:
+                continue  # the fallback found its placement
+            for sell in order_fills:
+                per_unit_broker_fee[sell[1]] = per_unit_broker_fee.get(sell[1], 0.0) + per_unit * sell[4]
+                if estimated_tx_ids is not None:
+                    estimated_tx_ids.add(sell[1])
+
         return per_unit_broker_fee, consumed_journal_ids
 
     def _fee_breakdown(self, *, gross_revenue: float, journal: Any, owner_context: dict[str, Any]) -> tuple[float, float, float, str, list[str]]:
@@ -2348,7 +2417,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
         pre_computed_broker_fee = per_unit_broker_fees.get(int(sell_transaction_id)) if sell_transaction_id is not None else None
         since = owner_context.get("order_records_since")
 
-        return _corp_journal_fee_breakdown(
+        broker, tax, net, mode, notes = _corp_journal_fee_breakdown(
             gross_revenue=float(gross_revenue),
             sell_date=sell_date,
             sell_transaction_id=sell_transaction_id,
@@ -2364,6 +2433,11 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             # Without any order records the corp keeps its journal-only fees.
             estimate_broker_fee=sell_date is not None and since is not None and sell_date.replace(tzinfo=None) < since,
         )
+        if sell_transaction_id is not None and sell_transaction_id in (owner_context.get("estimated_placement_tx_ids") or ()):
+            notes.append("The sell order's placement fee was not linked from the wallet journal; it is estimated "
+                         "from its first price and the seller's broker rate.")
+            mode = "journal_plus_estimated_broker_fee" if mode == "journal_matched" else "estimated_market_fees"
+        return broker, tax, net, mode, notes
 
 
 
