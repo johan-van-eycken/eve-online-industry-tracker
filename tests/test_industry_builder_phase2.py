@@ -40,7 +40,7 @@ def test_legacy_liquidity_rows_with_levels_are_treated_as_missing() -> None:
                     "total_volume": 0,
                     "order_count": 0,
                     "fetched_at": 9999999999.0,
-                    "version": 1,
+                    "version": repo._CACHE_VERSION,
                 },
                 {
                     "hub": "jita",
@@ -54,7 +54,7 @@ def test_legacy_liquidity_rows_with_levels_are_treated_as_missing() -> None:
                     "total_volume": 0,
                     "order_count": 0,
                     "fetched_at": 9999999999.0,
-                    "version": 1,
+                    "version": repo._CACHE_VERSION,
                 },
                 {
                     "hub": "jita",
@@ -68,7 +68,7 @@ def test_legacy_liquidity_rows_with_levels_are_treated_as_missing() -> None:
                     "total_volume": 12,
                     "order_count": 1,
                     "fetched_at": 9999999999.0,
-                    "version": 1,
+                    "version": repo._CACHE_VERSION,
                 },
             ],
         )

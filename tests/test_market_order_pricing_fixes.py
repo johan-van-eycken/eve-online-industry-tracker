@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.orm import sessionmaker
 
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application.market_analysis import pricing_suggestion_service as ps
 from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.infrastructure.models import (
@@ -27,6 +28,7 @@ def _day(days_ago: int) -> str:
 def _service(factory=None, **attrs):
     svc = ps.PricingSuggestionService.__new__(ps.PricingSuggestionService)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     for name, value in attrs.items():
         setattr(svc, name, value)
     return svc

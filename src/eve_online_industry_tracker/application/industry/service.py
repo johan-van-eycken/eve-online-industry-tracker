@@ -539,11 +539,15 @@ class IndustryService(
             if not isinstance(available_owned_quantity, float):
                 available_owned_quantity = int(available_owned_quantity)
             preferred_owned_unit_cost = cls._as_float(owned_item_unit_costs.get(type_id))
+            # shortcut: the same type in several lines of one row walks the book from the top each time; share a per-row MaterialBookLedger if that matters
+            buy_notes: list[str] = []
             buy_unit_price, buy_price_source = cls._resolve_preferred_unit_value(
                 type_id=type_id,
                 type_payload=entry,
                 sell_price_map=sell_price_map,
                 adjusted_price_map=adjusted_price_map,
+                quantity=quantity - min(max(0, available_owned_quantity), quantity),
+                notes=buy_notes,
             )
 
             recommendation_action = "buy"
@@ -589,6 +593,7 @@ class IndustryService(
                     "unit_price": unit_price,
                     "buy_unit_price": buy_unit_price,
                     "price_source": price_source,
+                    "price_note": buy_notes[0] if buy_notes and buy_quantity > 0 else None,
                     "sourcing_strategy": recommendation_action,
                     "owned_cost_basis_known": (preferred_owned_unit_cost is not None),
                     "uses_unknown_owned_cost_basis": bool(
@@ -947,6 +952,8 @@ class IndustryService(
                 continue
             if existing.get("buy_unit_price") is None and leg_buy_price is not None:
                 existing["buy_unit_price"] = leg_buy_price
+            if entry.get("price_note") and not existing.get("price_note"):
+                existing["price_note"] = entry["price_note"]
             previous_quantity = int(existing.get("quantity") or 0)
             existing_line_total = IndustryService._as_float(existing.get("line_total"))
             if existing_line_total is None:
@@ -1201,12 +1208,16 @@ class IndustryService(
 
         available_owned_quantity = int(available_owned_item_quantities.get(child_type_id, 0))
         preferred_owned_unit_cost = self._as_float(owned_item_unit_costs.get(child_type_id))
+        buy_notes: list[str] = []
         buy_unit_price, buy_price_source = self._resolve_preferred_unit_value(
             type_id=child_type_id,
             type_payload=material,
             sell_price_map=sell_price_map,
             adjusted_price_map=adjusted_market_price_map,
+            quantity=child_quantity - min(max(0, available_owned_quantity), child_quantity),
+            notes=buy_notes,
         )
+        buy_price_note = buy_notes[0] if buy_notes else None
 
         owned_quantity_to_take = min(max(0, available_owned_quantity), child_quantity)
         if owned_quantity_to_take > 0:
@@ -1359,6 +1370,7 @@ class IndustryService(
                             "quantity": uncovered_child_quantity,
                             "unit_price": buy_unit_price,
                             "price_source": buy_price_source,
+                            "price_note": buy_price_note,
                             "line_total": uncovered_buy_total_cost,
                         }
                     )
@@ -1391,6 +1403,7 @@ class IndustryService(
                         "quantity": remaining_child_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "line_total": buy_total_cost,
                     }
                 )
@@ -1429,6 +1442,7 @@ class IndustryService(
                     "quantity": remaining_child_quantity,
                     "unit_price": buy_unit_price,
                     "price_source": buy_price_source,
+                    "price_note": buy_price_note,
                     "line_total": buy_total_cost,
                 }
             )
@@ -2244,12 +2258,16 @@ class IndustryService(
                 continue
             available_owned_quantity = int(available_owned_item_quantities.get(material_type_id, 0))
             preferred_owned_unit_cost = self._as_float(owned_item_unit_costs.get(material_type_id))
+            buy_notes: list[str] = []
             buy_unit_price, buy_price_source = self._resolve_preferred_unit_value(
                 type_id=material_type_id,
                 type_payload=material,
                 sell_price_map=sell_price_map,
                 adjusted_price_map=adjusted_market_price_map,
+                quantity=material_quantity - min(max(0, available_owned_quantity), material_quantity),
+                notes=buy_notes,
             )
+            buy_price_note = buy_notes[0] if buy_notes else None
             owned_quantity_to_take = min(max(0, available_owned_quantity), material_quantity)
             if owned_quantity_to_take > 0:
                 available_owned_item_quantities[material_type_id] = max(0, available_owned_quantity - owned_quantity_to_take)
@@ -2320,6 +2338,7 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "sourcing_strategy": "buy",
                         "owned_cost_basis_known": False,
                         "uses_unknown_owned_cost_basis": False,
@@ -2399,6 +2418,7 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "line_total": line_total,
                     }
                 )
@@ -2533,6 +2553,7 @@ class IndustryService(
                             "quantity": uncovered_child_quantity,
                             "unit_price": buy_unit_price,
                             "price_source": buy_price_source,
+                            "price_note": buy_price_note,
                             "line_total": uncovered_line_total,
                         }
                     )
@@ -2565,6 +2586,7 @@ class IndustryService(
                         "quantity": remaining_material_quantity,
                         "unit_price": buy_unit_price,
                         "price_source": buy_price_source,
+                        "price_note": buy_price_note,
                         "line_total": buy_total_cost,
                     }
                 )
@@ -3067,6 +3089,10 @@ class IndustryService(
         material_price_map = pricing_service.get_type_price_map(
             type_ids=material_price_type_ids, hub=normalized_market_hub, side=normalized_material_price_side,
         )
+        if normalized_material_price_side == "sell":
+            # The bought part of a material walks the Jita 4-4 sell book for its quantity.
+            for type_id, book in pricing_service.sell_books(material_price_type_ids).items():
+                material_price_map.setdefault(type_id, {})["book"] = book
         if progress_callback is not None:
             progress_callback(0.45, "Loading owned item inventory", {"stage": "inventory"})
         blueprint_copy_assets_by_type_id: dict[int, list] = {}

@@ -30,7 +30,7 @@ from eve_online_industry_tracker.infrastructure.models import (
 from eve_online_industry_tracker.application.market_analysis.market_history_service import (
     MarketHistoryService,
 )
-from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value
+from eve_online_industry_tracker.application.market_pricing.price_policy import SellBook, ccp_value, material_buy_price
 from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.industry import overview_row as orow
@@ -1458,7 +1458,13 @@ class MarketEnrichmentMixin:
         type_payload: dict[str, Any] | None,
         sell_price_map: dict[int, dict[str, Any]] | None,
         adjusted_price_map: dict[int, dict[str, Any]],
+        quantity: float | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[float | None, str | None]:
+        """The unit value of `type_id`. With a buy `quantity` and a sell-side
+        entry carrying its "book", the walk of that book for the quantity (its
+        note appended to `notes`); otherwise the entry's unit_price (the buy
+        side, and the value sums)."""
         payload = type_payload if isinstance(type_payload, dict) else {}
 
         explicit_unit_price = cls._as_float(payload.get("unit_price"))
@@ -1470,6 +1476,13 @@ class MarketEnrichmentMixin:
             return acquisition_unit_cost, "owned_asset_acquisition_cost"
 
         sell_pricing = (sell_price_map or {}).get(int(type_id)) or {}
+        book = sell_pricing.get("book")
+        if quantity is not None and isinstance(book, SellBook):
+            quote = material_buy_price(quantity, book)
+            if quote.unit_price is not None:
+                if quote.note and notes is not None:
+                    notes.append(quote.note)
+                return quote.unit_price, quote.source
         sell_unit_price = cls._as_float(sell_pricing.get("unit_price"))
         if sell_unit_price is not None and sell_unit_price > 0:
             return sell_unit_price, str(sell_pricing.get("price_source") or "market_sell_price")
@@ -1740,7 +1753,7 @@ class MarketEnrichmentMixin:
                     price_source = str(material.get("price_source") or "").lower()
                     is_certain = (
                         price_source.startswith("owned_asset_item_value")
-                        or price_source.startswith("market_")
+                        or price_source.startswith(("market_", "jita_4_4_book"))
                         or price_source.startswith("explicit")
                     )
                     if is_certain:
@@ -1775,7 +1788,7 @@ class MarketEnrichmentMixin:
                         invention_material_cost += line_total
                         invention_priced_count += 1
                         price_source = str(material.get("price_source") or "").lower()
-                        if price_source.startswith(("owned_asset_item_value", "market_", "explicit")):
+                        if price_source.startswith(("owned_asset_item_value", "market_", "jita_4_4_book", "explicit")):
                             certain_material_cost += line_total
                         else:
                             estimated_material_cost += line_total

@@ -164,6 +164,7 @@ def _render_profitability_drilldown(filtered_overview_rows: list[dict[str, Any]]
                         "Unit Price": material.get("unit_price"),
                         "Line Total": material.get("line_total"),
                         "Source": material.get("price_source"),
+                        "Note": material.get("price_note") or "",
                         "Est. Cost?": "⚠ est." if bool(material.get("uses_unknown_owned_cost_basis")) else "",
                     }
                     for material in procurement_materials.values()
@@ -176,6 +177,7 @@ def _render_profitability_drilldown(filtered_overview_rows: list[dict[str, Any]]
                         "Unit Price": material.get("unit_price"),
                         "Line Total": material.get("line_total"),
                         "Source": material.get("price_source"),
+                        "Note": material.get("price_note") or "",
                         "Est. Cost?": "⚠ no price" if material.get("unit_price") is None else "",
                     }
                     for material in invention_materials.values()

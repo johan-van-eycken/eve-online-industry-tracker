@@ -5,7 +5,7 @@ import statistics
 import time
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -13,9 +13,11 @@ from config.schemas import CONFIG_SCHEMA
 from eve_online_industry_tracker.application.errors import ServiceError
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
+from eve_online_industry_tracker.infrastructure.models import CharacterMarketOrdersModel, CorporationMarketOrdersModel
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as market_orderbook_cache_repo
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
-from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS, JITA
+from eve_online_industry_tracker.application.market_pricing.price_policy import SellBook
+from eve_online_industry_tracker.domain.eve_constants import JITA, JITA_4_4_STATION_ID, MARKET_HUBS
 
 
 ProgressCallback = Callable[[float, str, dict[str, Any] | None], None]
@@ -160,14 +162,13 @@ class MarketPricingService:
         station_id: int,
         side: str,
     ) -> dict[int, list[tuple[float, int]]]:
+        """The full station book of each type, best price first; readers slice to orderbook_depth."""
         normalized_side = self.normalize_order_side(side)
-        depth = self.orderbook_depth()
         out: dict[int, list[tuple[float, int]]] = {}
         skipped = 0
         skipped_type_ids: set[int] = set()
         for type_id, rows in (order_books or {}).items():
-            # Read every row at the station first: an unreadable one is skipped (counted),
-            # so it neither breaks the sort nor takes one of the `depth` levels.
+            # An unreadable row is skipped (counted), so it neither breaks the sort nor takes a level.
             readable: list[tuple[float, int]] = []
             for row in rows or []:
                 location_id = readable_int(row.get("location_id")) if isinstance(row, dict) else None
@@ -187,7 +188,7 @@ class MarketPricingService:
                     continue  # a filled order: nothing left to buy or sell
                 readable.append((price, volume))
             readable.sort(key=lambda level: level[0], reverse=normalized_side == "buy")
-            out[int(type_id)] = readable[:depth]
+            out[int(type_id)] = readable
         if skipped:
             logging.warning(
                 "Market order book (%s, station %s): skipped %d unreadable row(s) (no readable location, "
@@ -678,6 +679,78 @@ class MarketPricingService:
 
         result.update(fetched_results)
         return result
+
+    @staticmethod
+    def without_own_orders(
+        app_session: Any, levels_by_type: Mapping[int, list[Any]], *, is_buy: bool = False,
+    ) -> dict[int, list[list[float]]]:
+        """The Jita 4-4 levels of one side per type minus our own open orders of
+        that side there (every tracked corp and pilot; an order seen from both
+        counted once): a level holding only our units is dropped."""
+        if not levels_by_type:
+            return {}
+        own: dict[int, tuple[int, float, int]] = {}
+        for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
+            for order in app_session.query(model).filter(
+                model.type_id.in_([int(t) for t in levels_by_type]), model.is_buy_order == bool(is_buy),
+                model.location_id == JITA_4_4_STATION_ID,
+            ):
+                if order.price and order.volume_remain:
+                    own[int(order.order_id)] = (int(order.type_id), float(order.price), int(order.volume_remain))
+        by_price: dict[tuple[int, float], int] = {}
+        for type_id, price, units in own.values():
+            by_price[(type_id, price)] = by_price.get((type_id, price), 0) + units
+        out: dict[int, list[list[float]]] = {}
+        for type_id, levels in levels_by_type.items():
+            out[int(type_id)] = [
+                [float(price), int(volume) - by_price.get((int(type_id), float(price)), 0)]
+                for price, volume in levels
+                if int(volume) - by_price.get((int(type_id), float(price)), 0) > 0
+            ]
+        return out
+
+    def sell_books(self, type_ids: list[int]) -> dict[int, SellBook]:
+        """The full Jita 4-4 sell book of each type, our own orders left out,
+        with its VWAP over planner_vwap_days. A failed fetch gives no levels
+        and its reason. Empty without an ESI service, like get_type_price_map."""
+        # Imported here: market_history_service imports this package (a cycle at import time).
+        from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
+
+        ids = sorted({int(t) for t in (type_ids or []) if int(t) > 0})
+        if not ids or getattr(self._state, "esi_service", None) is None:
+            return {}
+        # Fetches and caches the books that are not cached; their failures carry the reason.
+        prices = self.get_type_price_map(type_ids=ids, hub=JITA, side="sell")
+        if not prices:
+            return {}
+        hub = self._market_hub_context(JITA)
+        app_session = self._sessions.app_session()
+        try:
+            views = market_orderbook_cache_repo.get_views(
+                app_session, hub=hub["hub"], region_id=hub["region_id"], station_id=hub["station_id"], side="sell",
+                at_hub=True, type_ids=ids, ttl_seconds=self.material_price_cache_ttl_seconds(),
+            )
+            levels = self.without_own_orders(
+                app_session, {t: sorted(view["levels"], key=lambda lv: lv[0]) for t, view in views.items()})
+        finally:
+            try:
+                app_session.close()
+            except SQLAlchemyError:
+                pass
+        vwaps = MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
+            ids, region_id=hub["region_id"], trading_days=int(self._admin_value("daily_planner", "planner_vwap_days")))
+        out: dict[int, SellBook] = {}
+        for type_id in ids:
+            reason = (prices.get(type_id) or {}).get("price_unavailable_reason")
+            if type_id not in levels and reason is None:
+                reason = "order book not cached"
+            out[type_id] = SellBook(
+                levels=tuple((float(p), int(v)) for p, v in levels.get(type_id, [])),
+                vwap=vwaps.get(type_id),
+                fetched_at=(views.get(type_id) or {}).get("fetched_at"),
+                unknown_reason=reason,
+            )
+        return out
 
     def get_material_sell_price_map(
         self,

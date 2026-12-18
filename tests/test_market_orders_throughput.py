@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.orm import sessionmaker
 
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application.market_analysis import pricing_suggestion_service as ps
 from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as view_repo
@@ -46,6 +47,7 @@ def test_own_buy_orders_are_no_buyers(app_engine):
     session.close()
     svc = Service.__new__(Service)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     assert [tuple(lv) for lv in svc._get_buy_levels(type_id=34)] == [(9.0, 10)]
 
 

@@ -1,4 +1,12 @@
-from eve_online_industry_tracker.application.market_pricing.price_policy import ccp_value, ccp_value_map
+import pytest
+
+from eve_online_industry_tracker.application.market_pricing.price_policy import (
+    MaterialBookLedger,
+    SellBook,
+    ccp_value,
+    ccp_value_map,
+    material_buy_price,
+)
 
 
 def test_eiv_is_adjusted_only():
@@ -22,3 +30,45 @@ def test_map_skips_rows_without_type_or_value():
             {"type_id": 35}, "junk", {"type_id": "36", "adjusted_price": "2.5"}]
     assert ccp_value_map(rows, "valuation") == {34: 5.0, 36: 2.5}
     assert ccp_value_map(None, "eiv") == {}
+
+
+BOOK = SellBook(levels=((10.0, 100), (12.0, 100)), vwap=11.0, fetched_at=None, unknown_reason=None)
+
+
+def test_the_walk_prices_exactly_the_needed_units():
+    q = material_buy_price(150, BOOK)
+    assert (q.unit_price, q.source) == (pytest.approx((100*10 + 50*12) / 150), "jita_4_4_book")
+
+
+def test_units_the_book_lacks_are_priced_at_vwap_with_the_reason():
+    q = material_buy_price(500, BOOK)            # 200 of 500 listed
+    assert q.unit_price == pytest.approx((1000 + 1200 + 300*11) / 500)
+    assert (q.source, q.note) == ("jita_4_4_book+vwap", "Jita 4-4 book holds 200 of 500")
+
+
+def test_no_asks_is_priced_at_vwap():
+    assert material_buy_price(500, SellBook((), 11.0, None, None)).unit_price == 11.0
+
+
+def test_cost_never_falls_when_the_quantity_rises():
+    book = SellBook(levels=((10.0, 100), (30.0, 100)), vwap=11.0, fetched_at=None, unknown_reason=None)
+    costs = [material_buy_price(q, book).unit_price * q for q in range(1, 450)]
+    assert all(b >= a for a, b in zip(costs, costs[1:]))
+
+
+def test_an_ask_above_three_times_vwap_is_not_walked():
+    troll = SellBook(levels=((10.0, 90), (330.0, 10)), vwap=10.0, fetched_at=None, unknown_reason=None)
+    assert material_buy_price(100, troll).unit_price == pytest.approx(10.0)
+
+
+def test_no_book_and_no_vwap_is_unknown():
+    assert material_buy_price(5, SellBook((), None, None, "ESI 503")).unit_price is None
+
+
+def test_the_ledger_takes_only_the_walked_units_and_records_the_spend():
+    ledger = MaterialBookLedger({34: BOOK})
+    assert ledger.take(34, 60).unit_price == 10.0
+    assert ledger.take(34, 60).unit_price == pytest.approx((40*10 + 20*12) / 60)
+    ledger.take(34, 100)                         # 80 walked, 20 at vwap
+    assert ledger.peek(34, 10).unit_price == 11.0
+    assert (ledger.bought[34], ledger.spent[34]) == (220, pytest.approx(600 + 640 + 80*12 + 20*11))

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application.market_analysis import pricing_suggestion_service as ps
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as view_repo
 
@@ -14,6 +15,7 @@ from eve_online_industry_tracker.infrastructure.persistence import market_orderb
 def _service(factory):
     svc = ps.PricingSuggestionService.__new__(ps.PricingSuggestionService)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     return svc
 
 

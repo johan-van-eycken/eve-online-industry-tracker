@@ -7,6 +7,7 @@ from datetime import date
 
 from sqlalchemy.orm import sessionmaker
 
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.infrastructure.models import MarketBuyBookSnapshotModel
 from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo as repo
 
@@ -49,6 +50,7 @@ def test_market_orders_buy_levels_record_a_snapshot_and_tell_unknown_apart(app_e
     session.commit()
     svc = PricingSuggestionService.__new__(PricingSuggestionService)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     assert svc._get_buy_levels(type_id=34) == [[10.0, 5], [9.0, 10]]
     assert svc._buy_levels_unknown_reason(34) is None
     assert svc._buy_levels_unknown_reason(35) is None          # cached, no buyers
@@ -72,6 +74,7 @@ def _market_orders(app_engine, views):
     session.close()
     svc = PricingSuggestionService.__new__(PricingSuggestionService)
     svc._sessions = SimpleNamespace(app_session=factory)
+    svc._market_pricing = MarketPricingService(state=None)  # orderbook_depth at its schema default
     return svc, factory
 
 

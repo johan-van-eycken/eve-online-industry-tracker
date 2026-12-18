@@ -542,42 +542,15 @@ class PricingSuggestionService:
                     side="sell", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
-                    return self._without_own_orders(
-                        app_session, type_id, sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0]))
+                    # The top orderbook_depth levels first, then our own orders out: the advice reads as it always did.
+                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0])[: self._market_pricing.orderbook_depth()]
+                    return MarketPricingService.without_own_orders(app_session, {int(type_id): levels})[int(type_id)]
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
             # Without them there is no gap positioning, front-of-queue guard or seller concentration.
             logging.warning("Pricing suggestion: cached order book levels of type %s unavailable: %s", type_id, exc)
         return []
-
-    @staticmethod
-    def _without_own_orders(app_session: Any, type_id: int, levels: list[Any], *,
-                            is_buy: bool = False) -> list[list[float]]:
-        """The Jita 4-4 levels of one side minus our own open orders of that
-        side there (every tracked corp and pilot; an order seen from both
-        counted once): a level holding only our units is dropped."""
-        from eve_online_industry_tracker.infrastructure.models import (
-            CharacterMarketOrdersModel,
-            CorporationMarketOrdersModel,
-        )
-        own: dict[int, tuple[float, int]] = {}
-        for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
-            for order in app_session.query(model).filter(
-                model.type_id == type_id, model.is_buy_order == bool(is_buy),
-                model.location_id == JITA_4_4_STATION_ID,
-            ):
-                if order.price and order.volume_remain:
-                    own[int(order.order_id)] = (float(order.price), int(order.volume_remain))
-        by_price: dict[float, int] = {}
-        for price, units in own.values():
-            by_price[price] = by_price.get(price, 0) + units
-        out = []
-        for price, volume in levels:
-            left = int(volume) - by_price.get(float(price), 0)
-            if left > 0:
-                out.append([float(price), left])
-        return out
 
     def _planner_setting(self, key: str) -> Any:
         """A daily_planner admin setting, as the planner reads it (schema default without settings)."""
@@ -602,8 +575,9 @@ class PricingSuggestionService:
                     side="buy", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
-                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])
-                    return self._without_own_orders(app_session, type_id, levels, is_buy=True), None
+                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])[: self._market_pricing.orderbook_depth()]
+                    return MarketPricingService.without_own_orders(
+                        app_session, {int(type_id): levels}, is_buy=True)[int(type_id)], None
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
@@ -628,7 +602,7 @@ class PricingSuggestionService:
         if levels is None:
             return [], reason
         from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
-        # The cached view was already cut to orderbook_depth when it was written.
+        # _read_buy_levels cut the cached view to orderbook_depth.
         market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels),
                                             only_if_new=True)
         return levels, None
