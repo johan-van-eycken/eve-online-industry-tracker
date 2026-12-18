@@ -130,3 +130,11 @@ class MaterialBookLedger:
             self.spent[type_id] = self.spent.get(type_id, 0.0) + quote.unit_price * float(quantity)
             self.bought[type_id] = self.bought.get(type_id, 0.0) + float(quantity)
         return quote
+
+
+def product_sell_price(vwap: float | None, spot: float | None) -> tuple[float | None, str | None]:
+    """What a product sells at: the lower known price of the recent trades (vwap)
+    and the cheapest competitor ask at Jita 4-4 (spot), with which one it was."""
+    known = [(price, source) for price, source in ((vwap, "vwap"), (spot, "spot"))
+             if price is not None and price > 0]
+    return min(known, key=lambda c: c[0]) if known else (None, None)

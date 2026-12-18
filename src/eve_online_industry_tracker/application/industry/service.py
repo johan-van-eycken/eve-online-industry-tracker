@@ -265,54 +265,6 @@ class IndustryService(
             return ADMIN_SETTINGS_SCHEMA[category]["settings"][key]["default"]
         return admin.get(category, key)
 
-    def _priced_at_recent_trades(self, price_map: dict, hub: str) -> dict:
-        """The product sell prices at the planner's sale price
-        (ProfitabilityScorer._sell_price): the lower of the market depth
-        cache's recent trade price (vwap_5d) and its cheapest sell order
-        without our own (spot_sell_price), so the overview and the Daily
-        Planner show the same margin. A type without a cache row is priced at
-        the lower of its order book and the average of its last planner_vwap_days
-        trading days within 30 days (market history), so one troll order does not
-        price it (Target Painter I at ~1M, trading at 61-98K, 2026-11-23); it
-        keeps the order book without a recent trade. The order-book price
-        stays as order_book_unit_price."""
-        from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel
-        type_ids = [int(t) for t in price_map]
-        if not type_ids:
-            return price_map
-        region_id = MarketPricingService.MARKET_HUBS.get(hub, {}).get("region_id")
-        session = self._sessions.app_session()
-        try:
-            depth = {
-                int(r.type_id): r for r in session.query(MarketDepthCacheModel).filter(
-                    MarketDepthCacheModel.type_id.in_(type_ids), MarketDepthCacheModel.hub == hub,
-                ).all()
-            }
-        finally:
-            session.close()
-        missing = [t for t in type_ids if t not in depth]
-        history = (MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
-            missing, region_id=region_id, trading_days=int(self._adm("daily_planner", "planner_vwap_days")))
-            if missing and region_id is not None else {})
-        out = dict(price_map)
-        for type_id, entry in price_map.items():
-            if not isinstance(entry, dict):
-                continue
-            book = self._as_float(entry.get("unit_price"))
-            row = depth.get(int(type_id))
-            if row is not None:
-                candidates = [("market_depth:vwap_5d", self._as_float(row.vwap_5d)),
-                              ("market_depth:spot_sell_price", self._as_float(row.spot_sell_price))]
-            else:
-                vwap = history.get(int(type_id))
-                candidates = [("market_history:vwap_5d", vwap), ("order_book", book)] if vwap else []
-            candidates = [(source, price) for source, price in candidates if price is not None and price > 0]
-            if not candidates:
-                continue
-            source, price = min(candidates, key=lambda c: c[1])
-            out[type_id] = {**entry, "unit_price": price, "price_source": source, "order_book_unit_price": book}
-        return out
-
     @staticmethod
     def _exclude_from_product_overview(row: dict[str, Any]) -> bool:
         type_name = str(row.get("type_name") or "").strip().lower()
@@ -3083,7 +3035,8 @@ class IndustryService(
             type_ids=product_sell_price_type_ids, hub=normalized_market_hub, side=normalized_product_price_side,
         )
         if normalized_product_price_side == "sell":
-            product_sell_price_map = self._priced_at_recent_trades(product_sell_price_map, normalized_market_hub)
+            product_sell_price_map = pricing_service.product_prices(
+                product_sell_price_map, normalized_market_hub)
         if progress_callback is not None:
             progress_callback(0.30, "Fetching material prices from market hub", {"stage": "material_prices", "product_types": len(product_sell_price_type_ids), "material_types": len(material_price_type_ids)})
         material_price_map = pricing_service.get_type_price_map(

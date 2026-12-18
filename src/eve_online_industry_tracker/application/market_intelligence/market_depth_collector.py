@@ -310,6 +310,14 @@ class MarketDepthCollector:
             logging.warning("MarketDepthCollector: type_id=%s could not be marked stale (%s): %s",
                             type_id, reason, exc)
 
+    @staticmethod
+    def _spot_at_station(orders: list[dict], own_ids: set[int], station_id: int) -> float | None:
+        """The lowest competitor ask at the hub station: our own asking price is
+        no market price, and an ask at another station of the region is not sold at the hub."""
+        prices = [o["price"] for o in orders
+                  if o.get("order_id") not in own_ids and o.get("location_id") == station_id]
+        return min(prices) if prices else None
+
     def _process_type(
         self, *, type_id: int, orders: list[dict], hub: str, region_id: int, sigma: float, vwap_days: int,
         corp_ids: set[int], character_ids: set[int],
@@ -321,7 +329,8 @@ class MarketDepthCollector:
             units = readable_int(order.get("volume_remain")) if isinstance(order, dict) else None
             if price is None or price <= 0 or units is None:
                 continue
-            readable.append({"price": price, "volume_remain": units, "order_id": order.get("order_id")})
+            readable.append({"price": price, "volume_remain": units, "order_id": order.get("order_id"),
+                             "location_id": order.get("location_id")})
         if len(readable) < len(orders):
             logging.warning("MarketDepthCollector: type_id=%s skipped %d of %d sell order(s) with an unreadable "
                             "price or volume", type_id, len(orders) - len(readable), len(orders))
@@ -353,10 +362,8 @@ class MarketDepthCollector:
         own_units = sum(int(getattr(r, "volume_remain", 0) or 0) for r in own_orders)
         competitor_units = max(0, total_units - own_units)
 
-        # Spot price = the lowest competitor price: our own asking price is no market price
         own_ids = {int(r.order_id) for r in own_orders if getattr(r, "order_id", None) is not None}
-        competitor_prices = [o["price"] for o in orders if o.get("order_id") not in own_ids]
-        spot_sell_price: float | None = min(competitor_prices) if competitor_prices else None
+        spot_sell_price = self._spot_at_station(orders, own_ids, MARKET_HUBS[hub]["station_id"])
 
         # VWAP
         # None without a recent trade: an asking price is no trade price

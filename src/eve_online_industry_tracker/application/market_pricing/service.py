@@ -16,7 +16,7 @@ from eve_online_industry_tracker.application.market_pricing.order_values import 
 from eve_online_industry_tracker.infrastructure.models import CharacterMarketOrdersModel, CorporationMarketOrdersModel
 from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo as market_orderbook_cache_repo
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
-from eve_online_industry_tracker.application.market_pricing.price_policy import SellBook
+from eve_online_industry_tracker.application.market_pricing.price_policy import SellBook, product_sell_price
 from eve_online_industry_tracker.domain.eve_constants import JITA, JITA_4_4_STATION_ID, MARKET_HUBS
 
 
@@ -750,6 +750,55 @@ class MarketPricingService:
                 fetched_at=(views.get(type_id) or {}).get("fetched_at"),
                 unknown_reason=reason,
             )
+        return out
+
+    def product_prices(self, price_map: dict[int, dict], hub: str) -> dict[int, dict]:
+        """The product sell prices at the planner's sale price: product_sell_price
+        of the market depth cache's recent trade price (vwap_5d) and its Jita 4-4
+        competitor ask (spot_sell_price), so the overview and the Daily Planner show
+        the same margin. A type without a cache row uses the average of its last
+        planner_vwap_days trading days within 30 days (market history) and the
+        cheapest ask of its Jita 4-4 book without our own, so one troll order does
+        not price it (Target Painter I at ~1M, trading at 61-98K, 2026-11-23). A type
+        with neither keeps its entry. The earlier price stays as order_book_unit_price."""
+        from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
+        from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel
+
+        type_ids = [int(t) for t in price_map]
+        if not type_ids:
+            return price_map
+        session = self._sessions.app_session()
+        try:
+            depth = {
+                int(r.type_id): r for r in session.query(MarketDepthCacheModel).filter(
+                    MarketDepthCacheModel.type_id.in_(type_ids), MarketDepthCacheModel.hub == hub,
+                ).all()
+            }
+        finally:
+            session.close()
+        missing = [t for t in type_ids if t not in depth]
+        region_id = MARKET_HUBS.get(hub, {}).get("region_id")
+        history = (MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
+            missing, region_id=region_id, trading_days=int(self._admin_value("daily_planner", "planner_vwap_days")))
+            if missing and region_id is not None else {})
+        books = self.sell_books(missing) if missing else {}
+        out = dict(price_map)
+        for type_id, entry in price_map.items():
+            if not isinstance(entry, dict):
+                continue
+            row = depth.get(int(type_id))
+            if row is not None:
+                vwap, spot = readable_number(row.vwap_5d), readable_number(row.spot_sell_price)
+                sources = {"vwap": "market_depth:vwap_5d", "spot": "market_depth:spot_sell_price"}
+            else:
+                book = books.get(int(type_id))
+                vwap, spot = history.get(int(type_id)), (book.levels[0][0] if book and book.levels else None)
+                sources = {"vwap": "market_history:vwap_5d", "spot": "order_book"}
+            price, which = product_sell_price(vwap, spot)
+            if price is None:
+                continue
+            out[type_id] = {**entry, "unit_price": price, "price_source": sources[which],
+                            "order_book_unit_price": readable_number(entry.get("unit_price"))}
         return out
 
     def get_material_sell_price_map(

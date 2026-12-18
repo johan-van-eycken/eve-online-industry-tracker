@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from eve_online_industry_tracker.application.industry.service import IndustryService
+from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.infrastructure.models import MarketDepthCacheModel, MarketHistoryModel
 
@@ -37,9 +37,9 @@ def test_a_zero_volume_day_is_not_counted_as_a_trading_day(app_engine):
 def test_the_overview_fallback_follows_planner_vwap_days(app_engine):
     factory = sessionmaker(bind=app_engine, future=True)
     _seed(factory, [(4, 1, 10, 100), (4, 2, 12, 100), (4, 3, 40, 100)])
-    service = object.__new__(IndustryService)
+    service = object.__new__(MarketPricingService)
     service._sessions = SimpleNamespace(app_session=factory)
     service._state = SimpleNamespace(admin_settings=SimpleNamespace(get=lambda category, key: 2))
-    out = service._priced_at_recent_trades({4: {"unit_price": 1_000_000.0}}, "jita")
+    out = service.product_prices({4: {"unit_price": 1_000_000.0}}, "jita")
     assert out[4]["unit_price"] == pytest.approx(11.0)
     assert out[4]["price_source"] == "market_history:vwap_5d"
