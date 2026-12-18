@@ -16,13 +16,15 @@ _FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def ccp_value(row: Mapping[str, Any] | None, purpose: CcpPurpose) -> float | None:
-    """The ESI /markets/prices value of `row` for `purpose`; only values > 0 count."""
+    """The ESI /markets/prices value of `row` for `purpose`. A valuation counts
+    only values > 0; an EIV also takes 0, as ESI reports 0.0 for some inputs
+    (e.g. Zero-Point Condensate) and the game's job cost counts them as 0."""
     if not isinstance(row, Mapping):
         return None
     for field in _FIELDS[purpose]:
         value = readable_number(row.get(field))
-        if value is not None and value > 0:
-            return value
+        if value is not None and (value > 0 or (purpose == "eiv" and value == 0)):
+            return float(value)
     return None
 
 

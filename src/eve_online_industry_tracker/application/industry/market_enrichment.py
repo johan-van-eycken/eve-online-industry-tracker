@@ -1375,7 +1375,7 @@ class MarketEnrichmentMixin:
         pricing = adjusted_price_map.get(int(type_id)) or {}
         average = ccp_value({"average_price": pricing.get("average_price")}, "valuation")
         value = average if average is not None else ccp_value(pricing, "eiv")
-        if value is not None:
+        if value:  # an adjusted price of 0 is a valid EIV, not a reference value
             return value, "esi_average_price" if average is not None else "esi_adjusted_price"
         number = cls._as_float((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None)
         if number is not None:

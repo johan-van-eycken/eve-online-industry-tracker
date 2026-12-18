@@ -142,6 +142,7 @@ def test_a_rejected_nested_part_build_buys_the_whole_remainder_at_its_walk(monke
     ({"average_price": 0.0, "adjusted_price": 10.0}, (10.0, "esi_adjusted_price")),
     ({"adjusted_price": 10.0}, (10.0, "esi_adjusted_price")),
     ({}, (3.0, "sde_base_price")),
+    ({"average_price": 0.0, "adjusted_price": 0.0}, (3.0, "sde_base_price")),
 ])
 def test_the_reference_price_is_the_average_first_with_its_label(pricing, expected):
     assert IndustryService._reference_unit_price(

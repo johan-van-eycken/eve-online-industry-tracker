@@ -14,6 +14,13 @@ def test_eiv_is_adjusted_only():
     assert ccp_value({"average_price": 5.0, "adjusted_price": 4.0}, "eiv") == 4.0
 
 
+def test_an_adjusted_price_of_zero_is_a_real_eiv_of_zero():
+    # ESI reports 0.0 for e.g. Zero-Point Condensate; the game's job cost counts it as 0.
+    assert ccp_value({"adjusted_price": 0.0}, "eiv") == 0.0
+    assert ccp_value({"adjusted_price": 0}, "eiv") == 0.0
+    assert ccp_value({"average_price": 0.0, "adjusted_price": 0.0}, "valuation") is None
+
+
 def test_valuation_is_average_then_adjusted():
     assert ccp_value({"average_price": 5.0, "adjusted_price": 4.0}, "valuation") == 5.0
     assert ccp_value({"average_price": 0, "adjusted_price": 4.0}, "valuation") == 4.0
