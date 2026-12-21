@@ -115,8 +115,8 @@ def test_known_and_unknown_both_shown_and_no_war_shows_nothing(monkeypatch):
 def test_alliance_war_banner_when_corp_id_absent(monkeypatch):
     fake = FakeSt()
     monkeypatch.setattr(war_banner, "st", fake)
-    war = _war(defender_corp=None, defender_alliance_id=ALLIANCE)
-    render_war_banners(_row([war], alliance_id=ALLIANCE), now=NOW)
+    war = _war(defender_corporation_id=None, defender_alliance_id=ALLIANCE)
+    render_war_banners(_row([war], alliance_id=ALLIANCE, corporation_id=98000077), now=NOW)
     assert [level for level, _ in fake.calls] == ["error"]
     assert "AT WAR: Black Flag [aggressor]" in fake.calls[0][1]
 
@@ -124,7 +124,6 @@ def test_alliance_war_banner_when_corp_id_absent(monkeypatch):
 def test_ended_war_as_ally_shows_the_aggressor_as_opponent():
     war = _war(1, started=NOW - timedelta(days=9), finished=NOW - timedelta(days=1),
                defender_corporation_id=98000003, allies_json=[{"corporation_id": CORP, "alliance_id": None}])
-    war["defender_corporation_id"] = 98000003
     [row] = wars_table_rows([war], CORP, None, NOW)
     assert (row["Opponent"], row["Their role"], row["Status"]) == ("Black Flag", "aggressor", "ended")
 
