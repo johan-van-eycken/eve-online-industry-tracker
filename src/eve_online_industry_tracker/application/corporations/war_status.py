@@ -12,12 +12,20 @@ from typing import Any, Iterable, Optional
 
 import yaml
 
-WAR_NOTIFICATION_TYPES = frozenset({
-    "CorpWarDeclaredV2Msg", "CorpWarDeclaredMsg", "AllWarDeclaredMsg", "WarDeclared", "WarAdopted",
-    "WarInherited", "WarRetractedByConcord", "WarInvalid", "MutualWarExpired", "WarSurrenderOfferMsg",
-    "CorpWarSurrenderMsg", "AllWarSurrenderMsg", "WarConcordInvalidates", "WarHQRemovedFromSpace",
-    "WarEndedHqSecurityDrop", "WarAllyOfferDeclinedMsg",
+# ESI war notifications carry no war id: only the pair (declaredByID aggressor, againstID defender),
+# each a corporation or an alliance id. Both the current names and the older *Msg spellings are listed.
+WAR_DECLARED_TYPES = frozenset({
+    "CorpWarDeclaredV2", "AllianceWarDeclaredV2",
+    "CorpWarDeclaredV2Msg", "CorpWarDeclaredMsg", "AllWarDeclaredMsg", "WarDeclared", "WarAdopted", "WarInherited",
 })
+WAR_ENDED_TYPES = frozenset({
+    "WarRetractedByConcord", "WarInvalid", "MutualWarExpired", "WarConcordInvalidates", "WarHQRemovedFromSpace",
+    "WarEndedHqSecurityDrop", "CorpWarSurrenderMsg", "AllWarSurrenderMsg",
+    "CorpWarRetractedMsg", "AllWarRetractedMsg", "CorpWarInvalidatedMsg", "AllWarInvalidatedMsg", "WarRetracted",
+})
+# Offers and declined allies end or start nothing; they never make the status unknown.
+WAR_INFO_TYPES = frozenset({"WarSurrenderOfferMsg", "WarAllyOfferDeclinedMsg"})
+WAR_NOTIFICATION_TYPES = WAR_DECLARED_TYPES | WAR_ENDED_TYPES | WAR_INFO_TYPES
 STRUCTURE_NOTIFICATION_TYPES = frozenset({
     "StructureUnderAttack", "StructureLostShields", "StructureLostArmor", "StructureDestroyed",
     "StructureWentLowPower", "StructureWentHighPower", "StructureServicesOffline", "StructureFuelAlert",
@@ -44,17 +52,6 @@ def _first_int(data: dict, *keys: str) -> Optional[int]:
     return None
 
 
-# ESI war notifications carry no war id: only the pair (declaredByID aggressor, againstID defender),
-# each a corporation or an alliance id.
-WAR_DECLARED_TYPES = frozenset({
-    "CorpWarDeclaredV2Msg", "CorpWarDeclaredMsg", "AllWarDeclaredMsg", "WarDeclared", "WarAdopted", "WarInherited",
-})
-WAR_ENDED_TYPES = frozenset({
-    "WarRetractedByConcord", "WarInvalid", "MutualWarExpired", "WarConcordInvalidates", "WarHQRemovedFromSpace",
-    "WarEndedHqSecurityDrop", "CorpWarSurrenderMsg", "AllWarSurrenderMsg",
-})
-# Offers and declined allies end or start nothing; they never make the status unknown.
-WAR_INFO_TYPES = WAR_NOTIFICATION_TYPES - WAR_DECLARED_TYPES - WAR_ENDED_TYPES
 SAME_WAR_DECLARED_WITHIN = timedelta(days=1)
 
 
@@ -110,7 +107,7 @@ def wars_from_notifications(notifications: Iterable[dict], *, alliance_id: Optio
     ends: list[dict] = []
     unreadable: set[str] = set()
     for n in notifications:
-        kind = n.get("type")
+        kind = (n.get("type") or "").strip()  # ESI sends "WarAdopted " with a trailing space
         if kind not in WAR_DECLARED_TYPES and kind not in WAR_ENDED_TYPES:
             continue
         text = _text(n)
@@ -133,11 +130,17 @@ def wars_from_notifications(notifications: Iterable[dict], *, alliance_id: Optio
             return {f"{prefix}_corporation_id": None, f"{prefix}_alliance_id": None, f"{prefix}_{column}": entity_id}
 
         war_id = synthetic_war_id(aggressor, defender, declared)
-        wars[war_id] = {
+        war = {
             "war_id": war_id, **side("aggressor", aggressor), **side("defender", defender),
             "declared": declared, "started": _iso(started), "finished": None, "retracted": None,
             "mutual": None, "open_for_allies": None, "allies_json": [],
         }
+        # Two declarations of one war (e.g. WarDeclared and AllWarDeclaredMsg): keep the earliest.
+        twin = next((w for w in wars.values() if same_war(w, war)), None)
+        if twin is None or declared < twin["declared"]:
+            if twin is not None:
+                del wars[twin["war_id"]]
+            wars[war_id] = war
     for war in wars.values():
         war["finished"] = war_end(war, ends)
     return list(wars.values()), ends, unreadable

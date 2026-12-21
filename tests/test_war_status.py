@@ -36,7 +36,7 @@ def _filetime(dt: datetime) -> int:
     return int((dt.timestamp() + 11644473600) * 10_000_000)
 
 
-def _declared(ts: datetime, *, against=ALLIANCE, by=98000002, extra="delayHours: 24\n", kind="CorpWarDeclaredV2Msg", nid=1):
+def _declared(ts: datetime, *, against=ALLIANCE, by=98000002, extra="delayHours: 24\n", kind="CorpWarDeclaredV2", nid=1):
     """Real-shaped: ESI war notifications carry no war id."""
     return {"notification_id": nid, "type": kind, "timestamp": _iso(ts),
             "text": f"againstID: {against}\ncost: 100000000\ndeclaredByID: {by}\n{extra}hostileState: 0\n"}
@@ -229,9 +229,48 @@ def test_refresh_wars_matches_the_real_war_id_and_then_reads_it_by_id(app_sessio
 
 
 def test_an_unreadable_war_notification_makes_the_status_unknown(app_session) -> None:
-    bad = {"notification_id": 1, "type": "CorpWarDeclaredV2Msg", "timestamp": _iso(NOW), "text": "cost: 0\n"}
+    bad = {"notification_id": 1, "type": "CorpWarDeclaredV2", "timestamp": _iso(NOW), "text": "cost: 0\n"}
     corp = _corp(app_session, _WarEsi([bad]), NAMES)
 
     corp.refresh_wars()
 
-    assert corp.war_status_unknown_reason == "war notification(s) could not be read: CorpWarDeclaredV2Msg"
+    assert corp.war_status_unknown_reason == "war notification(s) could not be read: CorpWarDeclaredV2"
+
+
+@pytest.mark.parametrize("kind", ["CorpWarRetractedMsg", "AllWarRetractedMsg", "CorpWarInvalidatedMsg", "AllWarInvalidatedMsg", "WarRetracted"])
+def test_retracted_and_invalidated_notifications_end_the_war(kind) -> None:
+    ended = NOW - timedelta(hours=1)
+    notifications = [
+        _declared(NOW - timedelta(days=3)),
+        {"notification_id": 2, "type": kind, "timestamp": _iso(ended), "text": f"againstID: {ALLIANCE}\ndeclaredByID: 98000002\n"},
+    ]
+    wars, _, unreadable = wars_from_notifications(notifications, alliance_id=ALLIANCE)
+    assert (wars[0]["finished"], unreadable) == (_iso(ended), set())
+
+
+@pytest.mark.parametrize("kind", ["CorpWarDeclaredV2", "AllianceWarDeclaredV2", "WarAdopted ", "CorpWarDeclaredV2Msg"])
+def test_the_real_declaration_type_names_build_a_war(kind) -> None:
+    wars, _, unreadable = wars_from_notifications([_declared(NOW - timedelta(hours=8), kind=kind)], alliance_id=ALLIANCE)
+    assert (len(wars), unreadable) == (1, set())
+
+
+def test_two_declarations_of_one_war_give_one_war(app_session) -> None:
+    notifications = [
+        _declared(NOW - timedelta(hours=8), kind="WarDeclared", nid=1),
+        _declared(NOW - timedelta(hours=8) + timedelta(minutes=2), kind="AllWarDeclaredMsg", nid=2),
+    ]
+    built, _, _ = wars_from_notifications(notifications, alliance_id=ALLIANCE)
+    assert len(built) == 1
+
+    esi = _WarEsi(notifications, others=20)
+    corp = _corp(app_session, esi, NAMES)
+    # A leftover synthetic copy from an earlier refresh (other notification order).
+    app_session.add(CorporationWarModel(corporation_id=CORP, war_id=-7, aggressor_corporation_id=98000002,
+                                        defender_alliance_id=ALLIANCE, declared=_iso(NOW - timedelta(hours=8)),
+                                        started=_iso(NOW + timedelta(hours=16)), role="defender"))
+    app_session.commit()
+
+    corp.refresh_wars()
+    corp.refresh_wars()
+
+    assert [w["war_id"] for w in corp._stored_wars()] == [500]

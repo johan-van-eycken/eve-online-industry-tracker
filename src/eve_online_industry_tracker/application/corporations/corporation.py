@@ -669,6 +669,7 @@ class Corporation:
         for row in rows:  # an end notification can outlive its declaration
             if row.war_id < 0 and not row.finished:
                 row.finished = war_end(_war_row(row), ends)
+        self._drop_duplicate_wars(rows)
 
         now = datetime.now(timezone.utc)
         failed = []
@@ -685,6 +686,7 @@ class Corporation:
             else:
                 failed.append(row.war_id)
         self._match_war_ids(esi, rows, now)
+        self._drop_duplicate_wars(rows)
         self._name_wars(rows)
         session.commit()
 
@@ -723,6 +725,17 @@ class Corporation:
                     unmatched.remove(row)
         except ESI_REQUEST_ERRORS as exc:
             logging.warning("Wars of '%s' not matched to /wars ids; they stay notification-built: %s", self.corporation_name, exc)
+
+    def _drop_duplicate_wars(self, rows: List[CorporationWarModel]) -> None:
+        """Delete a notification-built row that is the same war as a real row or an earlier built one."""
+        self._db_app.session.flush()  # a just-added row must be persisted before it can be deleted
+        kept: List[CorporationWarModel] = []
+        for row in sorted(rows, key=lambda r: (r.war_id < 0, r.declared or "")):  # real rows first
+            if row.war_id < 0 and any(same_war(_war_row(k), _war_row(row)) for k in kept):
+                self._db_app.session.delete(row)
+                rows.remove(row)
+            else:
+                kept.append(row)
 
     def _apply_war(self, row: CorporationWarModel, war: Dict[str, Any]) -> None:
         for key, value in _war_values(war).items():
