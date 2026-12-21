@@ -138,9 +138,11 @@ def at_war(corp_row: dict, now: datetime) -> bool:
 
 
 def exposed_structures_text(corp_row: dict, structures: list[dict], now: datetime) -> Optional[str]:
-    """'N structures exposed from <live time>' for the highsec structures; None when not at war or none exposed."""
+    """'N structures exposed from <live time>' for the highsec (or unknown security) structures; None when not
+    at war or none exposed."""
     wars = _active(corp_row, now)
-    exposed = [s for s in structures if (s.get("system_security") or 0) >= HIGHSEC_MIN_SECURITY]
+    # Unknown security counts as highsec, as in the planner's war cutoff: the safe side.
+    exposed = [s for s in structures if s.get("system_security") is None or s["system_security"] >= HIGHSEC_MIN_SECURITY]
     if not wars or not exposed:
         return None
     return f"{len(exposed)} structure{'s' if len(exposed) != 1 else ''} exposed from {_fmt(min(w['live_at'] for w in wars))} UTC"

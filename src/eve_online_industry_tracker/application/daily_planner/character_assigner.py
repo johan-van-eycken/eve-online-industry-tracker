@@ -142,6 +142,7 @@ class CharacterAssigner:
         corp_material_stock: dict[int, int] | None = None,
         blueprint_stock: dict[str, Any] | None = None,
         regular_products: set[int] | None = None,
+        war_gate: Any = None,
     ) -> list[AssignedAction]:
         """Return list of AssignedAction for all planned jobs.
 
@@ -160,8 +161,11 @@ class CharacterAssigner:
         minimums, for the stock pass (_stock_pass); None skips it.
         regular_products: the products built often enough to keep one batch
         of their components in corp stock (ChainPlan.plan_stock_sub_builds),
-        on the manufacturing slots the ahead pass leaves; None or empty skips it."""
+        on the manufacturing slots the ahead pass leaves; None or empty skips it.
+        war_gate: war_cutoff.WarGate; every new job it holds back (it would end after a war-exposed
+        structure's cutoff) is not planned. None: no war check."""
         now = _now()
+        self._war_gate = war_gate
         self.free_slots_after = {}
         self.slot_order = None
         self.material_ledger = None
@@ -900,6 +904,10 @@ class CharacterAssigner:
             if char_id is None:
                 break
             runs = min(int(job["runs"]), fit)
+            war = self._war_hold(type_id, row.get("requested_by_type_ids") or [], runs * seconds)
+            if war is not None:
+                logger.info("CharacterAssigner: type_id=%s not built ahead: %s", type_id, war)
+                continue
             share = runs / int(job["runs"])
             per_run = job["output"] / job["runs"]
             fee = job.get("fee")
@@ -1092,6 +1100,13 @@ class CharacterAssigner:
                     gap.product_type_id or bp, name, bp, reserved[:1], jobs, "", max_runs_per_copy=max_runs,
                     lead=note, fee_per_run=(fee, None),
                 )
+                # Copy time before skills and structure bonuses: an upper bound.
+                war = self._war_hold(bp, [int(row.get("type_id") or 0)],
+                                     None if secs is None or action.runs is None else action.runs * secs)
+                if war is not None:
+                    self._release_slot(char_slots, action.character_id, "copy")
+                    out.extend(_skip(gap, war))
+                    continue
                 if not self._charge_stock(action, budget, stock_dropped):
                     self._release_slot(char_slots, action.character_id, "copy")
                     continue
@@ -1140,6 +1155,12 @@ class CharacterAssigner:
                     action.blueprint_item_id = bpc[1]
                     action.notes = f"{action.notes}; from T1 BPC item {bpc[1]} ({_count(bpc[2], 'run', 'runs')})"
                 action.notes = f"{action.notes}; {note}"
+                attempt = orow.get_invention_attempt_seconds(row)
+                war = self._war_hold(int(decision.type_id), [int(decision.type_id)],
+                                     None if attempt is None or action.runs is None else action.runs * attempt)
+                if war is not None:
+                    out.extend(_skip(gap, war))
+                    continue
                 if not self._charge_stock(action, budget, stock_dropped):
                     continue
                 self._take_slot(char_slots, char_id, "invent")
@@ -1218,6 +1239,11 @@ class CharacterAssigner:
                                   "action": action.action_type, "character_id": action.character_id,
                                   "why": why, "pass": "stock"})
         return False
+
+    def _war_hold(self, type_id: int, type_ids: Any, seconds: float | None) -> str | None:
+        """The war gate's reason to hold back a job of `seconds` (None: unknown) on the rows of `type_ids`."""
+        gate = getattr(self, "_war_gate", None)
+        return None if gate is None else gate.hold(type_id, type_ids, seconds)
 
     def _take_slot(self, char_slots: dict[int, dict], char_id: int, action_type: str) -> None:
         """Consume one slot immediately, so sibling actions cannot reuse it."""
@@ -1673,6 +1699,12 @@ class CharacterAssigner:
             _mark_not_built(decision, lacks)
             _note_skill_block(decision, lacks)
             return actions
+        war = self._war_gate.manufacture(type_id, row) if getattr(self, "_war_gate", None) is not None else None
+        if war is not None:
+            # No manufacture action: its sub-builds are dropped with it (assign's no_build).
+            logger.info("CharacterAssigner: type_id=%s no manufacture today: %s", type_id, war)
+            _no_manufacture_today(decision, war)
+            return actions
         char_id, char_name = self._best_mfg_char(char_slots, characters, only=mfg_owners, qualified=mfg_qualified)
         if char_id is None and mfg_owners:
             logger.info("CharacterAssigner: type_id=%s: its blueprint's owner has no free mfg slot", type_id)
@@ -1839,6 +1871,10 @@ class CharacterAssigner:
                         "me_research", type_id,
                     ),
                 )
+            war = None if me_action is None else self._war_hold(type_id, [type_id], _seconds_until(me_action, now))
+            if war is not None:
+                _append_reason(decision, f"no ME research today: {war}")
+                me_action = None
             if me_action is not None and (charger is None or charger.charge_science(decision, me_action)):
                 # EVE runs one job per blueprint: a TE job on the same BPO starts after this one.
                 lab_free_at: datetime | None = me_action.estimated_completion
@@ -1894,7 +1930,10 @@ class CharacterAssigner:
                     ),
                     queued_after_me=me_scheduled,
                 )
-                if charger is None or charger.charge_science(decision, te_action):
+                war = self._war_hold(type_id, [type_id], _seconds_until(te_action, now))
+                if war is not None:
+                    _append_reason(decision, f"no TE research today: {war}")
+                elif charger is None or charger.charge_science(decision, te_action):
                     actions.append(te_action)
                     if not me_scheduled:
                         self._take_slot(char_slots, char_id, "te_research")
@@ -3175,6 +3214,12 @@ def _research_levels(row: dict[str, Any], activity: str, current_key: str, targe
     if activity == "research_time":
         return _te_research_levels(current, target)
     return current, target
+
+
+def _seconds_until(action: AssignedAction, now: datetime) -> float | None:
+    """Seconds from now to the action's estimated completion (both naive UTC); None when unknown."""
+    end = action.estimated_completion
+    return None if end is None else (end - now).total_seconds()
 
 
 def _format_duration(seconds: int) -> str:

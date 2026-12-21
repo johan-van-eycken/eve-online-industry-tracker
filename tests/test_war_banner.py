@@ -131,9 +131,10 @@ def test_ended_war_as_ally_shows_the_aggressor_as_opponent():
 def test_exposed_structures_text():
     structures = [{"system_security": 0.9}, {"system_security": 0.5}, {"system_security": 0.2}, {"system_security": None}]
     text = exposed_structures_text(_row([_war()]), structures, NOW)
-    assert text.startswith("2 structures exposed from ") and "UTC" in text
+    # Unknown security counts as highsec, as in the planner's war cutoff.
+    assert text.startswith("3 structures exposed from ") and "UTC" in text
     assert exposed_structures_text(_row(), structures, NOW) is None
-    assert exposed_structures_text(_row([_war()]), structures[2:], NOW) is None
+    assert exposed_structures_text(_row([_war()]), structures[2:3], NOW) is None
 
 
 def test_pilot_assets_from_response():

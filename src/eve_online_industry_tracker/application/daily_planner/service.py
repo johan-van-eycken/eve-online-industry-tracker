@@ -38,9 +38,9 @@ from eve_online_industry_tracker.application.daily_planner.input_row import (
     PlannerInputRow,
     dedupe_by_type_id,
 )
-from eve_online_industry_tracker.application.daily_planner.item_decision_engine import ItemDecisionEngine
+from eve_online_industry_tracker.application.daily_planner.item_decision_engine import ItemDecisionEngine, check_deadlines
 from eve_online_industry_tracker.application.daily_planner.material_reprice import reprice_at_planner_prices
-from eve_online_industry_tracker.application.daily_planner.war_cutoff import war_exposure, war_hold_reason
+from eve_online_industry_tracker.application.daily_planner.war_cutoff import WarGate, sub_waits, war_exposure
 from eve_online_industry_tracker.application.daily_planner.learning_weights import (
     read_weight,
     weight_warnings_once_per_compute,
@@ -1110,26 +1110,39 @@ class DailyPlannerService:
         """A build whose batch, started now in its profile's highsec corp structure, would end after that
         structure's war cutoff (war live + planner_war_grace_hours; never, when it is not shield_vulnerable)
         is skipped with the war reason. An unknown war status never blocks: it is a warning in the plan
-        summary. phase1["war_summary"] carries the summary part for phase 9."""
+        summary. phase1 gets "war_gate" (WarGate, for the assigner's later jobs) and "war_summary"."""
         now = now or datetime.now(timezone.utc)
         # The in-memory corp list (as _get_corp_id reads it); a failure fails the compute loudly.
         corporations = self._corporations.list_corporations() or []
         exposed, summary = war_exposure(
             [c for c in corporations if isinstance(c, dict)],
             grace_hours=float(_adm(self._admin, "planner_war_grace_hours")), now=now)
+        rows = [*(r for r in phase1.get("overview_rows") or [] if isinstance(r, dict)),
+                *(d.overview_row for d in decisions)]
+        gate = phase1["war_gate"] = WarGate(exposed, rows, now)
+        phase1["war_summary"] = summary
         for decision in decisions:
-            if decision.decision != "build" or not exposed:
+            if decision.decision != "build":
                 continue
-            reason = war_hold_reason(exposed, decision.overview_row, now)
+            reason = gate.manufacture(decision.type_id, decision.overview_row)
             if reason is None:
                 continue
             logger.info("DailyPlannerService: type_id=%s not built: %s", decision.type_id, reason)
             decision.decision = "skip"
             decision.pipeline_stage = NOT_BUILT_STAGE
             decision.decision_reason = f"{decision.decision_reason}; not built: {reason}"
-            if "war" in summary:
-                summary["war"]["held_back"] += 1
-        phase1["war_summary"] = summary
+
+    def _war_sub_waits(self, chain_plan: Any, phase1: dict[str, Any]) -> None:
+        """After chain planning: a parent with sub-builds today starts once they end, at the earliest at the
+        next daily check (_note_waiting_parents), so the war gate counts that wait before its batch."""
+        gate = phase1.get("war_gate")
+        if gate is None or not gate.exposed:
+            return
+        waits = sub_waits(chain_plan.decisions, lambda t: ChainPlanner._component_seconds_per_run(t, phase1))
+        deadlines = check_deadlines(_now(), int(_adm(self._admin, "planner_daily_check_hour")),
+                                    int(_adm(self._admin, "planner_max_job_days")))
+        first_check = deadlines[0] if deadlines else 0.0
+        gate.waits = {p: None if w is None else max(w, first_check) for p, w in waits.items()}
 
     def _phase_5_chain(
         self,
@@ -1155,6 +1168,7 @@ class DailyPlannerService:
         phase1: dict[str, Any],
     ) -> list[Any]:
         logger.info("DailyPlannerService: Phase 6 — character assignment")
+        self._war_sub_waits(chain_plan, phase1)
         return self._character_assigner.assign(
             chain_plan=chain_plan,
             industry_jobs=phase1["industry_jobs"],
@@ -1178,6 +1192,7 @@ class DailyPlannerService:
             },
             # Leftover manufacturing slots keep one batch of their components in stock.
             regular_products=self._regular_products(),
+            war_gate=phase1.get("war_gate"),
         )
 
     def _regular_products(self) -> set[int]:
@@ -1258,6 +1273,8 @@ class DailyPlannerService:
         if unavailable_inputs:
             summary["unavailable_inputs"] = unavailable_inputs
         summary.update(phase1_data.get("war_summary") or {})
+        if "war" in summary and phase1_data.get("war_gate") is not None:
+            summary["war"]["held_back"] = len(phase1_data["war_gate"].held)
         budget = phase1_data.get("wallet_budget")
         if budget is not None:
             refreshed_at = phase1_data.get("corp_wallet_refreshed_at")
