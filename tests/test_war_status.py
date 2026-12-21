@@ -8,8 +8,10 @@ from eve_online_industry_tracker.application.corporations.corporation import Cor
 from eve_online_industry_tracker.application.corporations.war_status import (
     active_wars,
     parse_structure_alerts,
+    synthetic_war_id,
     war_live_at,
     wars_from_notifications,
+    wars_without_end_reason,
 )
 from eve_online_industry_tracker.infrastructure.esi_client import EsiRequestError
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationWarModel
@@ -298,3 +300,121 @@ def test_a_retract_and_re_declare_within_a_day_keeps_the_new_war(app_session) ->
     assert len(stored) == 2
     assert [w["declared"] for w in active_wars(stored, corporation_id=CORP, alliance_id=ALLIANCE, now=later)] == [
         _iso(NOW - timedelta(hours=8))]
+
+
+# The real war notifications of our director (Euronext Brussels), warHQ lines dropped. 99002974 declared on our
+# corp, our alliance 99014504 adopted the war, Concord retracted it against the alliance; later we left the alliance.
+EUBXL, OLD_ALLIANCE = 98745576, 99014504
+REAL = [{"notification_id": nid, "type": kind, "timestamp": ts, "text": text} for nid, kind, ts, text in [
+    (2164233579, "CorpBecameWarEligible", "2025-05-08T12:35:00Z", "{}\n"),
+    (2178141045, "WarDeclared", "2025-05-31T20:51:00Z", "againstID: 98745576\ncost: 100000000\ndeclaredByID: 99010015\ndelayHours: 24\nhostileState: false\ntimeStarted: 133932846000000000\n"),
+    (2181768668, "WarInvalid", "2025-06-06T19:53:00Z", "againstID: 98745576\ndeclaredByID: 99010015\nendDate: 133937995800000000\n"),
+    (2181768665, "CorpNoLongerWarEligible", "2025-06-06T19:53:00Z", "{}\n"),
+    (2185033032, "CorpBecameWarEligible", "2025-06-12T13:07:00Z", "{}\n"),
+    (2260242036, "WarDeclared", "2025-11-04T21:15:00Z", "againstID: 98745576\ncost: 100000000\ndeclaredByID: 99002974\ndelayHours: 24\nhostileState: false\ntimeStarted: 134068508400000000\n"),
+    (2260991680, "WarAdopted ", "2025-11-06T12:11:00Z", "againstID: 98745576\nallianceID: 99014504\ndeclaredByID: 99002974\n"),
+    (2260991679, "WarAdopted ", "2025-11-06T12:11:00Z", "againstID: 98745576\nallianceID: 99014504\ndeclaredByID: 99002974\n"),
+    (2263380382, "WarInherited", "2025-11-10T14:37:00Z", "againstID: 99014504\nallianceID: 99002974\ndeclaredByID: 99002974\nopponentID: 99014504\nquitterID: 98536913\n"),
+    (2264126950, "WarRetractedByConcord", "2025-11-11T22:08:00Z", "againstID: 99014504\ndeclaredByID: 99002974\nendDate: 134074588800000000\n"),
+    (2264858438, "WarDeclared", "2025-11-13T07:39:00Z", "againstID: 99014504\ncost: 100000000\ndeclaredByID: 99010320\ndelayHours: 24\nhostileState: false\ntimeStarted: 134075794800000000\n"),
+    (2265153910, "WarInherited", "2025-11-13T19:36:00Z", "againstID: 99014504\nallianceID: 99014504\ndeclaredByID: 99010320\nopponentID: 99010320\nquitterID: 98745576\n"),
+    (2265231650, "WarInvalid", "2025-11-13T23:14:00Z", "againstID: 98745576\ndeclaredByID: 99010320\nendDate: 134076658800000000\n"),
+    (2265231648, "CorpNoLongerWarEligible", "2025-11-13T23:14:00Z", "{}\n"),
+    (2268914340, "CorpBecameWarEligible", "2025-11-19T21:31:00Z", "{}\n"),
+    (2412196388, "WarDeclared", "2026-07-02T11:13:00Z", "againstID: 98745576\ncost: 100000000\ndeclaredByID: 99013481\ndelayHours: 24\nhostileState: false\ntimeStarted: 134275507200000000\n"),
+    (2413930175, "WarHQRemovedFromSpace", "2026-07-05T10:06:00Z", "againstID: 98745576\ndeclaredByID: 99013481\ntimeDeclared: 134274643200000000\n"),
+    (2506135803, "WarDeclared", "2026-12-21T01:45:00Z", "againstID: 98745576\ncost: 500000000\ndeclaredByID: 99010015\ndelayHours: 24\nhostileState: false\ntimeStarted: 134423774400000000\n"),
+]]
+RETRACTED_END = "2025-11-12T22:08:00Z"  # endDate of the WarRetractedByConcord
+
+
+def test_the_real_notifications_leave_only_the_current_war_active(caplog) -> None:
+    caplog.set_level("INFO")
+    wars, _, unreadable = wars_from_notifications(REAL, corporation_id=EUBXL, alliance_id=None)
+
+    [active] = active_wars(wars, corporation_id=EUBXL, alliance_id=None, now=NOW)
+    assert (active["aggressor_corporation_id"], active["declared"], active["live_at"]) == (
+        99010015, "2026-12-21T01:45:00Z", datetime(2026, 12, 22, 1, 44, tzinfo=timezone.utc))
+    assert [w["finished"] for w in wars if w["aggressor_corporation_id"] == 99002974] == [RETRACTED_END]
+    assert unreadable == set()
+    assert wars_without_end_reason(wars, NOW) is None
+    assert "unknown war notification" not in caplog.text
+
+
+def test_war_adopted_after_a_declaration_is_the_same_war() -> None:
+    adopted = [n for n in REAL if n["notification_id"] in (2260242036, 2260991680, 2260991679)]
+    [war] = wars_from_notifications(adopted, corporation_id=EUBXL, alliance_id=None)[0]
+    assert war["declared"] == "2025-11-04T21:15:00Z"
+    alone = [n for n in REAL if n["notification_id"] == 2260991680]
+    assert len(wars_from_notifications(alone, corporation_id=EUBXL, alliance_id=None)[0]) == 1
+
+
+@pytest.mark.parametrize("against, ended", [(OLD_ALLIANCE, True), (99099999, False)])
+def test_an_end_against_a_former_alliance_ends_the_war(against, ended) -> None:
+    notifications = [n for n in REAL if n["notification_id"] in (2260242036, 2260991680)] + [
+        {"notification_id": 1, "type": "WarRetractedByConcord", "timestamp": "2025-11-11T22:08:00Z",
+         "text": f"againstID: {against}\ndeclaredByID: 99002974\nendDate: 134074588800000000\n"}]
+    [war] = wars_from_notifications(notifications, corporation_id=EUBXL, alliance_id=None)[0]
+    assert war["finished"] == (RETRACTED_END if ended else None)
+
+
+@pytest.mark.parametrize("days, aged_out", [(31, True), (29, False)])
+def test_a_built_war_without_an_end_ages_out(days, aged_out) -> None:
+    war = {**_war(-5, started=NOW - timedelta(days=days - 1)), "declared": _iso(NOW - timedelta(days=days))}
+    assert (active_wars([war], corporation_id=CORP, alliance_id=None, now=NOW) == []) is aged_out
+    reason = wars_without_end_reason([war], NOW)
+    if aged_out:
+        assert reason == f"war with Black Flag declared {(NOW - timedelta(days=days)).date().isoformat()} has no end notification; check in-game"
+    else:
+        assert reason is None
+    real = {**war, "war_id": 5}  # a real war follows its ESI finished
+    assert len(active_wars([real], corporation_id=CORP, alliance_id=None, now=NOW)) == 1
+
+
+def test_an_unknown_war_notification_type_is_logged(caplog) -> None:
+    caplog.set_level("INFO")
+    wars_from_notifications([{"notification_id": 1, "type": "WarSomethingNew", "timestamp": _iso(NOW), "text": "{}\n"}],
+                            corporation_id=CORP, alliance_id=None)
+    assert "WarSomethingNew" in caplog.text
+
+
+def _eubxl(app_session, esi) -> Corporation:
+    app_session.add(CorporationModel(corporation_id=EUBXL, corporation_name="Euronext Brussels"))
+    app_session.commit()
+    corp = object.__new__(Corporation)
+    corp.corporation_id, corp.corporation_name, corp.alliance_id = EUBXL, "Euronext Brussels", None
+    corp._db_app = SimpleNamespace(session=app_session)
+    corp._default_esi_character = SimpleNamespace(
+        character_id=1, character_name="Director", _esi_client=esi,
+        esi_service=SimpleNamespace(resolve_universe_names=lambda ids: {i: f"name {i}" for i in ids}))
+    return corp
+
+
+def test_refresh_finishes_the_stored_rows_of_a_war_fought_through_a_former_alliance(app_session) -> None:
+    # The rows the first live read stored: the declaration and the adoption as two open wars.
+    for declared in ("2025-11-04T21:15:00Z", "2025-11-06T12:11:00Z"):
+        app_session.add(CorporationWarModel(corporation_id=EUBXL, war_id=synthetic_war_id(99002974, EUBXL, declared),
+                                            aggressor_corporation_id=99002974, defender_corporation_id=EUBXL,
+                                            declared=declared, started=declared, role="defender"))
+    app_session.commit()
+    past = [n for n in REAL if n["notification_id"] != 2506135803]  # the current war would age out on the wall clock
+    corp = _eubxl(app_session, _WarEsi(past, others=20))
+
+    corp.refresh_wars()
+
+    stored = corp._stored_wars()
+    assert {w["finished"] for w in stored if w["aggressor_corporation_id"] == 99002974} == {RETRACTED_END}
+    assert active_wars(stored, corporation_id=EUBXL, alliance_id=None, now=NOW) == []
+    assert corp.war_status_unknown_reason is None
+
+
+def test_refresh_reports_a_built_war_without_an_end_as_unknown(app_session) -> None:
+    declared = datetime.now(timezone.utc) - timedelta(days=31)
+    notification = {"notification_id": 1, "type": "WarDeclared", "timestamp": _iso(declared),
+                    "text": f"againstID: {EUBXL}\ndeclaredByID: 99002974\ndelayHours: 24\n"}
+    corp = _eubxl(app_session, _WarEsi([notification], others=150))
+
+    corp.refresh_wars()
+
+    assert corp.war_status_unknown_reason == (
+        f"war with name 99002974 declared {declared.date().isoformat()} has no end notification; check in-game")

@@ -26,6 +26,7 @@ from eve_online_industry_tracker.application.corporations.war_status import (
     war_end,
     war_role,
     wars_from_notifications,
+    wars_without_end_reason,
 )
 from eve_online_industry_tracker.application.characters.character import Character
 from eve_online_industry_tracker.application.characters.character_manager import CharacterManager
@@ -662,10 +663,10 @@ class Corporation:
 
         session = self._db_app.session
         ours = dict(corporation_id=self.corporation_id, alliance_id=self.alliance_id)
-        built, ends, unreadable = wars_from_notifications(notifications, alliance_id=self.alliance_id)
+        built, ends, unreadable = wars_from_notifications(notifications, **ours)
         rows = session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id).all()
         for war in built:
-            role = war_role(war, **ours)
+            role = war["role"]
             if role is None or any(r.war_id > 0 and same_war(_war_row(r), war, ends) for r in rows):
                 continue  # not our war, or already matched to its real war id
             row = next((r for r in rows if r.war_id == war["war_id"]), None)
@@ -675,7 +676,6 @@ class Corporation:
                 rows.append(row)
             for key, value in war.items():
                 setattr(row, key, value)
-            row.role = role
         for row in rows:  # an end notification can outlive its declaration
             if row.war_id < 0 and not row.finished:
                 row.finished = war_end(_war_row(row), ends)
@@ -705,6 +705,8 @@ class Corporation:
             reasons.append(f"war notification(s) could not be read: {', '.join(sorted(unreadable))}")
         if failed:
             reasons.append(f"war(s) {', '.join(map(str, failed))} could not be read")
+        if aged := wars_without_end_reason([_war_row(r) for r in rows], now):
+            reasons.append(aged)
         self._save_war_status("; ".join(reasons) or None)
 
     def _match_war_ids(self, esi, rows: List[CorporationWarModel], now: datetime) -> None:
@@ -750,7 +752,7 @@ class Corporation:
     def _apply_war(self, row: CorporationWarModel, war: Dict[str, Any]) -> None:
         for key, value in _war_values(war).items():
             setattr(row, key, value)
-        row.role = war_role(_war_row(row), corporation_id=self.corporation_id, alliance_id=self.alliance_id)
+        row.role = war_role(_war_row(row), corporation_id=self.corporation_id, alliance_id=self.alliance_id) or row.role
 
     def _name_wars(self, rows: List[CorporationWarModel]) -> None:
         """Side names from one /universe/names batch: the alliance name, else the corporation name."""
