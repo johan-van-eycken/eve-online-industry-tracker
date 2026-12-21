@@ -66,7 +66,7 @@ def test_run_compute_completes_end_to_end_and_persists_a_plan_with_items(
         industry_service=SimpleNamespace(
             get_cached_overview_rows=lambda: [GOOD_ROW],
         ),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(),
@@ -109,7 +109,7 @@ def test_a_malformed_wallet_balance_persists_as_unknown_not_a_real_zero(
             get_cached_overview_rows=lambda: [GOOD_ROW],
         ),
         corporations_service=SimpleNamespace(
-            refresh_wallet_balances=lambda: None,
+            refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None,
             list_corporations=lambda: [
                 {"wallets": [{"division": 1, "balance": "not-a-number"}]}
             ]
@@ -145,7 +145,7 @@ def test_two_variants_of_one_product_yield_exactly_one_plan_item(
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [high, low]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(),
@@ -170,7 +170,7 @@ def test_a_compute_logs_no_pricing_suggestion_or_relist_warning(
     admin = AdminSettingsManager(file_path=str(tmp_path / "admin.json"))
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [GOOD_ROW]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(),
@@ -218,7 +218,7 @@ def _invention_planner(session_provider, planner_repo, tmp_path, *, prices):
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [t2_row]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(sell_books=sell_books),
@@ -304,7 +304,7 @@ def _material_planner(session_provider, planner_repo, tmp_path, *, prices):
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [row]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(sell_books=sell_books),
@@ -408,7 +408,7 @@ def _sub_manufacture_planner(session_provider, planner_repo, tmp_path, *, depth_
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [row]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(sell_books=sell_books),
@@ -496,7 +496,7 @@ def test_phase1_input_rows_carry_the_planner_material_price(session_provider, pl
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [dict(cached)]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(sell_books=sell_books),
@@ -537,7 +537,7 @@ def test_phase1_buys_a_sub_build_without_a_free_corp_bpo(session_provider, plann
 
     svc = DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [_sub_build_row()]),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(sell_books=sell_books),

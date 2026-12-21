@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
-from eve_online_industry_tracker.application.corporations.war_status import active_wars
+from eve_online_industry_tracker.application.corporations.war_status import active_wars, war_status_unknown
 from eve_online_industry_tracker.application.industry import overview_row as orow
 
 HIGHSEC_MIN_SECURITY = 0.45
@@ -24,8 +24,9 @@ def war_exposure(corporations: Iterable[dict], *, grace_hours: float, now: datet
     for corp in corporations:
         if "wars_refreshed_at" not in corp:
             continue  # a lightweight (non-director) corp: no structures, its status is always unknown
-        if corp.get("war_status_unknown_reason"):
-            unknown.append(str(corp["war_status_unknown_reason"]))
+        reason = war_status_unknown(corp, now)
+        if reason:
+            unknown.append(reason)
         wars = active_wars(corp.get("wars") or [], corporation_id=corp.get("corporation_id"),
                            alliance_id=corp.get("alliance_id"), now=now)
         if not wars:

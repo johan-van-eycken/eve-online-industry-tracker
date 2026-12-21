@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from test_daily_planner_assignment import _Chars, _decision
 
 from eve_online_industry_tracker.config.admin_settings import schema_default
@@ -127,7 +129,7 @@ def test_the_planner_page_shows_the_plans_war_and_unknown_status():
                "war_status_unknown": "war status unknown: x"}
     banners = plan_war_banners(summary, NOW)
     assert [level for level, _ in banners] == ["error", "warning"]
-    assert "Gankers" in banners[0][1] and "2 job(s) held back" in banners[0][1] and "Home Raitaru" in banners[0][1]
+    assert "Gankers" in banners[0][1] and "2 product(s) held back" in banners[0][1] and "Home Raitaru" in banners[0][1]
     assert banners[1][1] == "war status unknown: x"
     assert plan_war_banners({}, NOW) == []
     assert plan_war_banners({}, NOW - timedelta(days=1)) == []
@@ -255,3 +257,65 @@ def test_idle_research_in_an_exposed_structure_is_held_back():
     actions = CharacterAssigner().assign(plan, list(I._MFG_BUSY), I._Chars([I._researcher()]), I._PaybackAdmin(), {},
                                          blueprint_data=I.NO_SKILL_REQUIREMENTS, war_gate=_HoldAll())
     assert [a for a in actions if a.action_type in ("me_research", "te_research")] == []
+
+
+# ── final review: stale war state, past cutoff ─────────────
+
+def test_a_war_status_older_than_12h_is_unknown_and_keeps_the_known_war():
+    corp = {**_corp(), "wars_refreshed_at": "2026-12-20T22:00:00+00:00"}  # 14h before NOW
+    _, summary = war_exposure([corp], grace_hours=24.0, now=NOW)
+    assert summary["war_status_unknown"] == "war status unknown: war status 14h old"
+    assert summary["war"]["opponent"] == "Gankers"
+    _, fresh = war_exposure([_corp()], grace_hours=24.0, now=NOW)
+    assert "war_status_unknown" not in fresh
+
+
+def test_a_past_cutoff_says_no_new_jobs_while_the_war_is_live():
+    summary = {"war": {"corporation": "Our Corp", "opponent": "Gankers", "live_at": "2026-12-19T04:00:00+00:00",
+                       "cutoff": "2026-12-20T04:00:00+00:00", "exposed_structures": ["Home Raitaru"], "held_back": 3}}
+    [(_, text)] = plan_war_banners(summary, NOW)
+    assert "no new jobs in Home Raitaru while the war is live" in text
+    assert "would end after" not in text
+
+
+def _war_refresh_service(session_provider, planner_repo, tmp_path, refresh_war_state):
+    from eve_online_industry_tracker.application.daily_planner.service import DailyPlannerService
+    from eve_online_industry_tracker.config.admin_settings import AdminSettingsManager
+    from test_daily_planner_end_to_end import GOOD_ROW
+
+    corporations = SimpleNamespace(refresh_wallet_balances=lambda: None, refresh_war_state=refresh_war_state,
+                                   list_corporations=lambda: [])
+    return DailyPlannerService(
+        industry_service=SimpleNamespace(get_cached_overview_rows=lambda: [GOOD_ROW]),
+        corporations_service=corporations, characters_service=_Chars([]),
+        sales_history_service=SimpleNamespace(), market_pricing_service=SimpleNamespace(),
+        repo=planner_repo, admin_settings=AdminSettingsManager(file_path=str(tmp_path / "admin.json")),
+        session_provider=session_provider,
+    )
+
+
+def test_compute_refreshes_the_war_state_and_survives_its_failure(session_provider, planner_repo, tmp_path):
+    from eve_online_industry_tracker.application.corporations.corporation_manager import CorporationRefreshError
+
+    calls = []
+
+    def boom():
+        calls.append("wars")
+        raise CorporationRefreshError("refresh_war_state", {"Corp": "esi down"})
+
+    svc = _war_refresh_service(session_provider, planner_repo, tmp_path, boom)
+    svc._run_compute()
+    assert svc._status == "done", svc._error
+    assert calls == ["wars"]
+
+
+@pytest.mark.parametrize("age_hours, refreshed", [(None, True), (2.0, True), (0.5, False)])
+def test_the_war_state_is_refreshed_only_when_older_than_an_hour(age_hours, refreshed):
+    from eve_online_industry_tracker.application.corporations.corporation import Corporation
+
+    calls = []
+    corp = SimpleNamespace(
+        wars_refreshed_at=None if age_hours is None else datetime.now(timezone.utc) - timedelta(hours=age_hours),
+        refresh_wars=lambda: calls.append("wars"), refresh_structures=lambda: calls.append("structures"))
+    Corporation.refresh_war_state(corp)
+    assert calls == (["wars", "structures"] if refreshed else [])

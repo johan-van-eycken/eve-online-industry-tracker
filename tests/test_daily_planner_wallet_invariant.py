@@ -50,6 +50,7 @@ def _compute(session_provider, planner_repo, tmp_path, corp, refresh):
     calls = []
     corporations = SimpleNamespace(
         refresh_wallet_balances=lambda: calls.append("refresh") or refresh(),
+        refresh_war_state=lambda: None,
         list_corporations=lambda: calls.append("list") or ([corp] if corp else []),
     )
     svc = DailyPlannerService(
@@ -89,6 +90,7 @@ def _plan_actions(svc, budget, decisions, books=None):
 def _pilot_service(session_provider=None, planner_repo=None, tmp_path=None, corp=None, pilots=2):
     corporations = SimpleNamespace(
         refresh_wallet_balances=lambda: _boom(),
+        refresh_war_state=lambda: None,
         list_corporations=lambda: [corp] if corp else [],
     )
     return DailyPlannerService(

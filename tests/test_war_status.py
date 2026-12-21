@@ -274,3 +274,27 @@ def test_two_declarations_of_one_war_give_one_war(app_session) -> None:
     corp.refresh_wars()
 
     assert [w["war_id"] for w in corp._stored_wars()] == [500]
+
+
+def test_a_retract_and_re_declare_within_a_day_keeps_the_new_war(app_session) -> None:
+    retract_ends = NOW + timedelta(hours=15)  # a retraction takes effect later
+    notifications = [
+        _declared(NOW - timedelta(hours=10), nid=1),
+        {"notification_id": 2, "type": "CorpWarRetractedMsg", "timestamp": _iso(NOW - timedelta(hours=9)),
+         "text": f"againstID: {ALLIANCE}\ndeclaredByID: 98000002\nendDate: {_filetime(retract_ends)}\n"},
+        _declared(NOW - timedelta(hours=8), nid=3),
+    ]
+    wars, _, _ = wars_from_notifications(notifications, alliance_id=ALLIANCE)
+    assert sorted((w["declared"], w["finished"]) for w in wars) == [
+        (_iso(NOW - timedelta(hours=10)), _iso(retract_ends)), (_iso(NOW - timedelta(hours=8)), None)]
+    later = NOW + timedelta(hours=16)
+    [live] = active_wars(wars, corporation_id=CORP, alliance_id=ALLIANCE, now=later)
+    assert live["declared"] == _iso(NOW - timedelta(hours=8))
+
+    corp = _corp(app_session, _WarEsi(notifications, others=150), NAMES)  # no /wars match within the cap
+    corp.refresh_wars()
+    corp.refresh_wars()
+    stored = corp._stored_wars()
+    assert len(stored) == 2
+    assert [w["declared"] for w in active_wars(stored, corporation_id=CORP, alliance_id=ALLIANCE, now=later)] == [
+        _iso(NOW - timedelta(hours=8))]

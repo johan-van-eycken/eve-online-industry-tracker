@@ -53,6 +53,17 @@ def _first_int(data: dict, *keys: str) -> Optional[int]:
 
 
 SAME_WAR_DECLARED_WITHIN = timedelta(days=1)
+WAR_STATUS_MAX_AGE = timedelta(hours=12)  # an older war read is unknown: a declaration goes live after 24h
+
+
+def war_status_unknown(corp_row: dict, now: datetime) -> Optional[str]:
+    """Why the corp's war status is unknown (the stored reason, and 'war status <N>h old' once the last read is
+    older than WAR_STATUS_MAX_AGE); None when it is known."""
+    reasons = [corp_row.get("war_status_unknown_reason")]
+    checked = parse_esi_datetime(corp_row.get("wars_refreshed_at"))
+    if checked is not None and now - checked > WAR_STATUS_MAX_AGE:
+        reasons.append(f"war status {int((now - checked).total_seconds() // 3600)}h old")
+    return "; ".join(str(r) for r in reasons if r) or None
 
 
 def _iso(dt: datetime) -> str:
@@ -78,22 +89,31 @@ def _pair(war: dict, side: str) -> set:
     return {war.get(f"{side}_corporation_id"), war.get(f"{side}_alliance_id")} - {None}
 
 
-def same_war(a: dict, b: dict) -> bool:
-    """The same aggressor and defender (corp or alliance id), declared within a day of each other."""
+def _ends_of(war: dict, ends: Iterable[dict]) -> list[dict]:
+    return [e for e in ends if e["aggressor_id"] in _pair(war, "aggressor") and e["defender_id"] in _pair(war, "defender")]
+
+
+def _notified(end: dict) -> Optional[datetime]:
+    return parse_esi_datetime(end.get("notified_at") or end["ended_at"])
+
+
+def same_war(a: dict, b: dict, ends: Iterable[dict] = ()) -> bool:
+    """The same aggressor and defender (corp or alliance id), declared within a day of each other, with no
+    end notification of that pair between the two declarations (a retract and re-declare is a new war)."""
     if not (_pair(a, "aggressor") & _pair(b, "aggressor") and _pair(a, "defender") & _pair(b, "defender")):
         return False
     da, db = parse_esi_datetime(a.get("declared")), parse_esi_datetime(b.get("declared"))
-    return da is None or db is None or abs(da - db) <= SAME_WAR_DECLARED_WITHIN
+    if da is None or db is None:
+        return True
+    lo, hi = sorted((da, db))
+    return hi - lo <= SAME_WAR_DECLARED_WITHIN and not any(lo <= _notified(e) <= hi for e in _ends_of(a, ends))
 
 
 def war_end(war: dict, ends: Iterable[dict]) -> Optional[str]:
-    """The earliest end (ISO) of the war's pair after its declaration; None when nothing ended it."""
+    """The earliest end (ISO) of the war's pair notified after its declaration; None when nothing ended it.
+    The notification time counts, not endDate: a retraction ends later, after a re-declaration perhaps."""
     declared = parse_esi_datetime(war.get("declared"))
-    at = [
-        e["ended_at"] for e in ends
-        if e["aggressor_id"] in _pair(war, "aggressor") and e["defender_id"] in _pair(war, "defender")
-        and (declared is None or parse_esi_datetime(e["ended_at"]) >= declared)
-    ]
+    at = [e["ended_at"] for e in _ends_of(war, ends) if declared is None or _notified(e) >= declared]
     return min(at, default=None)
 
 
@@ -101,9 +121,9 @@ def wars_from_notifications(notifications: Iterable[dict], *, alliance_id: Optio
     """(wars, ends, unreadable types) from the war notifications.
     wars: CorporationWarModel-shaped dicts with a synthetic_war_id; an id equal to alliance_id goes in the
     alliance column, any other id in the corporation column (the opponent may really be an alliance).
-    ends: {aggressor_id, defender_id, ended_at}, already applied to wars as `finished`.
+    ends: {aggressor_id, defender_id, notified_at, ended_at}, already applied to wars as `finished`.
     unreadable: types of declared/ended notifications without a readable pair or timestamp."""
-    wars: dict[int, dict] = {}
+    built: list[dict] = []
     ends: list[dict] = []
     unreadable: set[str] = set()
     for n in notifications:
@@ -117,7 +137,7 @@ def wars_from_notifications(notifications: Iterable[dict], *, alliance_id: Optio
             unreadable.add(kind)
             continue
         if kind in WAR_ENDED_TYPES:
-            ends.append({"aggressor_id": aggressor, "defender_id": defender,
+            ends.append({"aggressor_id": aggressor, "defender_id": defender, "notified_at": _iso(ts),
                          "ended_at": _iso(filetime_to_datetime(text.get("endDate")) or ts)})
             continue
         delay = text.get("delayHours")
@@ -129,21 +149,20 @@ def wars_from_notifications(notifications: Iterable[dict], *, alliance_id: Optio
             column = "alliance_id" if alliance_id and entity_id == alliance_id else "corporation_id"
             return {f"{prefix}_corporation_id": None, f"{prefix}_alliance_id": None, f"{prefix}_{column}": entity_id}
 
-        war_id = synthetic_war_id(aggressor, defender, declared)
-        war = {
-            "war_id": war_id, **side("aggressor", aggressor), **side("defender", defender),
-            "declared": declared, "started": _iso(started), "finished": None, "retracted": None,
-            "mutual": None, "open_for_allies": None, "allies_json": [],
-        }
-        # Two declarations of one war (e.g. WarDeclared and AllWarDeclaredMsg): keep the earliest.
-        twin = next((w for w in wars.values() if same_war(w, war)), None)
-        if twin is None or declared < twin["declared"]:
-            if twin is not None:
-                del wars[twin["war_id"]]
-            wars[war_id] = war
-    for war in wars.values():
+        built.append({
+            "war_id": synthetic_war_id(aggressor, defender, declared), **side("aggressor", aggressor),
+            **side("defender", defender), "declared": declared, "started": _iso(started), "finished": None,
+            "retracted": None, "mutual": None, "open_for_allies": None, "allies_json": [],
+        })
+    wars: list[dict] = []
+    # Two declarations of one war (e.g. WarDeclared and AllWarDeclaredMsg): keep the earliest. Ends are all
+    # read first, so a retraction between them keeps both, whatever the notification order.
+    for war in sorted(built, key=lambda w: w["declared"]):
+        if not any(same_war(w, war, ends) for w in wars):
+            wars.append(war)
+    for war in wars:
         war["finished"] = war_end(war, ends)
-    return list(wars.values()), ends, unreadable
+    return wars, ends, unreadable
 
 
 def parse_structure_alerts(notifications: Iterable[dict]) -> list[dict]:

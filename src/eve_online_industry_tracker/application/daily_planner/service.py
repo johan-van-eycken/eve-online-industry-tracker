@@ -697,6 +697,13 @@ class DailyPlannerService:
                 self._corporations.refresh_wallet_balances()
             except (CorporationRefreshError, *ESI_REQUEST_ERRORS) as exc:
                 logger.warning("DailyPlannerService: corp wallet refresh failed, using the stored balance: %s", exc)
+        # Startup reads wars once; a plan made later must not trust that read (a war declared since, a
+        # structure now reinforced). refresh_wars never raises; refresh_structures may: the stored state is used.
+        with _ComputeStep(self, "refreshing wars and structures"):
+            try:
+                self._corporations.refresh_war_state()
+            except (CorporationRefreshError, *ESI_REQUEST_ERRORS) as exc:
+                logger.warning("DailyPlannerService: war/structure refresh failed, using the stored state: %s", exc)
         with _ComputeStep(self, "reading the corp wallet"):
             corp_wallet, corp_wallet_refreshed_at = self._get_corp_wallet()
         reserve_pct = float(_adm(self._admin, "planner_wallet_reserve_pct"))

@@ -30,6 +30,9 @@ class CorporationsService:
     def refresh_wallet_balances(self) -> None:
         self._state.corp_manager.refresh_wallet_balances()
 
+    def refresh_war_state(self) -> None:
+        self._state.corp_manager.refresh_war_state()
+
     def list_corporations(self) -> Any:
         """Return all corporations: full data for director-managed corps,
         lightweight entries for corps where we only have regular members."""

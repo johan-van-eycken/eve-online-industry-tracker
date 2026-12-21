@@ -36,6 +36,7 @@ from streamlit_ui.state.war_banner import (
     fuel_to_keep,
     pilot_assets_from_response,
     render_war_banners,
+    war_banner_rows,
     state_html,
     top_assets_by_isk_per_m3,
     war_grace_hours,
@@ -539,7 +540,7 @@ def render():
         st.stop()
 
     now = datetime.now(timezone.utc)
-    for banner_row in corporations_list:
+    for banner_row in war_banner_rows(corporations_list):
         render_war_banners(banner_row, now)
 
     df = pd.DataFrame(corporations_list)

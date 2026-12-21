@@ -13,6 +13,8 @@ from streamlit_ui.state.war_banner import (
     render_war_banners,
     structure_state_colour,
     top_assets_by_isk_per_m3,
+    war_banner_rows,
+    war_banners,
     wars_table_rows,
 )
 
@@ -145,3 +147,16 @@ def test_pilot_assets_from_response():
     assets, problem = pilot_assets_from_response({**ok, "errors": {"Pilot": "x"}})
     assert len(assets) == 1 and "partly corp-only" in problem
     assert pilot_assets_from_response(None)[1] is not None
+
+
+def test_a_war_status_older_than_12h_is_unknown_on_the_page():
+    stale = war_banners(_row([_war()], wars_refreshed_at=_iso(NOW - timedelta(hours=13))), NOW)
+    assert [level for level, _ in stale] == ["error", "warning"]
+    assert "War status unknown: war status 13h old" in stale[1][1]
+    fresh = war_banners(_row([_war()], wars_refreshed_at=_iso(NOW - timedelta(hours=1))), NOW)
+    assert [level for level, _ in fresh] == ["error"]
+
+
+def test_the_top_of_page_banners_skip_lightweight_corps():
+    full, light = _row(wars_refreshed_at=None), {"corporation_id": 1, "war_status_unknown_reason": "no director"}
+    assert war_banner_rows([full, light]) == [full]

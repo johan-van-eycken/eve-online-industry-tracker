@@ -1,7 +1,7 @@
 import logging
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -97,6 +97,7 @@ def _in_query(session, model_class, ids: set, chunk_size: int = 900) -> list:
     return result
 
 
+WAR_REFRESH_MIN_INTERVAL = timedelta(hours=1)  # refresh_war_state at plan time, at most this often
 WAR_MATCH_DETAIL_CAP = 100  # /wars/{id} reads per refresh when matching notification-built wars
 
 
@@ -623,6 +624,15 @@ class Corporation:
                 out.append(row)
         return _serialize_rows(out)
 
+    def refresh_war_state(self) -> None:
+        """refresh_wars, then refresh_structures (which raises on failure), unless wars were read less than
+        WAR_REFRESH_MIN_INTERVAL ago: a war not matched to its /wars id repeats up to 100 /wars reads."""
+        checked = self.wars_refreshed_at
+        if checked is not None and datetime.now(timezone.utc) - checked < WAR_REFRESH_MIN_INTERVAL:
+            return
+        self.refresh_wars()
+        self.refresh_structures()
+
     def refresh_wars(self) -> None:
         """Wars and structure alerts from the default ESI character's notifications.
         Never raises: when the war status cannot be read, war_status_unknown_reason says why."""
@@ -656,7 +666,7 @@ class Corporation:
         rows = session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id).all()
         for war in built:
             role = war_role(war, **ours)
-            if role is None or any(r.war_id > 0 and same_war(_war_row(r), war) for r in rows):
+            if role is None or any(r.war_id > 0 and same_war(_war_row(r), war, ends) for r in rows):
                 continue  # not our war, or already matched to its real war id
             row = next((r for r in rows if r.war_id == war["war_id"]), None)
             if row is None:
@@ -669,7 +679,7 @@ class Corporation:
         for row in rows:  # an end notification can outlive its declaration
             if row.war_id < 0 and not row.finished:
                 row.finished = war_end(_war_row(row), ends)
-        self._drop_duplicate_wars(rows)
+        self._drop_duplicate_wars(rows, ends)
 
         now = datetime.now(timezone.utc)
         failed = []
@@ -686,7 +696,7 @@ class Corporation:
             else:
                 failed.append(row.war_id)
         self._match_war_ids(esi, rows, now)
-        self._drop_duplicate_wars(rows)
+        self._drop_duplicate_wars(rows, ends)
         self._name_wars(rows)
         session.commit()
 
@@ -726,12 +736,12 @@ class Corporation:
         except ESI_REQUEST_ERRORS as exc:
             logging.warning("Wars of '%s' not matched to /wars ids; they stay notification-built: %s", self.corporation_name, exc)
 
-    def _drop_duplicate_wars(self, rows: List[CorporationWarModel]) -> None:
+    def _drop_duplicate_wars(self, rows: List[CorporationWarModel], ends: List[Dict[str, Any]]) -> None:
         """Delete a notification-built row that is the same war as a real row or an earlier built one."""
         self._db_app.session.flush()  # a just-added row must be persisted before it can be deleted
         kept: List[CorporationWarModel] = []
         for row in sorted(rows, key=lambda r: (r.war_id < 0, r.declared or "")):  # real rows first
-            if row.war_id < 0 and any(same_war(_war_row(k), _war_row(row)) for k in kept):
+            if row.war_id < 0 and any(same_war(_war_row(k), _war_row(row), ends) for k in kept):
                 self._db_app.session.delete(row)
                 rows.remove(row)
             else:

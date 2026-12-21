@@ -6,7 +6,9 @@ from typing import Iterable, Optional
 
 import streamlit as st # pyright: ignore[reportMissingImports]
 
-from eve_online_industry_tracker.application.corporations.war_status import active_wars, parse_esi_datetime, war_role
+from eve_online_industry_tracker.application.corporations.war_status import (
+    active_wars, parse_esi_datetime, war_role, war_status_unknown,
+)
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
 
 BLUEPRINT_CATEGORY_ID = 9
@@ -105,11 +107,16 @@ def war_banners(corp_row: dict, now: datetime) -> list[tuple[str, str]]:
             f"⚔ AT WAR: {war['opponent_name'] or 'unknown'} [{_opponent_role(war['role'])}] vs {corp_name}\n\n"
             f"Declared {_fmt(parse_esi_datetime(war.get('declared')))} · {when}\n\n"
             "Highsec structures and haulers are legal targets from then on.")))
-    reason = corp_row.get("war_status_unknown_reason")
+    reason = war_status_unknown(corp_row, now)
     if reason:
         who = corp_row.get("default_character_name") or DIRECTOR_FALLBACK
         banners.append(("warning", f"War status unknown: {reason} — re-login {who} with the notifications scope"))
     return banners
+
+
+def war_banner_rows(corporations: Iterable[dict]) -> list[dict]:
+    """The corps for the top-of-page banners: those whose wars are read (a lightweight corp has no wars_refreshed_at)."""
+    return [c for c in corporations if "wars_refreshed_at" in c]
 
 
 def render_war_banners(corp_row: dict, now: Optional[datetime] = None) -> None:
@@ -123,11 +130,12 @@ def plan_war_banners(summary: dict, now: datetime) -> list[tuple[str, str]]:
     war = summary.get("war")
     if isinstance(war, dict):
         live, cutoff = parse_esi_datetime(war.get("live_at")), parse_esi_datetime(war.get("cutoff"))
+        where = ', '.join(war.get('exposed_structures') or []) or 'no highsec structure'
+        held = (f"no new jobs in {where} while the war is live" if cutoff is not None and cutoff <= now else
+                f"{war.get('held_back', 0)} product(s) held back that would end after {_fmt(cutoff)} UTC in: {where}")
         banners.append(("error", (
             f"⚔ AT WAR: {war.get('opponent') or 'unknown'} vs {war.get('corporation') or 'this corporation'}, "
-            f"live from {_fmt(live)} UTC ({countdown_text(live, now)})\n\n"
-            f"{war.get('held_back', 0)} job(s) held back that would end after {_fmt(cutoff)} UTC in: "
-            f"{', '.join(war.get('exposed_structures') or []) or 'no highsec structure'}")))
+            f"live from {_fmt(live)} UTC ({countdown_text(live, now)})\n\n{held}")))
     if summary.get("war_status_unknown"):
         banners.append(("warning", str(summary["war_status_unknown"])))
     return banners
