@@ -34,6 +34,7 @@ from streamlit_ui.state.war_banner import (
     exposed_structures_text,
     fuel_burn_per_hour,
     fuel_to_keep,
+    pilot_assets_from_response,
     render_war_banners,
     state_html,
     top_assets_by_isk_per_m3,
@@ -382,7 +383,7 @@ def _render_war_checklist(struct, corp_row: dict, jobs: list[dict] | None, char_
         top, bp_count, bp_m3 = top_assets_by_isk_per_m3(assets_here)
         lines = [f"- {a.get('type_name')}: {a['isk_per_m3']:,.0f} ISK/m³ ({float(a.get('quantity') or 0) * float(a.get('type_volume') or 0):,.1f} m³)" for a in top]
         lines.append(f"- Blueprints: {bp_count} ({bp_m3:,.1f} m³)")
-        st.markdown("**(c) Top assets by ISK per m³ (corp + pilots)**\n" + "\n".join(lines))
+        st.markdown("**(c) Top assets by ISK per m³ (corp + pilots; see the warning above if pilots could not be read)**\n" + "\n".join(lines))
 
         blocks = sum(float(a.get("quantity") or 0) for a in corp_row.get("assets") or []
                      if int(a.get("location_id") or 0) == sid and a.get("location_flag") == "StructureFuel"
@@ -770,10 +771,11 @@ def render():
                     jobs = fetch_active_industry_jobs().get("jobs") or []
                 except Exception:
                     jobs = None
-                char_response = cached_api_get("/characters/assets", timeout_seconds=180) or {}
-                for char_entry in char_response.get("data") or []:
-                    if isinstance(char_entry, dict):
-                        char_assets.extend(char_entry.get("assets") or [])
+                char_response = cached_api_get("/characters/assets", timeout_seconds=180)
+                char_assets, pilot_problem = pilot_assets_from_response(char_response)
+                if pilot_problem:
+                    st.warning(pilot_problem)
+                    show_batch_errors(char_response, "Character")
 
             # Now continue with rendering cards using df_struct_filtered
             cards_per_row = 3

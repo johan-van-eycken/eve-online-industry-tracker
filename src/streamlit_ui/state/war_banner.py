@@ -6,7 +6,7 @@ from typing import Iterable, Optional
 
 import streamlit as st # pyright: ignore[reportMissingImports]
 
-from eve_online_industry_tracker.application.corporations.war_status import active_wars, parse_esi_datetime
+from eve_online_industry_tracker.application.corporations.war_status import active_wars, parse_esi_datetime, war_role
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
 
 BLUEPRINT_CATEGORY_ID = 9
@@ -141,8 +141,7 @@ def wars_table_rows(wars: list[dict], corporation_id, alliance_id, now: datetime
         status = "ended" if finished and finished <= now else "pending" if started and started > now else "active"
         role = w["role"] if w else None
         if role is None:
-            ours = {corporation_id, alliance_id} - {None}
-            role = "defender" if ours & {war.get("defender_corporation_id"), war.get("defender_alliance_id")} else "aggressor"
+            role = war_role(war, corporation_id=corporation_id, alliance_id=alliance_id) or "defender"
         opponent = war.get("aggressor_name") if role != "aggressor" else war.get("defender_name")
         local = war["war_id"] < 0
         allies = war.get("allies_json") or []
@@ -165,3 +164,14 @@ def _isk_pair(war: dict, role: str) -> str:
     agg, dfn = float(war.get("aggressor_isk_destroyed") or 0), float(war.get("defender_isk_destroyed") or 0)
     them, us = (agg, dfn) if role != "aggressor" else (dfn, agg)
     return f"{them:,.0f} / {us:,.0f}"
+
+
+def pilot_assets_from_response(response) -> tuple[list[dict], Optional[str]]:
+    """(pilots' assets, problem): problem is None when every pilot was read, else why the list is corp-only or partly."""
+    if not isinstance(response, dict) or response.get("status") != "success":
+        message = response.get("message") if isinstance(response, dict) else None
+        return [], f"Pilot assets could not be read ({message or 'no answer'}); list is corp-only"
+    assets = [a for entry in response.get("data") or [] if isinstance(entry, dict) for a in entry.get("assets") or []]
+    if response.get("errors"):
+        return assets, "Some pilot assets could not be read; list is partly corp-only"
+    return assets, None

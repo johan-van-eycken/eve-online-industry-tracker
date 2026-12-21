@@ -6,6 +6,8 @@ import pytest
 from streamlit_ui.state import war_banner
 from streamlit_ui.state.war_banner import (
     countdown_text,
+    exposed_structures_text,
+    pilot_assets_from_response,
     fuel_burn_per_hour,
     fuel_to_keep,
     render_war_banners,
@@ -108,3 +110,38 @@ def test_known_and_unknown_both_shown_and_no_war_shows_nothing(monkeypatch):
     fake.calls.clear()
     render_war_banners(_row(), now=NOW)
     assert fake.calls == []
+
+
+def test_alliance_war_banner_when_corp_id_absent(monkeypatch):
+    fake = FakeSt()
+    monkeypatch.setattr(war_banner, "st", fake)
+    war = _war(defender_corp=None, defender_alliance_id=ALLIANCE)
+    render_war_banners(_row([war], alliance_id=ALLIANCE), now=NOW)
+    assert [level for level, _ in fake.calls] == ["error"]
+    assert "AT WAR: Black Flag [aggressor]" in fake.calls[0][1]
+
+
+def test_ended_war_as_ally_shows_the_aggressor_as_opponent():
+    war = _war(1, started=NOW - timedelta(days=9), finished=NOW - timedelta(days=1),
+               defender_corporation_id=98000003, allies_json=[{"corporation_id": CORP, "alliance_id": None}])
+    war["defender_corporation_id"] = 98000003
+    [row] = wars_table_rows([war], CORP, None, NOW)
+    assert (row["Opponent"], row["Their role"], row["Status"]) == ("Black Flag", "aggressor", "ended")
+
+
+def test_exposed_structures_text():
+    structures = [{"system_security": 0.9}, {"system_security": 0.5}, {"system_security": 0.2}, {"system_security": None}]
+    text = exposed_structures_text(_row([_war()]), structures, NOW)
+    assert text.startswith("2 structures exposed from ") and "UTC" in text
+    assert exposed_structures_text(_row(), structures, NOW) is None
+    assert exposed_structures_text(_row([_war()]), structures[2:], NOW) is None
+
+
+def test_pilot_assets_from_response():
+    ok = {"status": "success", "data": [{"character_id": 1, "assets": [{"type_name": "A"}]}]}
+    assert pilot_assets_from_response(ok) == ([{"type_name": "A"}], None)
+    assets, problem = pilot_assets_from_response({"status": "error", "message": "boom"})
+    assert assets == [] and "corp-only" in problem and "boom" in problem
+    assets, problem = pilot_assets_from_response({**ok, "errors": {"Pilot": "x"}})
+    assert len(assets) == 1 and "partly corp-only" in problem
+    assert pilot_assets_from_response(None)[1] is not None
