@@ -707,7 +707,8 @@ class CorporationRealizedSalesLedgerModel(BaseApp):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 class CorporationWarModel(BaseApp):
-    """A war of the corporation (or its alliance), from ESI /wars/{war_id}. Datetimes are ESI ISO strings."""
+    """A war of the corporation (or its alliance). Datetimes are ESI ISO strings.
+    war_id < 0: built from a notification only (synthetic id), until matched to its ESI /wars/{war_id}."""
     __tablename__ = "corporation_wars"
     __table_args__ = (UniqueConstraint("corporation_id", "war_id", name="uq_corporation_wars_corp_war"),)
 

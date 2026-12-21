@@ -8,8 +8,8 @@ from eve_online_industry_tracker.application.corporations.corporation import Cor
 from eve_online_industry_tracker.application.corporations.war_status import (
     active_wars,
     parse_structure_alerts,
-    parse_war_ids,
     war_live_at,
+    wars_from_notifications,
 )
 from eve_online_industry_tracker.infrastructure.esi_client import EsiRequestError
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationWarModel
@@ -32,15 +32,59 @@ def _war(war_id=1, *, aggressor_corp=98000002, defender_corp=CORP, defender_alli
     }
 
 
-def test_war_ids_are_parsed_from_war_notifications_only() -> None:
+def _filetime(dt: datetime) -> int:
+    return int((dt.timestamp() + 11644473600) * 10_000_000)
+
+
+def _declared(ts: datetime, *, against=ALLIANCE, by=98000002, extra="delayHours: 24\n", kind="CorpWarDeclaredV2Msg", nid=1):
+    """Real-shaped: ESI war notifications carry no war id."""
+    return {"notification_id": nid, "type": kind, "timestamp": _iso(ts),
+            "text": f"againstID: {against}\ncost: 100000000\ndeclaredByID: {by}\n{extra}hostileState: 0\n"}
+
+
+def test_a_declaration_against_the_alliance_builds_a_pending_war() -> None:
+    wars, ends, unreadable = wars_from_notifications([_declared(NOW - timedelta(hours=8))], alliance_id=ALLIANCE)
+    assert (ends, unreadable) == ([], set())
+    [war] = wars
+    assert war["war_id"] < 0  # synthetic until matched to a real /wars id
+    assert (war["aggressor_corporation_id"], war["defender_alliance_id"]) == (98000002, ALLIANCE)
+    [active] = active_wars(wars, corporation_id=CORP, alliance_id=ALLIANCE, now=NOW)
+    assert (active["role"], active["pending"], active["live_at"]) == ("defender", True, NOW + timedelta(hours=16))
+
+
+def test_time_started_is_read_as_a_filetime() -> None:
+    started = NOW + timedelta(hours=3)
+    wars, _, _ = wars_from_notifications(
+        [_declared(NOW - timedelta(hours=21), extra=f"timeStarted: {_filetime(started)}\n")], alliance_id=ALLIANCE)
+    assert war_live_at(wars, corporation_id=CORP, alliance_id=ALLIANCE, now=NOW) == started
+
+
+def test_a_retraction_by_concord_ends_the_war() -> None:
+    ended = NOW - timedelta(hours=1)
     notifications = [
-        {"notification_id": 1, "type": "CorpWarDeclaredV2Msg", "text": "againstID: 98000001\ndeclaredByID: 98000002\nwarID: 777\n"},
-        {"notification_id": 2, "type": "WarAdopted", "text": "warId: 778\n"},
-        {"notification_id": 3, "type": "StructureUnderAttack", "text": "structureID: 1035000000001\nwarID: 999\n"},
-        {"notification_id": 4, "type": "CorpWarDeclaredMsg", "text": "not: [valid yaml"},
-        {"notification_id": 5, "type": "WarDeclared", "text": None},
+        _declared(NOW - timedelta(days=3)),
+        {"notification_id": 2, "type": "WarRetractedByConcord", "timestamp": _iso(NOW - timedelta(hours=2)),
+         "text": f"againstID: {ALLIANCE}\ndeclaredByID: 98000002\nendDate: {_filetime(ended)}\n"},
     ]
-    assert parse_war_ids(notifications) == {777, 778}
+    wars, ends, _ = wars_from_notifications(notifications, alliance_id=ALLIANCE)
+    assert wars[0]["finished"] == _iso(ended)
+    assert active_wars(wars, corporation_id=CORP, alliance_id=ALLIANCE, now=NOW) == []
+
+
+def test_an_unreadable_war_notification_is_reported() -> None:
+    notifications = [
+        {"notification_id": 1, "type": "CorpWarDeclaredMsg", "timestamp": _iso(NOW), "text": "not: [valid yaml"},
+        {"notification_id": 2, "type": "WarDeclared", "timestamp": _iso(NOW), "text": "cost: 0\n"},
+        {"notification_id": 3, "type": "StructureUnderAttack", "timestamp": _iso(NOW), "text": "structureID: 1\n"},
+    ]
+    wars, _, unreadable = wars_from_notifications(notifications, alliance_id=None)
+    assert (wars, unreadable) == ([], {"CorpWarDeclaredMsg", "WarDeclared"})
+
+
+def test_an_ally_fights_the_aggressor() -> None:
+    wars = [{**_war(defender_corp=98000005), "allies_json": [{"corporation_id": CORP}]}]
+    [war] = active_wars(wars, corporation_id=CORP, alliance_id=None, now=NOW)
+    assert (war["role"], war["opponent_name"]) == ("ally", "Black Flag")
 
 
 def test_a_finished_war_is_not_active() -> None:
@@ -71,7 +115,7 @@ def test_structure_alerts_are_parsed_with_their_structure_id() -> None:
          "text": "structureID: 1035000000001\nsolarsystemID: 30000142\n"},
         {"notification_id": 11, "type": "StructureFuelAlert", "timestamp": "2026-12-21T11:00:00Z",
          "text": "structureId: 1035000000002\n"},
-        {"notification_id": 12, "type": "CorpWarDeclaredV2Msg", "timestamp": "2026-12-21T11:00:00Z", "text": "warID: 1\n"},
+        {"notification_id": 12, "type": "CorpWarDeclaredV2Msg", "timestamp": "2026-12-21T11:00:00Z", "text": "againstID: 98000001\ndeclaredByID: 98000002\n"},
     ]
     alerts = parse_structure_alerts(notifications)
     assert [(a["notification_id"], a["structure_id"], a["type"]) for a in alerts] == [
@@ -110,51 +154,84 @@ def test_missing_notifications_scope_gives_an_unknown_reason_not_no_war(app_sess
     assert app_session.query(CorporationWarModel).count() == 0
 
 
-class _WarEsi:
-    """Notifications name war 777 (ours, against the alliance) and 778 (finished); 779 fails."""
-
-    def __init__(self) -> None:
-        self.calls = []
-
-    def esi_get(self, endpoint, **kwargs):
-        self.calls.append(endpoint)
-        if endpoint.endswith("/notifications"):
-            return [
-                {"notification_id": 1, "type": "AllWarDeclaredMsg", "timestamp": "2026-12-21T04:00:00Z", "text": "warID: 777\n"},
-                {"notification_id": 2, "type": "WarRetractedByConcord", "timestamp": "2026-12-20T04:00:00Z", "text": "warID: 778\n"},
-                {"notification_id": 3, "type": "CorpWarDeclaredV2Msg", "timestamp": "2026-12-20T04:00:00Z", "text": "warID: 779\n"},
-                {"notification_id": 4, "type": "StructureUnderAttack", "timestamp": "2026-12-21T05:00:00Z", "text": "structureID: 1035000000001\n"},
-            ]
-        if endpoint == "/wars/777":
-            return {"id": 777, "declared": "2026-12-21T04:00:00Z", "started": "2026-12-22T04:00:00Z", "mutual": False,
-                    "open_for_allies": True, "aggressor": {"corporation_id": 98000002, "isk_destroyed": 0.0},
-                    "defender": {"alliance_id": ALLIANCE, "isk_destroyed": 0.0}, "allies": []}
-        if endpoint == "/wars/778":
-            return {"id": 778, "declared": "2026-11-01T00:00:00Z", "started": "2026-11-02T00:00:00Z",
-                    "finished": "2026-12-01T00:00:00Z", "aggressor": {"corporation_id": 98000003}, "defender": {"corporation_id": CORP}}
-        raise EsiRequestError(f"ESI GET 500: {endpoint}")
-
-
-def test_refresh_wars_stores_wars_alerts_and_names_a_war_it_could_not_read(app_session) -> None:
+def _corp(app_session, esi, names) -> Corporation:
     app_session.add(CorporationModel(corporation_id=CORP, corporation_name="Us"))
     app_session.commit()
     corp = object.__new__(Corporation)
     corp.corporation_id, corp.corporation_name, corp.alliance_id = CORP, "Us", ALLIANCE
     corp._db_app = SimpleNamespace(session=app_session)
-    names = {98000002: "Black Flag", ALLIANCE: "Our Alliance", 98000003: "Old Foe", CORP: "Us"}
     corp._default_esi_character = SimpleNamespace(
-        character_id=1, character_name="Director", _esi_client=_WarEsi(),
-        esi_service=SimpleNamespace(resolve_universe_names=lambda ids: {i: names[i] for i in ids}),
+        character_id=1, character_name="Director", _esi_client=esi,
+        esi_service=SimpleNamespace(resolve_universe_names=lambda ids: {i: names[i] for i in ids if i in names}),
     )
+    return corp
+
+
+class _WarEsi:
+    """Real-shaped notifications: a declaration against the alliance (no war id) and a structure alert.
+    /wars/ lists 150 newer wars of others before ours (id 500); details count against the cap."""
+
+    def __init__(self, notifications, our_war_id=500, others=150) -> None:
+        self.notifications = notifications
+        self.our_war_id, self.others = our_war_id, others
+        self.detail_calls = []
+
+    def esi_get(self, endpoint, **kwargs):
+        if endpoint.endswith("/notifications"):
+            return self.notifications
+        if endpoint == "/wars":
+            return [self.our_war_id + self.others - i for i in range(self.others)] + [self.our_war_id]
+        war_id = int(endpoint.rsplit("/", 1)[1])
+        self.detail_calls.append(war_id)
+        if war_id == self.our_war_id:
+            return {"id": war_id, "declared": _iso(NOW - timedelta(hours=8)), "started": _iso(NOW + timedelta(hours=16)),
+                    "mutual": False, "open_for_allies": True, "allies": [{"corporation_id": 98000009}],
+                    "aggressor": {"corporation_id": 98000002, "isk_destroyed": 1.5e9},
+                    "defender": {"alliance_id": ALLIANCE, "isk_destroyed": 0.0}}
+        return {"id": war_id, "declared": _iso(NOW - timedelta(days=1)), "started": _iso(NOW),
+                "aggressor": {"corporation_id": 98000100 + war_id}, "defender": {"corporation_id": 98000200 + war_id}}
+
+
+NAMES = {98000002: "Black Flag", ALLIANCE: "Our Alliance", CORP: "Us"}
+ALERT = {"notification_id": 9, "type": "StructureUnderAttack", "timestamp": _iso(NOW), "text": "structureID: 1035000000001\n"}
+
+
+def test_refresh_wars_builds_the_war_from_the_notification_when_no_war_id_matches_within_the_cap(app_session) -> None:
+    esi = _WarEsi([_declared(NOW - timedelta(hours=8)), ALERT], others=150)
+    corp = _corp(app_session, esi, NAMES)
 
     corp.refresh_wars()
-    corp.refresh_wars()  # idempotent: no duplicate wars or alerts
 
-    wars = corp._stored_wars()
-    assert sorted((w["war_id"], w["role"], w["aggressor_name"], w["defender_name"]) for w in wars) == [
-        (777, "defender", "Black Flag", "Our Alliance"), (778, "defender", "Old Foe", "Us"),
-    ]
-    [active] = active_wars(wars, corporation_id=CORP, alliance_id=ALLIANCE, now=NOW)
-    assert (active["war_id"], active["pending"]) == (777, True)
-    assert corp.war_status_unknown_reason == "war(s) 779 could not be read"
+    assert len(esi.detail_calls) == 100  # the cap
+    [war] = corp._stored_wars()
+    assert (war["war_id"] < 0, war["role"], war["aggressor_name"], war["defender_name"]) == (True, "defender", "Black Flag", "Our Alliance")
+    [active] = active_wars([war], corporation_id=CORP, alliance_id=ALLIANCE, now=NOW)
+    assert active["pending"] is True
+    assert corp.war_status_unknown_reason is None  # a notification-built war is known, not unknown
     assert [(a["structure_id"], a["type"]) for a in corp._recent_structure_alerts()] == [(1035000000001, "StructureUnderAttack")]
+
+
+def test_refresh_wars_matches_the_real_war_id_and_then_reads_it_by_id(app_session) -> None:
+    esi = _WarEsi([_declared(NOW - timedelta(hours=8)), ALERT], others=20)
+    corp = _corp(app_session, esi, NAMES)
+
+    corp.refresh_wars()
+    [war] = corp._stored_wars()
+    assert (war["war_id"], war["aggressor_isk_destroyed"], war["allies_json"]) == (500, 1.5e9, [{"corporation_id": 98000009}])
+    assert war["defender_name"] == "Our Alliance"
+
+    esi.detail_calls.clear()
+    corp.refresh_wars()  # idempotent: the notification does not bring back a synthetic copy
+    assert esi.detail_calls == [500]
+    assert [w["war_id"] for w in corp._stored_wars()] == [500]
+    assert corp.war_status_unknown_reason is None
+    assert corp.wars_refreshed_at.tzinfo is not None
+
+
+def test_an_unreadable_war_notification_makes_the_status_unknown(app_session) -> None:
+    bad = {"notification_id": 1, "type": "CorpWarDeclaredV2Msg", "timestamp": _iso(NOW), "text": "cost: 0\n"}
+    corp = _corp(app_session, _WarEsi([bad]), NAMES)
+
+    corp.refresh_wars()
+
+    assert corp.war_status_unknown_reason == "war notification(s) could not be read: CorpWarDeclaredV2Msg"

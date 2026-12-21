@@ -421,6 +421,50 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
     _ensure_journal_owner_key(db_app, "character_wallet_journal", "character_id")
     _ensure_journal_owner_key(db_app, "corporation_wallet_journal", "corporation_id, division")
 
+    _ensure_table(
+        db_app,
+        table="corporation_wars",
+        ddl=(
+            "CREATE TABLE IF NOT EXISTS corporation_wars ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "corporation_id INTEGER NOT NULL,"
+            "war_id INTEGER NOT NULL,"
+            "aggressor_corporation_id INTEGER NULL,"
+            "aggressor_alliance_id INTEGER NULL,"
+            "aggressor_name VARCHAR NULL,"
+            "defender_corporation_id INTEGER NULL,"
+            "defender_alliance_id INTEGER NULL,"
+            "defender_name VARCHAR NULL,"
+            "role VARCHAR NULL,"
+            "declared VARCHAR NULL,"
+            "started VARCHAR NULL,"
+            "finished VARCHAR NULL,"
+            "retracted VARCHAR NULL,"
+            "mutual BOOLEAN NULL,"
+            "open_for_allies BOOLEAN NULL,"
+            "allies_json JSON NULL,"
+            "aggressor_isk_destroyed FLOAT NULL,"
+            "defender_isk_destroyed FLOAT NULL,"
+            "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,"
+            "CONSTRAINT uq_corporation_wars_corp_war UNIQUE (corporation_id, war_id)"
+            ")"
+        ),
+    )
+    _ensure_table(
+        db_app,
+        table="structure_alerts",
+        ddl=(
+            "CREATE TABLE IF NOT EXISTS structure_alerts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "notification_id BIGINT NOT NULL UNIQUE,"
+            "corporation_id INTEGER NOT NULL,"
+            "structure_id BIGINT NOT NULL,"
+            "type VARCHAR NOT NULL,"
+            "timestamp VARCHAR NULL,"
+            "text_json JSON NULL"
+            ")"
+        ),
+    )
     _ensure_column(db_app, table="corporations", column="alliance_id", ddl_type="INTEGER")
     _ensure_column(db_app, table="corporations", column="war_status_unknown_reason", ddl_type="TEXT")
     _ensure_column(db_app, table="corporations", column="wars_refreshed_at", ddl_type="DATETIME")

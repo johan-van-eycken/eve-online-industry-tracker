@@ -19,7 +19,14 @@ from eve_online_industry_tracker.infrastructure.models import CorporationModel, 
 from eve_online_industry_tracker.infrastructure.models import Types, Groups, Categories, Factions, Races, NpcCorporations
 from eve_online_industry_tracker.infrastructure.models import CorporationWalletJournalModel, CorporationWalletTransactionsModel, CorporationIndustryJobsModel
 from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel, CorporationWarModel, StructureAlertModel
-from eve_online_industry_tracker.application.corporations.war_status import parse_esi_datetime, parse_structure_alerts, parse_war_ids, war_role
+from eve_online_industry_tracker.application.corporations.war_status import (
+    parse_esi_datetime,
+    parse_structure_alerts,
+    same_war,
+    war_end,
+    war_role,
+    wars_from_notifications,
+)
 from eve_online_industry_tracker.application.characters.character import Character
 from eve_online_industry_tracker.application.characters.character_manager import CharacterManager
 from eve_online_industry_tracker.application.characters.asset_provenance import (
@@ -48,6 +55,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CHAR_PUBLIC,
     ESI_CHARACTER_NOTIFICATIONS,
     ESI_WAR,
+    ESI_WARS,
     ESI_CORP_PUBLIC,
     ESI_CORP_DIVISIONS,
     ESI_CORP_WALLETS,
@@ -87,6 +95,38 @@ def _in_query(session, model_class, ids: set, chunk_size: int = 900) -> list:
         chunk = ids_list[i:i + chunk_size]
         result.extend(session.query(model_class).filter(model_class.id.in_(chunk)).all())
     return result
+
+
+WAR_MATCH_DETAIL_CAP = 100  # /wars/{id} reads per refresh when matching notification-built wars
+
+
+def _war_values(war: Dict[str, Any]) -> Dict[str, Any]:
+    """ESI /wars/{id} as CorporationWarModel columns (without names and role)."""
+    aggressor, defender = war.get("aggressor") or {}, war.get("defender") or {}
+    return dict(
+        aggressor_corporation_id=aggressor.get("corporation_id"),
+        aggressor_alliance_id=aggressor.get("alliance_id"),
+        defender_corporation_id=defender.get("corporation_id"),
+        defender_alliance_id=defender.get("alliance_id"),
+        declared=war.get("declared"),
+        started=war.get("started"),
+        finished=war.get("finished"),
+        retracted=war.get("retracted"),
+        mutual=war.get("mutual"),
+        open_for_allies=war.get("open_for_allies"),
+        allies_json=war.get("allies") or [],
+        aggressor_isk_destroyed=aggressor.get("isk_destroyed"),
+        defender_isk_destroyed=defender.get("isk_destroyed"),
+    )
+
+
+def _war_row(row: CorporationWarModel) -> Dict[str, Any]:
+    return {c: getattr(row, c) for c in CorporationWarModel.__table__.columns.keys()}
+
+
+def _still_open(row: CorporationWarModel, now: datetime) -> bool:
+    finished = parse_esi_datetime(row.finished)
+    return finished is None or finished > now
 
 
 class Corporation:
@@ -169,7 +209,7 @@ class Corporation:
             self.alliance_id = record.alliance_id
             if record.wars_refreshed_at:  # before the first war read the status stays unknown
                 self.war_status_unknown_reason = record.war_status_unknown_reason
-                self.wars_refreshed_at = record.wars_refreshed_at
+                self.wars_refreshed_at = record.wars_refreshed_at.replace(tzinfo=timezone.utc)  # SQLite drops the zone
 
     # -------------------
     # Get Corporation as dict
@@ -610,68 +650,98 @@ class Corporation:
 
         self._save_structure_alerts(parse_structure_alerts(notifications))
 
-        # shortcut: only wars named in the notifications (ESI keeps those for weeks) or stored and still open;
-        # scan /wars/ when an older war must be found.
+        session = self._db_app.session
+        ours = dict(corporation_id=self.corporation_id, alliance_id=self.alliance_id)
+        built, ends, unreadable = wars_from_notifications(notifications, alliance_id=self.alliance_id)
+        rows = session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id).all()
+        for war in built:
+            role = war_role(war, **ours)
+            if role is None or any(r.war_id > 0 and same_war(_war_row(r), war) for r in rows):
+                continue  # not our war, or already matched to its real war id
+            row = next((r for r in rows if r.war_id == war["war_id"]), None)
+            if row is None:
+                row = CorporationWarModel(corporation_id=self.corporation_id, war_id=war["war_id"])
+                session.add(row)
+                rows.append(row)
+            for key, value in war.items():
+                setattr(row, key, value)
+            row.role = role
+        for row in rows:  # an end notification can outlive its declaration
+            if row.war_id < 0 and not row.finished:
+                row.finished = war_end(_war_row(row), ends)
+
         now = datetime.now(timezone.utc)
-        war_ids = parse_war_ids(notifications) | {
-            w.war_id for w in self._db_app.session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id)
-            if (parse_esi_datetime(w.finished) or now) >= now
-        }
         failed = []
-        wars = []
-        for war_id in sorted(war_ids):
+        for row in rows:
+            if row.war_id < 0 or not _still_open(row, now):
+                continue
             try:
-                war = esi.esi_get(ESI_WAR.format(war_id=war_id))
+                war = esi.esi_get(ESI_WAR.format(war_id=row.war_id))
             except ESI_REQUEST_ERRORS as exc:
-                logging.warning("War %s of '%s' could not be read: %s", war_id, self.corporation_name, exc)
+                logging.warning("War %s of '%s' could not be read: %s", row.war_id, self.corporation_name, exc)
                 war = None
             if isinstance(war, dict):
-                wars.append(war)
+                self._apply_war(row, war)
             else:
-                failed.append(war_id)
+                failed.append(row.war_id)
+        self._match_war_ids(esi, rows, now)
+        self._name_wars(rows)
+        session.commit()
 
-        names = char.esi_service.resolve_universe_names(sorted({
-            i for war in wars for side in ("aggressor", "defender")
-            for i in ((war.get(side) or {}).get("alliance_id"), (war.get(side) or {}).get("corporation_id")) if i
-        })) if wars else {}
-        for war in wars:
-            self._save_war(war, names)
-        self._db_app.session.commit()
-        self._save_war_status(f"war(s) {', '.join(map(str, failed))} could not be read" if failed else None)
+        reasons = []
+        if unreadable:
+            reasons.append(f"war notification(s) could not be read: {', '.join(sorted(unreadable))}")
+        if failed:
+            reasons.append(f"war(s) {', '.join(map(str, failed))} could not be read")
+        self._save_war_status("; ".join(reasons) or None)
 
-    def _save_war(self, war: Dict[str, Any], names: Dict[int, str]) -> None:
-        aggressor, defender = war.get("aggressor") or {}, war.get("defender") or {}
-
-        def side_name(side: Dict[str, Any]) -> Optional[str]:
-            return names.get(side.get("alliance_id")) or names.get(side.get("corporation_id"))
-
-        values = dict(
-            aggressor_corporation_id=aggressor.get("corporation_id"),
-            aggressor_alliance_id=aggressor.get("alliance_id"),
-            aggressor_name=side_name(aggressor),
-            defender_corporation_id=defender.get("corporation_id"),
-            defender_alliance_id=defender.get("alliance_id"),
-            defender_name=side_name(defender),
-            declared=war.get("declared"),
-            started=war.get("started"),
-            finished=war.get("finished"),
-            retracted=war.get("retracted"),
-            mutual=war.get("mutual"),
-            open_for_allies=war.get("open_for_allies"),
-            allies_json=war.get("allies") or [],
-            aggressor_isk_destroyed=aggressor.get("isk_destroyed"),
-            defender_isk_destroyed=defender.get("isk_destroyed"),
-        )
-        values["role"] = war_role(values, corporation_id=self.corporation_id, alliance_id=self.alliance_id)
-        if values["role"] is None:  # named in a notification, but not our war
+    def _match_war_ids(self, esi, rows: List[CorporationWarModel], now: datetime) -> None:
+        """Give open notification-built wars their real /wars id (allies, ISK destroyed, an authoritative end).
+        Unmatched they stay as built: still active or pending, not unknown."""
+        unmatched = [r for r in rows if r.war_id < 0 and _still_open(r, now)]
+        if not unmatched:
             return
-        war_id = war.get("id")
-        row = self._db_app.session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id, war_id=war_id).first()
-        if row is None:
-            row = CorporationWarModel(corporation_id=self.corporation_id, war_id=war_id)
-            self._db_app.session.add(row)
-        for key, value in values.items():
+        known = {r.war_id for r in rows}
+        try:
+            war_ids = esi.esi_get(ESI_WARS)
+            # shortcut: at most WAR_MATCH_DETAIL_CAP /wars/{id} reads per refresh over the newest ids, so an older
+            # war stays notification-built; page with max_war_id or raise the cap when that matters.
+            details = 0
+            for war_id in sorted(war_ids or [], reverse=True):
+                if not unmatched or details >= WAR_MATCH_DETAIL_CAP:
+                    break
+                if war_id in known:
+                    continue
+                war = esi.esi_get(ESI_WAR.format(war_id=war_id))
+                details += 1
+                if not isinstance(war, dict):
+                    continue
+                row = next((r for r in unmatched if same_war(_war_row(r), _war_values(war))), None)
+                if row is not None:
+                    row.war_id = war_id
+                    self._apply_war(row, war)
+                    unmatched.remove(row)
+        except ESI_REQUEST_ERRORS as exc:
+            logging.warning("Wars of '%s' not matched to /wars ids; they stay notification-built: %s", self.corporation_name, exc)
+
+    def _apply_war(self, row: CorporationWarModel, war: Dict[str, Any]) -> None:
+        for key, value in _war_values(war).items():
             setattr(row, key, value)
+        row.role = war_role(_war_row(row), corporation_id=self.corporation_id, alliance_id=self.alliance_id)
+
+    def _name_wars(self, rows: List[CorporationWarModel]) -> None:
+        """Side names from one /universe/names batch: the alliance name, else the corporation name."""
+        ids = sorted({
+            getattr(r, f"{side}_{kind}_id") for r in rows for side in ("aggressor", "defender") for kind in ("alliance", "corporation")
+        } - {None})
+        if not ids:
+            return
+        names = self._default_esi_character.esi_service.resolve_universe_names(ids)
+        for r in rows:
+            for side in ("aggressor", "defender"):
+                name = names.get(getattr(r, f"{side}_alliance_id")) or names.get(getattr(r, f"{side}_corporation_id"))
+                if name:
+                    setattr(r, f"{side}_name", name)
 
     def _save_structure_alerts(self, alerts: List[Dict[str, Any]]) -> None:
         if not alerts:

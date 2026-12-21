@@ -60,6 +60,7 @@ SPEC_ROUTES = {
     "ESI_UNIVERSE_REGIONS": "/universe/regions/{region_id}",
     "ESI_UNIVERSE_CONSTELLATIONS": "/universe/constellations/{constellation_id}",
     "ESI_UNIVERSE_SYSTEMS": "/universe/systems/{system_id}",
+    "ESI_WARS": "/wars",
     "ESI_WAR": "/wars/{war_id}",
     "ESI_INDUSTRY_FACILITIES": "/industry/facilities",
     "ESI_INDUSTRY_SYSTEMS": "/industry/systems",
