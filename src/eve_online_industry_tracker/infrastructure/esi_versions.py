@@ -48,6 +48,7 @@ ESI_CHAR_ASSETS            = "/characters/{character_id}/assets"
 ESI_CHAR_ASSETS_NAMES      = "/characters/{character_id}/assets/names"
 ESI_CHAR_BLUEPRINTS        = "/characters/{character_id}/blueprints"
 ESI_CHAR_INDUSTRY_JOBS     = "/characters/{character_id}/industry/jobs"
+ESI_CHARACTER_NOTIFICATIONS = "/characters/{character_id}/notifications"
 
 # ---------------------------------------------------------------------------
 # Corporation endpoints
@@ -80,6 +81,11 @@ ESI_UNIVERSE_STRUCTURE     = "/universe/structures/{structure_id}"
 ESI_UNIVERSE_REGIONS       = "/universe/regions/{region_id}"
 ESI_UNIVERSE_CONSTELLATIONS = "/universe/constellations/{constellation_id}"
 ESI_UNIVERSE_SYSTEMS       = "/universe/systems/{system_id}"
+
+# ---------------------------------------------------------------------------
+# War endpoints
+# ---------------------------------------------------------------------------
+ESI_WAR                    = "/wars/{war_id}"
 
 # ---------------------------------------------------------------------------
 # Industry endpoints

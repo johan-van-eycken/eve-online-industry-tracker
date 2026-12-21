@@ -421,6 +421,10 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
     _ensure_journal_owner_key(db_app, "character_wallet_journal", "character_id")
     _ensure_journal_owner_key(db_app, "corporation_wallet_journal", "corporation_id, division")
 
+    _ensure_column(db_app, table="corporations", column="alliance_id", ddl_type="INTEGER")
+    _ensure_column(db_app, table="corporations", column="war_status_unknown_reason", ddl_type="TEXT")
+    _ensure_column(db_app, table="corporations", column="wars_refreshed_at", ddl_type="DATETIME")
+
     # Character assets cost-basis/provenance columns
     for table in ("character_assets", "corporation_assets"):
         _ensure_column(db_app, table=table, column="acquisition_source", ddl_type="TEXT")

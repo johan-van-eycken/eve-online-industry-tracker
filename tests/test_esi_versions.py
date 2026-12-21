@@ -35,6 +35,7 @@ SPEC_ROUTES = {
     "ESI_CHAR_ASSETS_NAMES": "/characters/{character_id}/assets/names",
     "ESI_CHAR_BLUEPRINTS": "/characters/{character_id}/blueprints",
     "ESI_CHAR_INDUSTRY_JOBS": "/characters/{character_id}/industry/jobs",
+    "ESI_CHARACTER_NOTIFICATIONS": "/characters/{character_id}/notifications",
     "ESI_CORP_PUBLIC": "/corporations/{corporation_id}",
     "ESI_CORP_DIVISIONS": "/corporations/{corporation_id}/divisions",
     "ESI_CORP_WALLETS": "/corporations/{corporation_id}/wallets",
@@ -59,6 +60,7 @@ SPEC_ROUTES = {
     "ESI_UNIVERSE_REGIONS": "/universe/regions/{region_id}",
     "ESI_UNIVERSE_CONSTELLATIONS": "/universe/constellations/{constellation_id}",
     "ESI_UNIVERSE_SYSTEMS": "/universe/systems/{system_id}",
+    "ESI_WAR": "/wars/{war_id}",
     "ESI_INDUSTRY_FACILITIES": "/industry/facilities",
     "ESI_INDUSTRY_SYSTEMS": "/industry/systems",
 }

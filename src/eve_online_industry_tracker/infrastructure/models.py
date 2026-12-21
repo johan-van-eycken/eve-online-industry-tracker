@@ -421,6 +421,10 @@ class CorporationModel(BaseApp):
     tax_rate: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     url: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     war_eligible: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    alliance_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Why the war status is unknown (missing scope, failed call); None after a good read at wars_refreshed_at.
+    war_status_unknown_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    wars_refreshed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)  # UTC
     wallets: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSON, nullable=True)
     standings: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSON, nullable=True)
     date_founded: Mapped[Optional[str]] = mapped_column(String, nullable=True)
@@ -701,6 +705,44 @@ class CorporationRealizedSalesLedgerModel(BaseApp):
     notes: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
 
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+class CorporationWarModel(BaseApp):
+    """A war of the corporation (or its alliance), from ESI /wars/{war_id}. Datetimes are ESI ISO strings."""
+    __tablename__ = "corporation_wars"
+    __table_args__ = (UniqueConstraint("corporation_id", "war_id", name="uq_corporation_wars_corp_war"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    corporation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    war_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    aggressor_corporation_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    aggressor_alliance_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    aggressor_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    defender_corporation_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    defender_alliance_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    defender_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    role: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # aggressor, defender or ally
+    declared: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    started: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    finished: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    retracted: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    mutual: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    open_for_allies: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    allies_json: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSON, nullable=True)
+    aggressor_isk_destroyed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    defender_isk_destroyed: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+class StructureAlertModel(BaseApp):
+    """A structure notification (attack, shield/armor loss, fuel, power) of the corp's default ESI character."""
+    __tablename__ = "structure_alerts"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    notification_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    corporation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    structure_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    type: Mapped[str] = mapped_column(String, nullable=False)
+    timestamp: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    text_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
 
 class CorporationStructuresModel(BaseApp):
     __tablename__ = "corporation_structures"
