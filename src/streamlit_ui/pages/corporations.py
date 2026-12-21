@@ -3,7 +3,7 @@ import logging
 import streamlit as st # pyright: ignore[reportMissingImports]
 import pandas as pd # pyright: ignore[reportMissingModuleSource, reportMissingImports]
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 from streamlit_ui.components.assets_ui import (
@@ -27,6 +27,19 @@ from streamlit_ui.api.streamlit_client import cached_api_get
 from streamlit_ui.components.aggrid_formatters import js_category_text_style, js_icon_cell_renderer
 from streamlit_ui.components.wallet_ui import build_tooltip, camel_case_header, range_preset_control, render_income_expense_tile, wallet_journal_view, wallet_transactions_view
 from streamlit_ui.components.webpage_ui import render_aggrid_table, require_aggrid
+from streamlit_ui.api.industry_jobs import fetch_active_industry_jobs
+from eve_online_industry_tracker.application.corporations.war_status import parse_esi_datetime, war_live_at
+from streamlit_ui.state.war_banner import (
+    at_war,
+    exposed_structures_text,
+    fuel_burn_per_hour,
+    fuel_to_keep,
+    render_war_banners,
+    state_html,
+    top_assets_by_isk_per_m3,
+    war_grace_hours,
+    wars_table_rows,
+)
 
 
 _PREFERENCES_NAMESPACE = "corporations_details"
@@ -332,6 +345,59 @@ def _render_corporation_assets_tab(render_table, corp_row: dict) -> None:
         render_asset_summary(ships)
         render_ship_cards(ships)
 
+def _reinforce_hour_text(hour) -> str:
+    return "N/A" if hour is None or pd.isna(hour) else f"{int(hour):02d}:00 UTC"
+
+
+def _latest_alert_text(corp_row: dict, structure_id) -> str:
+    alert = next((a for a in corp_row.get("structure_alerts") or [] if a.get("structure_id") == structure_id), None)
+    return f"{alert.get('type')} ({format_datetime(alert.get('timestamp'))})" if alert else "none"
+
+
+def _render_war_checklist(struct, corp_row: dict, jobs: list[dict] | None, char_assets: list[dict], grace_hours: float, now: datetime) -> None:
+    """Per structure of a corp at war: what to deliver, what ends too late, what to carry out, how much fuel to keep."""
+    sid = int(struct.get("structure_id") or 0)
+    live = war_live_at(corp_row.get("wars") or [], corporation_id=corp_row.get("corporation_id"),
+                       alliance_id=corp_row.get("alliance_id"), now=now)
+    if live is None:
+        return
+    cutoff = live + timedelta(hours=grace_hours)
+    with st.expander("War checklist"):
+        if jobs is None:
+            st.warning("Running jobs could not be read, so the job items are unknown.")
+            here: list[dict] = []
+        else:
+            here = [j for j in jobs if int(j.get("facility_id") or 0) == sid]
+        ends = [(j, parse_esi_datetime(j.get("end_date"))) for j in here]
+
+        def _jobs_text(items: list[tuple[dict, datetime | None]]) -> str:
+            return "\n".join(f"- {j.get('product_name') or j.get('blueprint_name')} x{j.get('runs')} (ends {format_datetime(j.get('end_date'))})" for j, _ in items) or "- none"
+
+        if jobs is not None:
+            st.markdown("**(a) Ready to deliver**\n" + _jobs_text([(j, e) for j, e in ends if e and e <= now]))
+            st.markdown(f"**(b) Ending after {format_datetime(cutoff.strftime('%Y-%m-%dT%H:%M:%SZ'))} (war live + {grace_hours:g}h)**\n"
+                        + _jobs_text([(j, e) for j, e in ends if e and e > cutoff]))
+
+        assets_here = [a for a in list(corp_row.get("assets") or []) + char_assets if int(a.get("top_location_id") or 0) == sid]
+        top, bp_count, bp_m3 = top_assets_by_isk_per_m3(assets_here)
+        lines = [f"- {a.get('type_name')}: {a['isk_per_m3']:,.0f} ISK/m³ ({float(a.get('quantity') or 0) * float(a.get('type_volume') or 0):,.1f} m³)" for a in top]
+        lines.append(f"- Blueprints: {bp_count} ({bp_m3:,.1f} m³)")
+        st.markdown("**(c) Top assets by ISK per m³ (corp + pilots)**\n" + "\n".join(lines))
+
+        blocks = sum(float(a.get("quantity") or 0) for a in corp_row.get("assets") or []
+                     if int(a.get("location_id") or 0) == sid and a.get("location_flag") == "StructureFuel"
+                     and "Fuel Block" in str(a.get("type_name")))
+        expires = parse_esi_datetime(struct.get("fuel_expires"))
+        burn = fuel_burn_per_hour(blocks, expires, now)
+        last_end = max((e for _, e in ends if e), default=None)
+        until = max([live + timedelta(days=7)] + ([last_end] if last_end else []))
+        keep = fuel_to_keep(blocks, expires, now, until=until)
+        if burn is None or keep is None:
+            st.markdown("**(d) Fuel to keep:** unknown (no fuel blocks or fuel expiry on record)")
+        else:
+            st.markdown(f"**(d) Fuel to keep:** {keep:,.0f} blocks ({burn:,.1f}/h until {format_datetime(until.strftime('%Y-%m-%dT%H:%M:%SZ'))})")
+
+
 def render():
     runtime = require_aggrid()
     img_renderer = js_icon_cell_renderer(JsCode=runtime.js_code, size_px=24)
@@ -471,6 +537,10 @@ def render():
         st.error(f"Failed to get corporations data: {e}")
         st.stop()
 
+    now = datetime.now(timezone.utc)
+    for banner_row in corporations_list:
+        render_war_banners(banner_row, now)
+
     df = pd.DataFrame(corporations_list)
     wallet_max_age = settings_values("daily_planner", ("wallet_max_age_hours",))[0]["wallet_max_age_hours"]
 
@@ -493,6 +563,8 @@ def render():
             tax_rate_str = f"{tax_rate*100:.2f}%" if tax_rate is not None else "N/A"
             war_eligible = row.get("war_eligible")
             war_eligible_str = "Yes" if war_eligible else "No"
+            if at_war(corporations_list[i + j], now):
+                war_eligible_str = f'<span style="color:#ef4444; font-weight:bold;">{war_eligible_str}</span>'
             has_director = bool(row.get("has_director_access", True))
 
             # --- Extract Master Wallet balance ---
@@ -551,7 +623,7 @@ def render():
     has_director_access = bool(corp_row.get("has_director_access", True))
 
     if has_director_access:
-        detail_sections = ["Members", "Wallet Journal", "Wallet Transactions", "Structures", "Assets"]
+        detail_sections = ["Members", "Wallet Journal", "Wallet Transactions", "Structures", "Wars", "Assets"]
     else:
         detail_sections = ["Members"]
 
@@ -586,6 +658,19 @@ def render():
                 label="Wallet Transactions range",
                 preference_key="wallet_transactions_range_preset",
                 state_key="corporation_wallet_transactions_range_preset",
+            )
+
+    render_war_banners(corp_row, now)
+
+    # --- WARS TAB ---
+    if selected_detail_section == "Wars":
+        war_rows = wars_table_rows(corp_row.get("wars") or [], corp_row.get("corporation_id"), corp_row.get("alliance_id"), now)
+        if not war_rows:
+            st.info("No wars on record for this corporation.")
+        else:
+            st.dataframe(
+                pd.DataFrame(war_rows).style.apply(lambda r: ["color: #888"] * len(r) if r["Status"] == "ended" else [""] * len(r), axis=1),
+                hide_index=True, width="stretch",
             )
 
     # --- MEMBERS TAB ---
@@ -672,6 +757,24 @@ def render():
 
             df_struct_filtered = df_struct[df_struct["corporation_id"] == selected_id_int]
 
+            corp_at_war = at_war(corp_row, now)
+            exposed_text = exposed_structures_text(corp_row, df_struct_filtered.to_dict("records"), now)
+            if exposed_text:
+                st.error(exposed_text)
+            jobs: list[dict] | None = []
+            char_assets: list[dict] = []
+            grace_hours = 24.0
+            if corp_at_war:
+                grace_hours = war_grace_hours(settings_values)
+                try:
+                    jobs = fetch_active_industry_jobs().get("jobs") or []
+                except Exception:
+                    jobs = None
+                char_response = cached_api_get("/characters/assets", timeout_seconds=180) or {}
+                for char_entry in char_response.get("data") or []:
+                    if isinstance(char_entry, dict):
+                        char_assets.extend(char_entry.get("assets") or [])
+
             # Now continue with rendering cards using df_struct_filtered
             cards_per_row = 3
             for i in range(0, len(df_struct_filtered), cards_per_row):
@@ -701,13 +804,17 @@ def render():
                                     <span style="color:#aaa;">ID: {struct.get('structure_id', '')}</span><br>
                                     <span>Location: {struct.get('system_name', '')} - {struct.get('region_name', '')}</span><br>
                                     <span>Type: {struct.get('type_name', '')} - {struct.get('group_name', '')}</span><br>
-                                    <span>Status: {struct.get('state', '')}</span><br><br>
-                                    <span>Fuel Expires: {format_datetime(struct.get('fuel_expires'))} ({format_date_countdown(struct.get('fuel_expires'))})</span><br><br>
+                                    <span>State: {state_html(struct.get('state'), struct.get('state_timer_end'), now)}</span><br>
+                                    <span>Reinforce hour: {_reinforce_hour_text(struct.get('reinforce_hour'))}</span><br>
+                                    <span>Latest alert: {_latest_alert_text(corp_row, struct.get('structure_id'))}</span><br>
+                                    <span>Fuel until: {format_datetime(struct.get('fuel_expires'))} ({format_date_countdown(struct.get('fuel_expires'))})</span><br><br>
                                 </div>
                             </div>
                         """,
                             unsafe_allow_html=True
                         )
+                        if corp_at_war:
+                            _render_war_checklist(struct, corp_row, jobs, char_assets, grace_hours, now)
         except Exception as e:
             st.info("No structures found for this corporation.")
             st.error(str(e))
