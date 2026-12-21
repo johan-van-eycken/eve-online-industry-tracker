@@ -403,6 +403,17 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Corp wallet reserve %",
                 "help": "Share of the corp wallet the planner never spends.",
             },
+            "planner_war_grace_hours": {
+                "type": "float",
+                "default": 24.0,
+                "min": 0.0,
+                "max": 168.0,
+                "step": 1.0,
+                "format": "%.0f",
+                "label": "War: jobs in a war-exposed structure must end within (h) of the war going live",
+                "help": "For a highsec corp structure while the corp is at war (active or pending). "
+                        "0 means only jobs that end before the war goes live.",
+            },
             "planner_min_bpc_stock": {
                 "type": "int",
                 "default": 3,

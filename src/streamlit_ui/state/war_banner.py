@@ -117,6 +117,22 @@ def render_war_banners(corp_row: dict, now: Optional[datetime] = None) -> None:
         getattr(st, level)(text)
 
 
+def plan_war_banners(summary: dict, now: datetime) -> list[tuple[str, str]]:
+    """[(streamlit level, text)] for the daily planner from the plan summary's `war` and `war_status_unknown`."""
+    banners: list[tuple[str, str]] = []
+    war = summary.get("war")
+    if isinstance(war, dict):
+        live, cutoff = parse_esi_datetime(war.get("live_at")), parse_esi_datetime(war.get("cutoff"))
+        banners.append(("error", (
+            f"⚔ AT WAR: {war.get('opponent') or 'unknown'} vs {war.get('corporation') or 'this corporation'}, "
+            f"live from {_fmt(live)} UTC ({countdown_text(live, now)})\n\n"
+            f"{war.get('held_back', 0)} job(s) held back that would end after {_fmt(cutoff)} UTC in: "
+            f"{', '.join(war.get('exposed_structures') or []) or 'no highsec structure'}")))
+    if summary.get("war_status_unknown"):
+        banners.append(("warning", str(summary["war_status_unknown"])))
+    return banners
+
+
 def at_war(corp_row: dict, now: datetime) -> bool:
     return bool(_active(corp_row, now))
 

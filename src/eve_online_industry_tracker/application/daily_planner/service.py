@@ -40,6 +40,7 @@ from eve_online_industry_tracker.application.daily_planner.input_row import (
 )
 from eve_online_industry_tracker.application.daily_planner.item_decision_engine import ItemDecisionEngine
 from eve_online_industry_tracker.application.daily_planner.material_reprice import reprice_at_planner_prices
+from eve_online_industry_tracker.application.daily_planner.war_cutoff import war_exposure, war_hold_reason
 from eve_online_industry_tracker.application.daily_planner.learning_weights import (
     read_weight,
     weight_warnings_once_per_compute,
@@ -633,6 +634,8 @@ class DailyPlannerService:
                 top_level_decisions = self._phase_4_decide(scored_items, pipeline_states, phase1_data)
             with _ComputeStep(self, "checking pilot skills (phase 4)"):
                 self._phase_4_skill_gate(top_level_decisions, phase1_data)
+            with _ComputeStep(self, "checking the corp's wars (phase 4)"):
+                self._phase_4_war_gate(top_level_decisions, phase1_data)
             with _ComputeStep(self, "planning chains (phase 5)"):
                 chain_plan = self._phase_5_chain(top_level_decisions, phase1_data)
             with _ComputeStep(self, "assigning characters (phase 6)"):
@@ -1103,6 +1106,31 @@ class DailyPlannerService:
             decision.pipeline_stage = NOT_BUILT_STAGE
             decision.decision_reason = f"{decision.decision_reason}; not built: {blocked}"
 
+    def _phase_4_war_gate(self, decisions: list[Any], phase1: dict[str, Any], now: datetime | None = None) -> None:
+        """A build whose batch, started now in its profile's highsec corp structure, would end after that
+        structure's war cutoff (war live + planner_war_grace_hours; never, when it is not shield_vulnerable)
+        is skipped with the war reason. An unknown war status never blocks: it is a warning in the plan
+        summary. phase1["war_summary"] carries the summary part for phase 9."""
+        now = now or datetime.now(timezone.utc)
+        # The in-memory corp list (as _get_corp_id reads it); a failure fails the compute loudly.
+        corporations = self._corporations.list_corporations() or []
+        exposed, summary = war_exposure(
+            [c for c in corporations if isinstance(c, dict)],
+            grace_hours=float(_adm(self._admin, "planner_war_grace_hours")), now=now)
+        for decision in decisions:
+            if decision.decision != "build" or not exposed:
+                continue
+            reason = war_hold_reason(exposed, decision.overview_row, now)
+            if reason is None:
+                continue
+            logger.info("DailyPlannerService: type_id=%s not built: %s", decision.type_id, reason)
+            decision.decision = "skip"
+            decision.pipeline_stage = NOT_BUILT_STAGE
+            decision.decision_reason = f"{decision.decision_reason}; not built: {reason}"
+            if "war" in summary:
+                summary["war"]["held_back"] += 1
+        phase1["war_summary"] = summary
+
     def _phase_5_chain(
         self,
         top_level_decisions: list[Any],
@@ -1229,6 +1257,7 @@ class DailyPlannerService:
         summary: dict[str, Any] = {}
         if unavailable_inputs:
             summary["unavailable_inputs"] = unavailable_inputs
+        summary.update(phase1_data.get("war_summary") or {})
         budget = phase1_data.get("wallet_budget")
         if budget is not None:
             refreshed_at = phase1_data.get("corp_wallet_refreshed_at")

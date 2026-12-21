@@ -16,6 +16,7 @@ from streamlit_ui.api.admin_settings import planner_page_defaults
 from streamlit_ui.api.daily_planner import compute_plan, get_market_intel_status, get_plan, get_status
 from streamlit_ui.components.stat_tiles import render_stat_tiles
 from streamlit_ui.state.daily_planner_page import DailyPlannerPageState
+from streamlit_ui.state.war_banner import plan_war_banners
 
 logger = logging.getLogger(__name__)
 
@@ -592,6 +593,9 @@ def render_status_bar(page_state: DailyPlannerPageState, planner_settings: dict[
             "Jobs that completed while you were away have been tracked automatically. "
             "Recomputing will plan from your current slot availability, stock, and market state."
         )
+
+    for level, text in plan_war_banners(summary, datetime.now(tz=timezone.utc)):
+        getattr(st, level)(text)
 
     # The market intelligence job's status: the Market Data tile and its last_error warning
     # (shown with or without a plan).
