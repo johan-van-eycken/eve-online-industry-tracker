@@ -27,8 +27,8 @@ from eve_online_industry_tracker.infrastructure.industry_adapter import (
     industry_profile_create,
     industry_profile_delete,
     industry_profile_get_by_id,
-    industry_profile_get_default_for_character_id,
-    industry_profile_list_by_character_id,
+    industry_profile_get_default,
+    industry_profile_list_all,
     industry_profile_update,
     public_structures_cache_ttl_seconds,
     trigger_refresh_public_structures_for_system,
@@ -411,10 +411,11 @@ class FacilitiesMixin:
 
         return out
 
-    def industry_profiles(self, *, character_id: int) -> list[dict]:
+    def industry_profiles(self, *, character_id: int | None = None) -> list[dict]:
+        """Every profile: they are shared by all characters, so character_id no longer filters."""
         session: Any = self._sessions.app_session()
         try:
-            profiles = industry_profile_list_by_character_id(session, character_id)
+            profiles = industry_profile_list_all(session)
             return [p.to_dict() for p in profiles]
         finally:
             session.close()
@@ -441,13 +442,8 @@ class FacilitiesMixin:
             profile = industry_profile_get_by_id(session, int(industry_profile_id))
             if profile is None:
                 raise ServiceError(f"Industry profile ID {industry_profile_id} not found", status_code=400)
-            if character_id is not None and int(profile.character_id) != int(character_id):
-                raise ServiceError(
-                    f"Industry profile ID {industry_profile_id} does not belong to character ID {character_id}",
-                    status_code=400,
-                )
         elif character_id is not None:
-            profile = industry_profile_get_default_for_character_id(session, int(character_id))
+            profile = industry_profile_get_default(session)
 
         if profile is None:
             return None

@@ -1286,6 +1286,8 @@ def render():
 
     if selected_character_id is None:
         st.stop()
+    st.caption("Profiles and the default are shared by all characters. The character only picks the corporation "
+               "structures to choose from and is saved as the profile's creator.")
     rig_options, rig_bonus_map, rig_option_ids, rigs_load_problem = _load_rig_catalog()
 
     # Fetch profiles (cached to avoid repeated backend calls on reruns)

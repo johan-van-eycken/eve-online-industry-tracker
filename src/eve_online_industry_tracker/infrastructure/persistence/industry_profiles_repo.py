@@ -8,8 +8,9 @@ from eve_online_industry_tracker.db_models import IndustryProfilesModel
 from eve_online_industry_tracker.domain.industry_profile import IndustryProfile
 
 
-def list_by_character_id(session, character_id: int) -> list[IndustryProfile]:
-    rows = session.query(IndustryProfilesModel).filter(IndustryProfilesModel.character_id == character_id).all()
+def list_all(session) -> list[IndustryProfile]:
+    """Every profile: profiles are shared by all characters (character_id is who created it)."""
+    rows = session.query(IndustryProfilesModel).order_by(IndustryProfilesModel.id).all()
     return [IndustryProfile.from_model(r) for r in rows]
 
 
@@ -18,13 +19,12 @@ def get_by_id(session, profile_id: int) -> IndustryProfile | None:
     return IndustryProfile.from_model(row) if row else None
 
 
-def get_default_for_character_id(session, character_id: int) -> IndustryProfile | None:
+def get_default(session) -> IndustryProfile | None:
+    """The one default profile, shared by all characters."""
     row = (
         session.query(IndustryProfilesModel)
-        .filter(
-            IndustryProfilesModel.character_id == int(character_id),
-            IndustryProfilesModel.is_default == True,
-        )
+        .filter(IndustryProfilesModel.is_default == True)
+        .order_by(IndustryProfilesModel.id)
         .first()
     )
     return IndustryProfile.from_model(row) if row else None
@@ -58,10 +58,8 @@ def create(session, data: dict[str, Any]) -> int:
         rig_slot2_type_id=data.get("rig_slot2_type_id"),
     )
     if profile.is_default:
-        # One default per character, as update() keeps it.
-        session.query(IndustryProfilesModel).filter(
-            IndustryProfilesModel.character_id == profile.character_id,
-        ).update({"is_default": False})
+        # One default for all characters, as update() keeps it.
+        session.query(IndustryProfilesModel).update({"is_default": False})
     session.add(profile)
     session.commit()
     return int(profile.id)
@@ -74,7 +72,6 @@ def update(session, profile_id: int, data: dict[str, Any]) -> None:
 
     if data.get("is_default", False):
         session.query(IndustryProfilesModel).filter(
-            IndustryProfilesModel.character_id == profile.character_id,
             IndustryProfilesModel.id != profile_id,
         ).update({"is_default": False})
 

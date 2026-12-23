@@ -383,7 +383,7 @@ def render_selector_section(
             key="industry_builder_industry_profile_id",
         )
         if len(industry_profiles) == 0:
-            st.caption("No saved industry profiles for this character.")
+            st.caption("No saved industry profiles yet.")
 
     if render_about_fn:
         with selector_col_about:

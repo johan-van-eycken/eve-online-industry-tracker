@@ -35,12 +35,12 @@ def industry_profile_get_by_id(db_app_session: Any, profile_id: int) -> Any:
     return industry_profiles_repo.get_by_id(db_app_session, profile_id)
 
 
-def industry_profile_get_default_for_character_id(db_app_session: Any, character_id: int) -> Any:
-    return industry_profiles_repo.get_default_for_character_id(db_app_session, character_id)
+def industry_profile_get_default(db_app_session: Any) -> Any:
+    return industry_profiles_repo.get_default(db_app_session)
 
 
-def industry_profile_list_by_character_id(db_app_session: Any, character_id: int) -> list[Any]:
-    return industry_profiles_repo.list_by_character_id(db_app_session, character_id)
+def industry_profile_list_all(db_app_session: Any) -> list[Any]:
+    return industry_profiles_repo.list_all(db_app_session)
 
 
 def industry_profile_create(db_app_session: Any, data: dict) -> int:
