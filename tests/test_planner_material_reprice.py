@@ -5,6 +5,7 @@ import pytest
 
 from eve_online_industry_tracker.application.daily_planner.material_reprice import reprice_at_planner_prices
 from eve_online_industry_tracker.application.industry.market_enrichment import apply_profit_metrics
+from pricing_fakes import flat_book
 
 T1 = 47273
 PART = 11399
@@ -37,8 +38,9 @@ def _row(*, t1_take=0, t1_price=28_000_000.0, invention=None, fees=1_000_000.0):
     return row
 
 
-def _price(spot=None, vwap=None):
-    return {"spot_sell_price": spot, "vwap_5d": vwap}
+def _price(spot):
+    """A flat Jita 4-4 sell book at `spot`: the walk is spot x quantity."""
+    return flat_book(spot)
 
 
 def test_profit_metrics_from_total_cost():
@@ -61,12 +63,6 @@ def test_bought_input_is_repriced_at_the_planner_price():
     assert row["profit_amount"] == pytest.approx(before - 5 * 9_800_000.0)
     assert row["profit_margin_fraction"] < 0
     assert "overview_priced_inputs" not in mj
-
-
-def test_vwap_wins_over_spot():
-    row = _row()
-    reprice_at_planner_prices([row], {T1: _price(spot=37_800_000.0, vwap=36_000_000.0), PART: _price(spot=18_000.0)})
-    assert row["manufacturing_job"]["procurement_materials"][str(T1)]["unit_price"] == pytest.approx(36_000_000.0)
 
 
 def test_same_price_changes_nothing():
@@ -229,12 +225,12 @@ def _parent_with_sub_build(invention=None):
     return row
 
 
-PRICES = {TRIT: {"spot_sell_price": 5.0}, COMPONENT: {"spot_sell_price": 1000.0}}
+PRICES = {TRIT: flat_book(5.0), COMPONENT: flat_book(1000.0)}
 
 
 def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: False)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t, q: False)
     mj = row["manufacturing_job"]
     assert mj["procurement_materials"][str(TRIT)]["quantity"] == 5
     assert mj["procurement_materials"][str(TRIT)]["line_total"] == pytest.approx(25.0)
@@ -249,7 +245,7 @@ def test_a_sub_build_the_planner_cannot_do_is_bought_at_its_price():
 
 def test_a_sub_build_the_planner_can_do_stays_built():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: bp == 9300)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t, q: bp == 9300)
     assert row["manufacturing_job"]["total_cost"] == pytest.approx(88.0)
     assert str(COMPONENT) not in row["manufacturing_job"]["procurement_materials"]
 
@@ -258,7 +254,7 @@ def test_a_bought_sub_build_drops_its_invention_inputs():
     invention = {f"{DATACORE}@9300": {"type_id": DATACORE, "type_name": "Datacore", "quantity": 0.5,
                                       "invented_blueprint_type_id": 9300, "unit_price": 100.0, "line_total": 50.0}}
     row = _parent_with_sub_build(invention)
-    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t: False)
+    reprice_at_planner_prices([row], PRICES, can_sub_build=lambda bp, t, q: False)
     mj = row["manufacturing_job"]
     assert mj["expected_invention_materials"] == {}
     assert mj["invention_material_cost"] == pytest.approx(0.0)
@@ -267,7 +263,7 @@ def test_a_bought_sub_build_drops_its_invention_inputs():
 
 def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
     row = _parent_with_sub_build()
-    reprice_at_planner_prices([row], {TRIT: {"spot_sell_price": 5.0}}, can_sub_build=lambda bp, t: False)
+    reprice_at_planner_prices([row], {TRIT: flat_book(5.0)}, can_sub_build=lambda bp, t, q: False)
     mj = row["manufacturing_job"]
     assert mj["total_cost"] == pytest.approx(88.0)
     assert mj["overview_priced_inputs"] == ["Component"]
@@ -275,13 +271,13 @@ def test_a_sub_build_without_a_planner_price_stays_built_and_is_named():
 
 def test_the_cached_sub_build_row_is_not_changed():
     cached = _parent_with_sub_build()
-    reprice_at_planner_prices([dict(cached)], PRICES, can_sub_build=lambda bp, t: False)
+    reprice_at_planner_prices([dict(cached)], PRICES, can_sub_build=lambda bp, t, q: False)
     assert cached["manufacturing_job"]["procurement_materials"][str(TRIT)]["quantity"] == 15
     assert cached["manufacturing_job"]["total_job_cost"] == 13.0
 
 
 def _swap(row, prices=PRICES):
-    reprice_at_planner_prices([row], prices, can_sub_build=lambda bp, t: False)
+    reprice_at_planner_prices([row], prices, can_sub_build=lambda bp, t, q: False)
     return row["manufacturing_job"]
 
 

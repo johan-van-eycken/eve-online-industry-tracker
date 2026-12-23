@@ -73,7 +73,8 @@ def test_blueprints_never_count_though_is_blueprint_copy_is_0_for_items(app_engi
 def test_an_item_without_cost_says_why(app_engine):
     session = _db(app_engine, _asset(1, 34, unit_cost=None))
     (line,) = sale_stock(session, ["Market"], now=NOW)
-    assert line.unit_cost is None and "no acquisition cost" in line.cost_source
+    assert line.unit_cost is None and line.cost_source == (
+        "unknown: no cost basis (no asset, asset history or related-owner cost)")  # no FIFO was consulted
 
 
 def test_an_ended_undelivered_job_shows_as_to_deliver(app_engine):
@@ -177,8 +178,9 @@ class _Pricing:
     def _get_hub_price(self, *, type_id, competitor_levels=None):
         return _Pricing.hub
 
-    def _get_cost_basis(self, *, character_id, type_id, fallback_price=None, corporation_id=None):
-        return _Pricing.fifo
+    def _fifo_unit_costs(self, owner_scope, owner_id):
+        cost, _source, _kind, detail = _Pricing.fifo
+        return {34: (cost, detail), 77: (cost, detail)}
 
     def _get_fees(self, *, character_id):
         return _Pricing.fees

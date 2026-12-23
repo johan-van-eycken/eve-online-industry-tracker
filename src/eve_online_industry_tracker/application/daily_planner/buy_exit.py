@@ -6,6 +6,8 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from eve_online_industry_tracker.application import market_fees
+
 logger = logging.getLogger(__name__)
 
 
@@ -21,19 +23,7 @@ class ExitSplit:
 
 def planner_margin_ok(min_margin_pct: float) -> Callable[[float, float], bool]:
     """Margin on net proceeds, in percent."""
-    return lambda net, cost: net > 0 and (net - cost) / net * 100 >= min_margin_pct
-
-
-def advice_margin_ok(
-    min_target_fraction: float, sales_tax: float, broker_fee: float
-) -> Callable[[float, float], bool]:
-    """Margin on gross price, like PricingSuggestionService._calc_min_target_price."""
-
-    def keep(net: float, cost: float) -> bool:
-        gross = net / (1.0 - sales_tax)
-        return gross > 0 and (gross * (1.0 - sales_tax - broker_fee) - cost) / gross >= min_target_fraction
-
-    return keep
+    return lambda net, cost: (m := market_fees.margin(net, cost)) is not None and m * 100 >= min_margin_pct
 
 
 def split_exits(
@@ -107,8 +97,8 @@ def _claim_all(net: float, cost: float) -> bool:
 
 
 def draw_sale_stock(ledger: BuyBookLedger, lines: list, sales_tax_by_type: dict[int, float], *,
-                    min_target_fraction: float) -> None:
-    """The sale stock's first claim on each book, at the Market Orders advice's margin (no broker fee to a
+                    min_margin_pct: float) -> None:
+    """The sale stock's first claim on each book, at the planner's minimum margin (net proceeds; no broker fee to a
     buy order). A line with an unknown cost or sales tax claims the book for all its units, whatever the
     price (conservative: those units may well be sold there)."""
     for line in lines:
@@ -122,4 +112,4 @@ def draw_sale_stock(ledger: BuyBookLedger, lines: list, sales_tax_by_type: dict[
             ledger.take(line.type_id, line.units, 0.0, sales_tax=tax or 0.0, keep=_claim_all)
         else:
             ledger.take(line.type_id, line.units, line.unit_cost, sales_tax=tax,
-                        keep=advice_margin_ok(min_target_fraction, tax, 0.0))
+                        keep=planner_margin_ok(min_margin_pct))

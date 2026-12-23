@@ -226,6 +226,7 @@ def _build_clipboard_text(
     lines = ["=== Daily Planner Shopping List ==="]
     categories = [
         ("current_job", "-- Current Job Materials --"),
+        ("component_stock", "-- Component Stock --"),
         ("invention_input", "-- Invention Inputs --"),
     ]
     for cat, header in categories:
@@ -348,12 +349,13 @@ def render_tab_shopping(page_state: DailyPlannerPageState) -> None:
     # Build per-category rows
     current_rows = _build_shopping_rows(actions, "current_job")
     invention_rows = _build_shopping_rows(actions, "invention_input")
+    stock_rows = _build_shopping_rows(actions, "component_stock")
 
     # Pending lines only, plus the pending jobs' install fees:
     # the same total Capital Reserved counts for them.
     budget = shopping_budget(actions)
     total_isk = budget.purchases
-    all_rows = [r for r in (*current_rows, *invention_rows) if r["_status"] == "pending"]
+    all_rows = [r for r in (*current_rows, *invention_rows, *stock_rows) if r["_status"] == "pending"]
     unpriced_lines = budget.unknown_lines
     # None = unknown (unpriced lines or fees, priced total within the wallet).
     wallet_short = wallet_is_short(corp_wallet, budget.total, unpriced_lines=unpriced_lines)
@@ -365,6 +367,11 @@ def render_tab_shopping(page_state: DailyPlannerPageState) -> None:
 
     # Invention inputs
     _render_materials_section("Invention Inputs", invention_rows, deemphasise=False, ag_imports=ag)
+
+    st.markdown("")
+
+    # Component stock: one batch of a regular product's components
+    _render_materials_section("Component Stock", stock_rows, deemphasise=False, ag_imports=ag)
 
     st.markdown("---")
 

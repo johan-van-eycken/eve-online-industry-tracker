@@ -4,11 +4,11 @@ A mixin of IndustryService (service.py); it holds no state of its own."""
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
-import math
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -29,10 +29,12 @@ from eve_online_industry_tracker.infrastructure.models import (
 from eve_online_industry_tracker.application.market_analysis.market_history_service import (
     MarketHistoryService,
 )
+from eve_online_industry_tracker.application.market_pricing.price_policy import SellBook, ccp_value, material_buy_price
 from eve_online_industry_tracker.application.market_pricing.service import MarketPricingService
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.application.industry import overview_row as orow
 from eve_online_industry_tracker.application.industry.facilities import _ESI_ERRORS
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID, MARKET_ORDER_MAX_DURATION_DAYS, SKILL_ACCOUNTING, SKILL_BROKER_RELATIONS
 
 if TYPE_CHECKING:
     from eve_online_industry_tracker.application.industry.service import ProgressCallback
@@ -60,8 +62,7 @@ def apply_profit_metrics(row: dict[str, Any]) -> None:
 
     if net_proceeds is not None and total_cost is not None:
         profit_amount = float(net_proceeds) - float(total_cost)
-        if net_proceeds > 0:
-            margin_fraction = float(profit_amount) / float(net_proceeds)
+        margin_fraction = market_fees.margin(float(net_proceeds), float(total_cost))
 
     if profit_amount is not None and time_seconds is not None and time_seconds > 0:
         isk_per_hour = float(profit_amount) / (float(time_seconds) / 3600.0)
@@ -96,25 +97,67 @@ def apply_profit_metrics(row: dict[str, Any]) -> None:
     row["isk_per_hour_effective"] = isk_per_hour_effective
 
 
+def _is_certain_price_source(price_source: str) -> bool:
+    """A fully walked Jita 4-4 book, an owned cost or an explicit price; a book topped up at vwap or the last ask is estimated."""
+    return price_source == "jita_4_4_book" or price_source.startswith(("owned_asset_item_value", "market_", "explicit"))
+
+
 class MarketEnrichmentMixin:
-    _SKILL_ID_ACCOUNTING = 16622
-    _SKILL_ID_BROKER_RELATIONS = 3446
 
     def _relist_broker_fee_fraction(self, row: dict[str, Any]) -> tuple[float, str | None]:
         """(the broker fee fraction of a relist, the note when it is assumed).
         0.0 when the product sells into buy orders (no order to relist); else
         the product's own broker fee (manufacturing_job.market_fee_context)
         when known, 0.0 included; otherwise admin setting
-        market_defaults/default_broker_fee, with a note naming it."""
+        industry/broker_fee_base, with a note naming it."""
         context = (row.get("manufacturing_job") or {}).get("market_fee_context") or {}
         if context and not context.get("broker_fee_applies"):
             return 0.0, None
         own = self._as_float((context.get("rates") or {}).get("broker_fee_fraction"))
         if own is not None:
             return own, None
-        assumed = float(self._adm("market_defaults", "default_broker_fee"))
+        assumed = float(self._adm("industry", "broker_fee_base"))
         return assumed, (f"relist cost as if the broker fee is {assumed:.2%} (its own is unknown; admin setting "
-                         "market_defaults/default_broker_fee)")
+                         "industry/broker_fee_base)")
+
+    def _seller_character_id(self, owned_blueprints_scope: str, character_id: int | None) -> int | None:
+        """Who sells the overview's products: for a scope with a corporation the director of the character's
+        corporation (else the scope's first one), as Market Orders and Ready to sell price corp orders and
+        stock; otherwise, or without a known director, the character itself."""
+        manager = getattr(self._state, "char_manager", None)
+        try:
+            roster = [c for c in (manager.get_characters() if manager is not None else None) or []
+                      if isinstance(c, dict)]
+        except ValueError:  # no characters yet
+            return character_id
+        corporation_ids = self._resolve_scope_owner_ids(
+            owned_blueprints_scope, [int(c.get("character_id") or 0) for c in roster],
+            sorted({int(c.get("corporation_id") or 0) for c in roster} - {0}))[1]
+        if not corporation_ids:
+            return character_id
+        own_corp = next((int(c.get("corporation_id") or 0) for c in roster
+                         if character_id is not None and int(c.get("character_id") or 0) == int(character_id)), 0)
+        corp = own_corp if own_corp in corporation_ids else corporation_ids[0]
+        director = next((int(c["character_id"]) for c in roster
+                         if c.get("is_corp_director") and int(c.get("corporation_id") or 0) == corp), None)
+        return director if director is not None else character_id
+
+    def _stored_hub_market_fees(self, character_id: int | None, station_id: Any) -> dict[str, Any] | None:
+        """The character's stored market fees (Character.refresh_market_fees, Jita 4-4 only) when they are
+        for this station and their skills are known; None otherwise (computed live then)."""
+        if character_id is None:
+            return None
+        raw = getattr(self._get_character(character_id=int(character_id)), "market_fees", None)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        jita = raw.get("jita_4_4") if isinstance(raw, dict) else None
+        if not isinstance(jita, dict) or self._as_float(jita.get("station_id")) != self._as_float(station_id):
+            return None
+        settings = market_fees.MarketFeeSettings.from_admin(self._admin)
+        return jita if market_fees.fees_from_stored_market_fees({"jita_4_4": jita}, settings)[2] is None else None
 
     def _resolve_npc_market_fee_context(
         self,
@@ -138,10 +181,20 @@ class MarketEnrichmentMixin:
         faction_standing = 0.0
         corp_standing = 0.0
 
-        if character_id is not None:
+        stored = self._stored_hub_market_fees(character_id, hub_context.get("station_id"))
+        if stored is not None:
+            fee_settings = market_fees.MarketFeeSettings.from_admin(self._admin)
+            sales_tax_fraction, broker_fee_fraction, _ = market_fees.fees_from_stored_market_fees(
+                {"jita_4_4": stored}, fee_settings)
+            accounting_level = int(stored["skills"]["accounting_level"])
+            broker_relations_level = int(stored["skills"]["broker_relations_level"])
+            owner_corp_id, owner_faction_id = stored.get("owner_corp_id"), stored.get("owner_faction_id")
+            faction_standing = float((stored.get("standings") or {}).get("faction_standing") or 0.0)
+            corp_standing = float((stored.get("standings") or {}).get("corp_standing") or 0.0)
+        elif character_id is not None:
             trained_skill_levels = self._get_character_trained_skill_levels(character_id=int(character_id))
-            accounting_level = int(trained_skill_levels.get(self._SKILL_ID_ACCOUNTING, 0) or 0)
-            broker_relations_level = int(trained_skill_levels.get(self._SKILL_ID_BROKER_RELATIONS, 0) or 0)
+            accounting_level = int(trained_skill_levels.get(SKILL_ACCOUNTING, 0) or 0)
+            broker_relations_level = int(trained_skill_levels.get(SKILL_BROKER_RELATIONS, 0) or 0)
             fee_settings = market_fees.MarketFeeSettings.from_admin(self._admin)
             sales_tax_fraction = market_fees.sales_tax_fraction(fee_settings, accounting_level=accounting_level)
 
@@ -419,7 +472,7 @@ class MarketEnrichmentMixin:
 
         pricing_service = MarketPricingService(state=self._state, sessions=self._sessions)
         hub_context = pricing_service._market_hub_context(market_hub)
-        region_id = int(hub_context.get("region_id") or 10000002)
+        region_id = int(hub_context.get("region_id") or JITA_REGION_ID)
 
         history_service = MarketHistoryService(state=self._state, sessions=self._sessions)
 
@@ -577,7 +630,7 @@ class MarketEnrichmentMixin:
         rows: list[dict],
         *,
         market_history_svc: "MarketHistoryService",
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
     ) -> None:
         app_session = self._sessions.app_session()
         try:
@@ -657,7 +710,7 @@ class MarketEnrichmentMixin:
                     count = margin_count.get(tid, 0)
                     historical_margins[tid] = margin_sum[tid] / count * 100 if count >= 2 else None
 
-            ORDER_DURATION_DAYS = 90.0
+            ORDER_DURATION_DAYS = float(MARKET_ORDER_MAX_DURATION_DAYS)
 
             for row in rows:
                 tid = row.get("type_id")
@@ -762,8 +815,8 @@ class MarketEnrichmentMixin:
                 broker_fee_frac, broker_fee_assumed = self._relist_broker_fee_fraction(row)
                 row["relist_broker_fee_assumed"] = broker_fee_assumed
                 if selling_days and selling_days > ORDER_DURATION_DAYS and market_price:
-                    extra_listings = int(selling_days / ORDER_DURATION_DAYS)
-                    relist_cost_per_unit = market_price * broker_fee_frac * extra_listings
+                    relist_cost_per_unit = market_price * broker_fee_frac * market_fees.relist_listings_per_unit(
+                        selling_days, ORDER_DURATION_DAYS)
                 else:
                     relist_cost_per_unit = 0.0
                 row["relist_cost_per_unit"] = relist_cost_per_unit
@@ -1166,6 +1219,7 @@ class MarketEnrichmentMixin:
         if not product_rows:
             return product_rows
 
+        min_margin_fraction = float(self._adm("daily_planner", "planner_min_margin_pct")) / 100
         for row in product_rows:
             if not isinstance(row, dict):
                 continue
@@ -1209,11 +1263,11 @@ class MarketEnrichmentMixin:
                 prep_secs = float(preparation_time_seconds or 0.0)
                 prep_time_fraction_pct = (prep_secs / time_seconds) * 100.0
 
-            # Fragile margin: profitable but margin < 5 %
+            # Fragile margin: profitable but under the minimum margin
             fragile_margin = (
                 profit_margin_fraction is not None
                 and profit_margin_fraction > 0
-                and profit_margin_fraction < 0.05
+                and profit_margin_fraction < min_margin_fraction
             )
 
             # Blueprint SDE fallback: theoretical row, no owned blueprint
@@ -1259,7 +1313,7 @@ class MarketEnrichmentMixin:
     def _get_adjusted_market_price_map(self) -> dict[int, dict[str, Any]]:
         now = time.time()
         cache = getattr(self._state, "_industry_adjusted_market_price_cache", None)
-        if cache and isinstance(cache, tuple) and len(cache) == 2 and (now - float(cache[0]) < 86400):
+        if cache and isinstance(cache, tuple) and len(cache) == 2 and (now - float(cache[0]) < float(self._adm("cache_ttl", "market_prices_cache_ttl_seconds"))):
             return cache[1]
 
         if self._state.esi_service is None:
@@ -1299,13 +1353,8 @@ class MarketEnrichmentMixin:
         another basis and pass as exact). `type_payload` is not read."""
         pricing = adjusted_price_map.get(int(type_id)) or {}
         adjusted_price = pricing.get("adjusted_price")
-        value: float | None = None
-        if adjusted_price is not None and not isinstance(adjusted_price, bool):
-            try:
-                value = float(adjusted_price)
-            except (TypeError, ValueError):
-                value = None
-        if value is not None and math.isfinite(value):
+        value = ccp_value(pricing, "eiv")
+        if value is not None:
             return value, "esi_adjusted_price"
         reason = (
             f"type_id={type_id} has no ESI adjusted price: its estimated item value is unknown"
@@ -1322,16 +1371,15 @@ class MarketEnrichmentMixin:
         cls, *, type_id: int, type_payload: dict[str, Any] | None, adjusted_price_map: dict[int, dict[str, Any]],
     ) -> tuple[float | None, str | None]:
         """A labelled reference value for an item (not an EIV): the ESI
-        adjusted, else average, else the SDE base price, with its source."""
+        average, else adjusted, else the SDE base price, with its source."""
         pricing = adjusted_price_map.get(int(type_id)) or {}
-        for value, source in (
-            (pricing.get("adjusted_price"), "esi_adjusted_price"),
-            (pricing.get("average_price"), "esi_average_price"),
-            ((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None, "sde_base_price"),
-        ):
-            number = cls._as_float(value)
-            if number is not None:
-                return number, source
+        average = ccp_value({"average_price": pricing.get("average_price")}, "valuation")
+        value = average if average is not None else ccp_value(pricing, "eiv")
+        if value:  # an adjusted price of 0 is a valid EIV, not a reference value
+            return value, "esi_average_price" if average is not None else "esi_adjusted_price"
+        number = cls._as_float((type_payload or {}).get("base_price") if isinstance(type_payload, dict) else None)
+        if number is not None:
+            return number, "sde_base_price"
         return None, None
 
     @classmethod
@@ -1414,7 +1462,13 @@ class MarketEnrichmentMixin:
         type_payload: dict[str, Any] | None,
         sell_price_map: dict[int, dict[str, Any]] | None,
         adjusted_price_map: dict[int, dict[str, Any]],
+        quantity: float | None = None,
+        notes: list[str] | None = None,
     ) -> tuple[float | None, str | None]:
+        """The unit value of `type_id`. With a buy `quantity` and a sell-side
+        entry carrying its "book", the walk of that book for the quantity (its
+        note appended to `notes`); otherwise the entry's unit_price (the buy
+        side, and the value sums)."""
         payload = type_payload if isinstance(type_payload, dict) else {}
 
         explicit_unit_price = cls._as_float(payload.get("unit_price"))
@@ -1426,6 +1480,13 @@ class MarketEnrichmentMixin:
             return acquisition_unit_cost, "owned_asset_acquisition_cost"
 
         sell_pricing = (sell_price_map or {}).get(int(type_id)) or {}
+        book = sell_pricing.get("book")
+        if quantity is not None and isinstance(book, SellBook):
+            quote = material_buy_price(quantity, book)
+            if quote.note and notes is not None:
+                notes.append(quote.note)
+            if quote.unit_price is not None:
+                return quote.unit_price, quote.source
         sell_unit_price = cls._as_float(sell_pricing.get("unit_price"))
         if sell_unit_price is not None and sell_unit_price > 0:
             return sell_unit_price, str(sell_pricing.get("price_source") or "market_sell_price")
@@ -1694,12 +1755,7 @@ class MarketEnrichmentMixin:
                     material_cost += float(line_total)
                     priced_material_count += 1
                     price_source = str(material.get("price_source") or "").lower()
-                    is_certain = (
-                        price_source.startswith("owned_asset_item_value")
-                        or price_source.startswith("market_")
-                        or price_source.startswith("explicit")
-                    )
-                    if is_certain:
+                    if _is_certain_price_source(price_source) and not material.get("uses_unknown_owned_cost_basis"):
                         certain_material_cost += float(line_total)
                     else:
                         estimated_material_cost += float(line_total)
@@ -1731,7 +1787,7 @@ class MarketEnrichmentMixin:
                         invention_material_cost += line_total
                         invention_priced_count += 1
                         price_source = str(material.get("price_source") or "").lower()
-                        if price_source.startswith(("owned_asset_item_value", "market_", "explicit")):
+                        if _is_certain_price_source(price_source) and not material.get("uses_unknown_owned_cost_basis"):
                             certain_material_cost += line_total
                         else:
                             estimated_material_cost += line_total

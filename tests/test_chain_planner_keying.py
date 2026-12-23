@@ -29,6 +29,7 @@ from planner_skill_fakes import NO_SKILL_REQUIREMENTS
 from eve_online_industry_tracker.application.daily_planner import character_assigner as ca
 from eve_online_industry_tracker.application.daily_planner.models import AssignedAction
 from fakes import _AdminStub
+from pricing_fakes import flat_books
 
 BLUEPRINT_DATA = {
     999: {"manufacturing": {"products": [{"type_id": 12345, "quantity": 1}],
@@ -103,16 +104,6 @@ def test_malformed_entries_do_not_raise():
         1: {}, 2: {"manufacturing": None}, 3: {"manufacturing": {"products": "nope"}},
     })
     assert index == {}
-
-
-def test_blueprint_for_product_requires_an_owned_bpo():
-    # Corp owns blueprint 888, which produces material 54321.
-    bpo_assets_by_blueprint_type_id = {888: [object()]}
-    planner = _planner()
-    index = build_product_to_blueprint_index(BLUEPRINT_DATA)
-
-    assert planner._blueprint_for_product(54321, index, bpo_assets_by_blueprint_type_id) == 888
-    assert planner._blueprint_for_product(12345, index, bpo_assets_by_blueprint_type_id) is None
 
 
 # --- the entry point -----------------------------------------------------------
@@ -197,7 +188,7 @@ def test_sub_manufacture_builds_a_material_whose_blueprint_is_owned():
     phase1 = {
         "bpo_assets_by_type_id": {888: [_bpo(888, me=10, te=20)]},
         "blueprint_data": SUB_BLUEPRINT_DATA,
-        "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
+        "material_books": flat_books({34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}), "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
     }
 
     plan = _planner().plan_chain([_decision(row)], phase1)
@@ -219,7 +210,7 @@ def test_sub_manufacture_buys_a_material_whose_blueprint_is_not_owned():
     phase1 = {
         "bpo_assets_by_type_id": {},
         "blueprint_data": SUB_BLUEPRINT_DATA,
-        "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
+        "material_books": flat_books({34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}), "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
     }
 
     plan = _planner().plan_chain([_decision(row)], phase1)
@@ -230,7 +221,7 @@ def test_sub_manufacture_buys_a_material_whose_blueprint_is_not_owned():
 _SUB_PHASE1 = {
     "bpo_assets_by_type_id": {888: [_bpo(888, me=10, te=20)]},
     "blueprint_data": SUB_BLUEPRINT_DATA,
-    "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
+    "material_books": flat_books({34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}), "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
 }
 
 
@@ -439,7 +430,7 @@ def _analyse(row, bp_data, *, velocity=2.0, bpo_price=20_000.0, bpc_owned=True):
         "bpo_assets_by_type_id": {},
         "bpc_assets_by_type_id": {999: [object()]} if bpc_owned else {},
         "blueprint_data": bp_data,
-        "market_depth_cache": {999: {"spot_sell_price": bpo_price}},
+        "material_books": flat_books({999: {"spot_sell_price": bpo_price}}), "market_depth_cache": {999: {"spot_sell_price": bpo_price}},
     }
     plan = _planner(own_parent_blueprints=False).plan_chain([decision], phase1)
     return decision, plan.bpo_opportunities
@@ -569,7 +560,7 @@ def test_no_bpo_market_price_skips_the_analysis_with_a_reason():
     row = _bpo_row(me_current=0)
     decision = _decision(row)
     phase1 = {"bpc_assets_by_type_id": {999: [object()]},
-              "blueprint_data": _bpo_bp_data(1000), "market_depth_cache": {}}
+              "blueprint_data": _bpo_bp_data(1000), "material_books": flat_books({}), "market_depth_cache": {}}
     plan = _planner().plan_chain([decision], phase1)
     _assert_skipped(decision, plan.bpo_opportunities, "market price")
 
@@ -580,7 +571,8 @@ def test_an_invention_enabler_is_not_valued_as_an_me_saving():
     row = _t2_row()
     decision = _decision(row, meta_group_id=2)
     phase1 = {"bpo_assets_by_type_id": {}, "blueprint_data": INVENTION_BLUEPRINT_DATA,
-              "market_depth_cache": {999: {"spot_sell_price": 1.0},
+              "material_books": flat_books({999: {"spot_sell_price": 1.0},
+                                     1999: {"spot_sell_price": 1.0}}), "market_depth_cache": {999: {"spot_sell_price": 1.0},
                                      1999: {"spot_sell_price": 1.0}}}
     plan = _planner().plan_chain([decision], phase1)
     _assert_skipped(decision, plan.bpo_opportunities, "invention")
@@ -670,7 +662,7 @@ def test_an_unknown_sell_velocity_skips_the_analysis_with_a_reason():
         velocity_unknown_reason="no corp sales in 30 days and no market volume",
     )
     phase1 = {"bpc_assets_by_type_id": {999: [object()]}, "blueprint_data": _bpo_bp_data(1000),
-              "market_depth_cache": {999: {"spot_sell_price": 20_000.0}}}
+              "material_books": flat_books({999: {"spot_sell_price": 20_000.0}}), "market_depth_cache": {999: {"spot_sell_price": 20_000.0}}}
     plan = _planner().plan_chain([decision], phase1)
     _assert_skipped(decision, plan.bpo_opportunities, "sell velocity unknown")
 
@@ -695,7 +687,7 @@ def _sub_phase1(*, me=10, stock=None, blueprint_data=None):
     return {
         "bpo_assets_by_type_id": {888: [_bpo(888, me=me, te=20)]},
         "blueprint_data": blueprint_data or SUB_BLUEPRINT_DATA,
-        "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
+        "material_books": flat_books({34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}), "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}},
         "corp_material_stock": stock or {},
     }
 
@@ -854,7 +846,9 @@ def test_a_sub_batch_over_the_max_runs_records_each_job():
     # No overview row of the component; the parent's published fee per run is
     # 0 (_batch_materials' default: an unknown fee buys).
     free_fee = {"fee": 0.0, "fee_unknown_reason": None, "after_job": None}
-    assert sub.overview_row["sub_job_batches"] == [
+    jobs = sub.overview_row["sub_job_batches"]
+    assert all(j.pop("base_materials") == {34: 2} and 0 <= j.pop("material_reduction") < 1 for j in jobs)
+    assert jobs == [
         {"runs": 7, "output": 70, "quantity": 70, "materials": {34: 13}, "cost": 13.0, **free_fee},
         {"runs": 7, "output": 70, "quantity": 70, "materials": {34: 13}, "cost": 13.0, **free_fee},
         {"runs": 6, "output": 60, "quantity": 60, "materials": {34: 11}, "cost": 11.0, **free_fee},
@@ -965,7 +959,7 @@ def _shopping(actions, *, stock, phase1):
     items = ShoppingListBuilder().build(
         assigned_actions=actions,
         corp_assets=[_stock_asset(t, q) for t, q in stock.items()],
-        market_depth_cache=phase1["market_depth_cache"], admin_settings=_AdminStub(),
+        material_books=flat_books(phase1["market_depth_cache"]), admin_settings=_AdminStub(),
         blueprint_data=phase1["blueprint_data"], meta_resolver=_NoBlueprintAssets(),
     )
     bought: dict[int, int] = {}
@@ -1809,7 +1803,7 @@ def test_a_copying_stage_parent_sub_builds_no_component():
     row = _row(type_id=12345, blueprint_type_id=1999, materials=_batch_materials(**{"54321": 100}))
     phase1 = {"bpo_assets_by_type_id": {999: [_bpo(999, me=10, te=20)], 888: [_bpo(888, me=10, te=20)]},
               "blueprint_data": blueprint_data,
-              "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}}
+              "material_books": flat_books({34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}), "market_depth_cache": {34: {"vwap_5d": 1.0}, 54321: {"vwap_5d": 1.0}}}
     plan = _planner().plan_chain([_decision(row, meta_group_id=2)], phase1)
     (parent,) = [d for d in plan.decisions if not d.is_sub_component]
     assert parent.pipeline_stage == "copying"

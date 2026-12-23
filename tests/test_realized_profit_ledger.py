@@ -221,7 +221,7 @@ def test_realized_profit_ledger_prefers_persisted_job_cost_snapshot(session_prov
     assert row["allocated_cost"] == 220.0
 
 
-def test_build_market_price_map_prefers_lower_available_price() -> None:
+def test_build_market_price_map_prefers_average_price() -> None:
     price_map = build_market_price_map(
         [
             {"type_id": 34, "average_price": 20.0, "adjusted_price": 15.0},
@@ -230,7 +230,7 @@ def test_build_market_price_map_prefers_lower_available_price() -> None:
         ]
     )
 
-    assert price_map[34] == 15.0
+    assert price_map[34] == 20.0
     assert price_map[35] == 12.0
     assert price_map[36] == 8.0
 

@@ -17,6 +17,7 @@ from industry_service_fakes import (
     _invention_service,
     _nested_invention_blueprint_rows,
 )
+from pricing_fakes import flat_books
 
 
 # --- Invention chance from the corp's best inventor ---------------------------
@@ -280,7 +281,7 @@ def test_the_daily_plan_schedules_the_lanes_the_producers_elapsed_assumes(monkey
     )])
     chars = SimpleNamespace(list_characters=lambda: characters)
     admin = SimpleNamespace(get=lambda section, key, default=None: default)
-    invents = [a for a in CharacterAssigner().assign(plan, [], chars, admin, price_map={}, blueprint_data=NO_SKILL_REQUIREMENTS) if a.action_type == "invent"]
+    invents = [a for a in CharacterAssigner().assign(plan, [], chars, admin, material_books=flat_books({}), blueprint_data=NO_SKILL_REQUIREMENTS) if a.action_type == "invent"]
     assert [a.character_id for a in invents] == [1, 2]
     assert len(invents) == parallel["lanes_used"]
     assert max(a.runs for a in invents) == parallel["rounds"]

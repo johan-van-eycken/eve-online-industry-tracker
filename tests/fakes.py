@@ -72,6 +72,9 @@ class _NoBlueprints:
     def prefetch(self, type_ids):
         return None
 
+    def type_name(self, type_id):
+        return ""
+
 
 class _Chars:
     def __init__(self, chars):
@@ -93,7 +96,7 @@ def _decision(row) -> ItemDecision:
 def _bare_service():
     return DailyPlannerService(
         industry_service=SimpleNamespace(get_cached_overview_rows=lambda: []),
-        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None),
+        corporations_service=SimpleNamespace(list_corporations=lambda: [], refresh_wallet_balances=lambda: None, refresh_war_state=lambda: None),
         characters_service=SimpleNamespace(list_characters=lambda: []),
         sales_history_service=SimpleNamespace(),
         market_pricing_service=SimpleNamespace(),

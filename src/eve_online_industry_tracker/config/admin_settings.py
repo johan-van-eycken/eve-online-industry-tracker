@@ -16,6 +16,7 @@ from threading import Lock
 from typing import Any
 
 from eve_online_industry_tracker.application.errors import ServiceError
+from eve_online_industry_tracker.domain.eve_constants import MARKET_HUBS, MAX_BLUEPRINT_ME, MAX_BLUEPRINT_TE
 
 
 # ---------------------------------------------------------------------------
@@ -148,18 +149,6 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
     "market_defaults": {
         "label": "Market Defaults",
         "settings": {
-            "default_broker_fee": {
-                "type": "float",
-                "default": 0.03,
-                "min": 0.0,
-                "max": 0.20,
-                "step": 0.005,
-                "format": "%.4f",
-                "label": "Assumed broker fee for relisting",
-                "help": "The broker fee the Industry Builder's relist-cost estimate assumes for a product whose "
-                        "own broker fee is unknown (no character to read Broker Relations and standings from). "
-                        "Sale proceeds themselves use the character's fee, or show it as unknown.",
-            },
             "orderbook_depth": {
                 "type": "int",
                 "default": 5,
@@ -169,7 +158,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "help": "Number of best orders used for volume-weighted price calculation.",
             },
             # default_region_id / default_station_id were removed: every market hub has its own region
-            # and station (MarketPricingService._MARKET_HUBS), so they never had an effect. A value still
+            # and station (eve_constants.MARKET_HUBS), so they never had an effect. A value still
             # stored is ignored with an INFO at load.
         },
     },
@@ -311,7 +300,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "int",
                 "default": 10,
                 "min": 1,
-                "max": 20,
+                "max": MAX_BLUEPRINT_ME,
                 "label": "Max blueprint ME",
                 "help": "Maximum material efficiency level for blueprints.",
             },
@@ -319,7 +308,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "int",
                 "default": 20,
                 "min": 0,
-                "max": 20,
+                "max": MAX_BLUEPRINT_TE,
                 "step": 2,
                 "label": "Max blueprint TE (%)",
                 "help": (
@@ -414,6 +403,17 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Corp wallet reserve %",
                 "help": "Share of the corp wallet the planner never spends.",
             },
+            "planner_war_grace_hours": {
+                "type": "float",
+                "default": 24.0,
+                "min": 0.0,
+                "max": 168.0,
+                "step": 1.0,
+                "format": "%.0f",
+                "label": "War: jobs in a war-exposed structure must end within (h) of the war going live",
+                "help": "For a highsec corp structure while the corp is at war (active or pending). "
+                        "0 means only jobs that end before the war goes live.",
+            },
             "planner_min_bpc_stock": {
                 "type": "int",
                 "default": 3,
@@ -440,6 +440,31 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "label": "Minimum invented BPCs in stock per inventable T2",
                 "help": "Leftover research slots invent a T2 blueprint, inventable from an owned BPO, with fewer BPCs than this.",
             },
+            "planner_component_stock_min_plans": {
+                "type": "int",
+                "default": 5,
+                "min": 0,
+                "max": 30,
+                "label": "Component stock: builds of a product in the window",
+                "help": "A product with a top-level build in at least this many of the last plans keeps one batch of its components in corp stock; 0 turns component stock off.",
+            },
+            "planner_component_stock_window_plans": {
+                "type": "int",
+                "default": 30,
+                "min": 1,
+                "max": 100,
+                "label": "Component stock: plans looked back",
+            },
+            "planner_component_priority_return": {
+                "type": "float",
+                "default": 2.0,
+                "min": 0.0,
+                "max": 100.0,
+                "step": 0.5,
+                "format": "%.1f",
+                "label": "Component builds before jobs under (%/day)",
+                "help": "Manufacture jobs under this return on capital per day get cash and slots after build-ahead and component stock; 0 turns this off.",
+            },
             "planner_min_margin_pct": {
                 "type": "float",
                 "default": 10.0,
@@ -448,7 +473,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "step": 0.5,
                 "format": "%.1f",
                 "label": "Minimum margin % for build decision",
-                "help": "Items with a profit margin below this are not built.",
+                "help": "The one minimum margin of the app. Items with a profit margin below this are not built, the Market Orders advice never prices below it, Ready to sell needs it for a buy-order exit, the Industry Builder flags margins under it as fragile and starts its Min Margin filter at it, and a type is proven when its sales average at least this.",
             },
             "planner_max_days_to_sell": {
                 "type": "float",
@@ -619,10 +644,7 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
                 "type": "select",
                 "strict": True,
                 "default": "jita",
-                # The hubs MarketDepthCollector.HUB_REGION maps to a region (pinned by a test).
-                "options": [
-                    {"value": "jita", "label": "Jita (The Forge)"},
-                ],
+                "options": [{"value": hub, "label": spec["label"]} for hub, spec in sorted(MARKET_HUBS.items())],
                 "label": "Market hub",
                 "help": "Primary market hub for shopping list price lookups and BPO analysis.",
             },
@@ -875,6 +897,11 @@ ADMIN_SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
         },
     },
 }
+
+
+def schema_default(section: str, key: str) -> Any:
+    """The schema default of admin setting section/key."""
+    return ADMIN_SETTINGS_SCHEMA[section]["settings"][key]["default"]
 
 
 # ---------------------------------------------------------------------------

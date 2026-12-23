@@ -15,6 +15,7 @@ from eve_online_industry_tracker.application.market_analysis.market_order_enrich
     enrich_market_order,
     fetch_order_books,
     order_type_ids,
+    paid_order_broker_fees,
 )
 from eve_online_industry_tracker.application.market_pricing.order_values import refresh_market_history
 from eve_online_industry_tracker.application.unknown_owner import require_known_corporation
@@ -28,6 +29,9 @@ class CorporationsService:
 
     def refresh_wallet_balances(self) -> None:
         self._state.corp_manager.refresh_wallet_balances()
+
+    def refresh_war_state(self) -> None:
+        self._state.corp_manager.refresh_war_state()
 
     def list_corporations(self) -> Any:
         """Return all corporations: full data for director-managed corps,
@@ -88,6 +92,10 @@ class CorporationsService:
                 "tax_rate": corp_info.get("tax_rate"),
                 "url": corp_info.get("url"),
                 "war_eligible": corp_info.get("war_eligible"),
+                "alliance_id": corp_info.get("alliance_id"),
+                "wars": [],
+                "war_status_unknown_reason": "no director character: wars are not read for this corporation",
+                "structure_alerts": [],
                 "image_url": f"https://images.evetech.net/corporations/{corp_id}/logo?size=128",
                 "date_founded": corp_info.get("date_founded"),
                 "wallets": None,
@@ -158,6 +166,8 @@ class CorporationsService:
             corp_orders = (corp_data or {}).get("market_orders", [])
             corp_name = (corp_data or {}).get("corporation_name")
             corp_id = int((corp_data or {}).get("corporation_id") or 0) or corporation_id
+            paid_broker_fees = (paid_order_broker_fees(self._state, owner_kind="corporation", owner_id=corp_id)
+                                if corp_orders else {})
 
             for order in corp_orders:
                 enriched_orders.append(enrich_market_order(
@@ -176,6 +186,7 @@ class CorporationsService:
                     is_corporation=True,
                     price_label="Corporation market order",
                     pricing_failure_label="corporation order",
+                    paid_broker_fees=paid_broker_fees,
                 ))
 
         add_reprice_priority_scores(enriched_orders)
@@ -198,6 +209,7 @@ class CorporationsService:
             app_session=self._state.db_app.session,
             sde_session=self._state.db_sde.session,
             market_prices=market_prices if isinstance(market_prices, list) else [],
+            admin_settings=getattr(self._state, "admin_settings", None),
         )
 
         rows = ledger_service.list_rows(corporation_id=corporation_id)

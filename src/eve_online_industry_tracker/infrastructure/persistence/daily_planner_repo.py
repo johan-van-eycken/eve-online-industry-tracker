@@ -431,6 +431,24 @@ class DailyPlannerRepository:
         finally:
             session.close()
 
+    def manufacture_plan_counts(self, window_plans: int) -> dict[int, int]:
+        """{type_id: distinct plans with a manufacture action} over the newest
+        `window_plans` plans by created_at."""
+        session = self._session_provider.app_session()
+        try:
+            rows = session.execute(
+                text(
+                    "SELECT type_id, COUNT(DISTINCT plan_id) FROM daily_action_log "
+                    "WHERE action_type = 'manufacture' AND plan_id IN ("
+                    "    SELECT id FROM build_plan ORDER BY created_at DESC LIMIT :n"
+                    ") GROUP BY type_id"
+                ),
+                {"n": int(window_plans)},
+            ).fetchall()
+            return {int(row[0]): int(row[1]) for row in rows}
+        finally:
+            session.close()
+
     # ------------------------------------------------------------------
     # cleanup
     # ------------------------------------------------------------------

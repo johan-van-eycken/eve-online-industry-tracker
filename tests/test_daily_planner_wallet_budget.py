@@ -54,22 +54,27 @@ def test_charge_science_fails_without_charging_when_short():
     assert not b.charge_science(101.0) and b.spent == 0.0 and b.available == 70.0
 
 
+def _buy(prices):
+    """buy_cost(type_id, gap, commit) at a flat unit price; None when unpriced."""
+    return lambda type_id, gap, _commit: None if type_id not in prices else prices[type_id] * gap
+
+
 def test_stock_ledger_consumes_in_order():
     s = StockLedger({34: 100})
-    price = {34: 5.0}.get
+    price = _buy({34: 5.0})
     assert s.purchase_cost({34: 60}, price, commit=True) == 0.0
     assert s.purchase_cost({34: 60}, price, commit=True) == 100.0   # 40 left in stock, 20 bought
 
 
 def test_stock_ledger_unpriced_gap_is_unknown():
-    assert StockLedger({}).purchase_cost({99: 1}, {}.get, commit=False) is None
+    assert StockLedger({}).purchase_cost({99: 1}, _buy({}), commit=False) is None
 
 
 def test_stock_ledger_commit_false_and_copy():
     src = {34: 10}
     s = StockLedger(src)
-    assert s.purchase_cost({34: 10}, {}.get, commit=False) == 0.0
-    assert s.purchase_cost({34: 10}, {}.get, commit=True) == 0.0
+    assert s.purchase_cost({34: 10}, _buy({}), commit=False) == 0.0
+    assert s.purchase_cost({34: 10}, _buy({}), commit=True) == 0.0
     assert src == {34: 10}
 
 

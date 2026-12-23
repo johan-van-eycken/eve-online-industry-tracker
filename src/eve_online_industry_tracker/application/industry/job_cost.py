@@ -32,13 +32,10 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from eve_online_industry_tracker.config.admin_settings import schema_default
+
 RESEARCH_ACTIVITIES = frozenset({"research_material", "research_time"})
 
-DEFAULT_SCC_SURCHARGE = 0.04
-DEFAULT_RESEARCH_SCC_SURCHARGE = 0.02
-DEFAULT_COPY_COST_EIV_MULTIPLIER = 0.02
-DEFAULT_INVENTION_COST_EIV_MULTIPLIER = 0.02
-DEFAULT_RESEARCH_COST_EIV_MULTIPLIER = 0.02
 
 #: EVE's rank-1 cumulative research seconds from level 0 to each level.
 RESEARCH_RANK1_LEVEL_SECONDS: dict[int, int] = {
@@ -55,8 +52,8 @@ class JobSurchargeRates:
     then unknown, never priced at a guessed 0 % tax."""
 
     facility_tax: float | None = 0.0
-    scc: float = DEFAULT_SCC_SURCHARGE
-    research_scc: float = DEFAULT_RESEARCH_SCC_SURCHARGE
+    scc: float = schema_default("industry", "scc_surcharge")
+    research_scc: float = schema_default("industry", "research_scc_surcharge")
     unknown_reason: str | None = None
 
     def rate(self, activity: str) -> float | None:
@@ -128,13 +125,14 @@ def job_install_cost(
     installation_surcharge (value x the activity's surcharge rate),
     total_job_cost, and fee_unknown_reason (None when priced). The fee is
     unknown (all None but process_value, with the reason) when the value is
-    unknown or not positive (a material without a price, or a non-numeric
-    quantity: `eiv_unknown_reason`), the index is unknown (None, with
+    unknown or negative (a material without a price, or a non-numeric
+    quantity: `eiv_unknown_reason`); a value of 0 (every material's ESI
+    adjusted price is 0.0) costs 0, as in EVE. The fee is also unknown when the index is unknown (None, with
     `index_unknown_reason`, or <= 0: EVE's floor is positive, so 0 is never a
     real index), or the facility tax is unknown."""
     rate = surcharge_rates.rate(activity)
     reason: str | None = None
-    if process_value is None or float(process_value) <= 0:
+    if process_value is None or float(process_value) < 0:
         reason = f"no priced EIV for the {activity} job ({eiv_unknown_reason or 'a material has no adjusted price'})"
     elif system_index is None or float(system_index) <= 0:
         reason = index_unknown_reason or f"the industry profile has no {activity} cost index"

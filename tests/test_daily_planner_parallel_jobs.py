@@ -66,7 +66,7 @@ def _assign(decisions, chars, blueprints, budget=None, sub_parents=frozenset()):
     plan = ChainPlan(decisions=decisions, claim_parallel_blueprint=blueprints,
                      sub_request_parent_type_ids=frozenset(sub_parents))
     return CharacterAssigner().assign(
-        plan, [], _Chars(chars), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+        plan, [], _Chars(chars), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=budget,
     )
 
@@ -249,7 +249,7 @@ def test_an_extra_job_grows_the_parents_components_for_the_sub_pass():
     plan = ChainPlan(decisions=[decision], claim_parallel_blueprint=blueprints,
                      sub_request_parent_type_ids=frozenset({100}), resize_sub_components=resize)
     CharacterAssigner().assign(
-        plan, [], _Chars([_char(1, 5)]), _AdminStub(), {MAT: {"vwap_5d": 1.0 * M}},
+        plan, [], _Chars([_char(1, 5)]), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
         blueprint_data=NO_SKILL_REQUIREMENTS, budget=WalletBudget(balance=1e12, reserve_pct=0),
     )
     assert seen["scale"] == {100: 2.0}
@@ -347,3 +347,4 @@ def test_a_variant_row_gates_the_buy_orders_on_its_own_unit_cost():
 
 
 import pytest  # noqa: E402
+from pricing_fakes import flat_books

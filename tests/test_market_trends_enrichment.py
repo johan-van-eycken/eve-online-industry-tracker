@@ -86,12 +86,18 @@ def test_the_overview_fills_profit_after_relist(monkeypatch, app_session):
 
 
 def test_the_relist_cost_uses_the_rows_own_broker_fee(app_session):
-    # 1000 units at 1/day: 1000 selling days, so 11 relists of 90 days at the row's 1.2% broker fee.
+    # 1000 units at 1/day: 1000 selling days, so 11 expiries of 90 days; at expiry k only the
+    # 1 - 90k/1000 still unsold is relisted: 11 - 0.09 x 66 = 5.06 listings per unit at the row's 1.2%.
     row = _enriched(_trend_service(app_session), _priced_row(fee_context=_fee_context(broker=0.012)))
     assert row["relist_broker_fee_assumed"] is None
-    assert row["relist_cost_per_unit"] == pytest.approx(100.0 * 0.012 * 11)
-    assert row["effective_profit_with_relist"] == pytest.approx(row["profit_amount"] - 100.0 * 0.012 * 11 * 1000)
+    assert row["relist_cost_per_unit"] == pytest.approx(100.0 * 0.012 * 5.06)
+    assert row["effective_profit_with_relist"] == pytest.approx(row["profit_amount"] - 100.0 * 0.012 * 5.06 * 1000)
     assert row["effective_margin_with_relist_pct"] is not None
+
+
+def test_no_relist_cost_when_it_sells_within_one_order_duration(app_session):
+    row = _enriched(_trend_service(app_session), _priced_row(fee_context=_fee_context(), daily_volume=1000 / 90))
+    assert row["relist_cost_per_unit"] == 0.0
 
 
 def test_selling_into_buy_orders_has_no_relist_cost(app_session):

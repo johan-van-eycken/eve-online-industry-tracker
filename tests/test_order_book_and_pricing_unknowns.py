@@ -326,11 +326,10 @@ def test_pricing_suggestion_data_failures_are_warnings(monkeypatch, caplog):
 #
 # An unknown market hub or order side is refused (a 400 ServiceError
 # naming it), not silently read as Jita / sell; an invalid orderbook_smoothing
-# config value is refused, a missing one is the config schema's default; an
-# out-of-range min_target_margin_pct is clamped with a WARNING naming it.
+# config value is refused, a missing one is the config schema's default.
 # None or an empty value still means the default hub / side.
 
-@pytest.mark.parametrize("hub, expected", [(None, "jita"), ("", "jita"), (" Amarr ", "amarr"), ("jita", "jita")])
+@pytest.mark.parametrize("hub, expected", [(None, "jita"), ("", "jita"), (" Jita ", "jita"), ("jita", "jita")])
 def test_a_known_or_omitted_hub(hub, expected):
     assert MarketPricingService.normalize_market_hub(hub) == expected
 
@@ -375,28 +374,14 @@ def test_a_valid_orderbook_smoothing_is_used():
     assert _strict_pricing({"orderbook_smoothing": "Mean_Best_N"}).orderbook_smoothing() == "mean_best_n"
 
 
-def _suggestion(pct):
+def test_the_min_target_margin_is_the_planner_setting():
     from eve_online_industry_tracker.application.market_analysis.pricing_suggestion_service import (
         PricingSuggestionService,
     )
 
     svc = PricingSuggestionService.__new__(PricingSuggestionService)
-    cfg = {"defaults": {"market_advisory": {"min_target_margin_pct": pct}}}
-    svc._state = SimpleNamespace(cfg_manager=SimpleNamespace(all=lambda: cfg))
-    return svc
-
-
-@pytest.mark.parametrize("pct, expected", [(80, 0.5), (-5, 0.0)])
-def test_an_out_of_range_min_target_margin_is_clamped_with_a_warning(caplog, pct, expected):
-    with caplog.at_level(logging.WARNING):
-        assert _suggestion(pct)._get_min_target_margin() == expected
-    assert any("min_target_margin_pct" in r.getMessage() and str(pct) in r.getMessage() for r in caplog.records)
-
-
-def test_an_in_range_min_target_margin_logs_nothing(caplog):
-    with caplog.at_level(logging.WARNING):
-        assert _suggestion(12)._get_min_target_margin() == pytest.approx(0.12)
-    assert caplog.records == []
+    svc._state = SimpleNamespace(admin_settings=SimpleNamespace(get=lambda section, key: 12.0))
+    assert svc._get_min_target_margin() == pytest.approx(0.12)
 
 
 # --- a failed order-book fetch: unknown price and hub liquidity --------------------------------

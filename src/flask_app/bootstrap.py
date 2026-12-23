@@ -243,6 +243,7 @@ def initialize_application(app_state: AppState | None = None, *, refresh_metadat
             repo=DailyPlannerRepository(session_provider=_session_provider),
             admin_settings=state.admin_settings,
             session_provider=_session_provider,
+            state=state,
         )
 
         # Start MarketIntelligenceJob daemon thread

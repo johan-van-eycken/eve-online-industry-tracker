@@ -30,6 +30,7 @@ import test_daily_planner_character_blueprints as C
 import test_daily_planner_release_replan as T
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import BlueprintLedger
 from eve_online_industry_tracker.application.daily_planner.service import merge_blueprint_indexes
+from pricing_fakes import flat_books
 
 
 class _Adm:
@@ -73,7 +74,7 @@ def _planner(me=10):
 
 def _shop(actions, market, blueprints):
     items = ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=[], market_depth_cache=market, admin_settings=A._Admin(),
+        assigned_actions=actions, corp_assets=[], material_books=flat_books(market), admin_settings=A._Admin(),
         blueprint_data=blueprints, meta_resolver=_NoBP(),
     )
     return {i.type_id: i.quantity for i in items}
@@ -111,7 +112,7 @@ def _probe_a(component_te, *, widget_bpos=1, widget_decision="build"):
             999: [_bpo(1, 999)],
             888: [_bpo(2 + i, 888, te=component_te) for i in range(widget_bpos)],
         },
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
     })
     actions = CharacterAssigner().assign(plan, [], R._Chars(R._pilot(("Laboratory Operation", 3406, 5))), R._Admin(), blueprint_data=NO_SKILL_REQUIREMENTS)
     return plan, parent, actions
@@ -195,9 +196,9 @@ def _chars():
 def _run(decisions, bpos, bpcs, chars=None, blueprints=BP_B):
     plan = _planner(0).plan_chain(decisions, {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": bpcs,
-        "blueprint_data": blueprints, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": blueprints, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
-    actions = CharacterAssigner().assign(plan, [], A._Chars(chars or _chars()), A._Admin(), price_map=A.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, [], A._Chars(chars or _chars()), A._Admin(), material_books=flat_books(A.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     return plan, actions
 
 
@@ -334,7 +335,7 @@ def test_probe_g_two_hand_built_rows_do_not_both_copy_the_one_bpo():
     plan = ChainPlan(decisions=[A._decision(first, stage="copying", score=2.0),
                                 A._decision(second, stage="copying", type_id=12346, score=1.0)])
     chars = [A._best_inventor(), A._second_inventor(), A._copier(), {**A._copier(), "character_id": 9, "character_name": "C2"}]
-    actions = CharacterAssigner().assign(plan, [], A._Chars(chars), A._Admin(), price_map=A.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, [], A._Chars(chars), A._Admin(), material_books=flat_books(A.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     copies = [a for a in actions if a.action_type == "copy"]
     assert [c.type_id for c in copies] == [998] and copies[0].notes.startswith("Copy T1 BPO")
     assert [a for a in actions if a.type_id == 12346] == []
@@ -393,7 +394,7 @@ def test_probe_d_the_composed_plan_is_unchanged():
         [_dec(r1, 12345, "Thing", 3.0, 1), _dec(r2, 22345, "Widget II", 2.0, 2, "invention")], {
             "bpo_assets_by_type_id": {999: [_bpo(11, 999, me=5, te=10)], 888: [_bpo(12, 888)], 998: [_bpo(13, 998)]},
             "bpc_assets_by_type_id": {998: [_bpc(14, 998, 2)]},
-            "blueprint_data": bp, "price_map": prices, "market_depth_cache": prices,
+            "blueprint_data": bp, "material_books": flat_books(prices), "market_depth_cache": prices,
             "variant_rows_by_type_id": {12345: [R._bpc_variant()]}, "corp_material_stock": stock,
         })
     assert [(d.type_id, d.is_sub_component, d.pipeline_stage) for d in plan.decisions] == [
@@ -409,7 +410,7 @@ def test_probe_d_the_composed_plan_is_unchanged():
         {"character_id": 3, "character_name": "Second", "skills": {"skills": A._second_inventor()["skills"]["skills"]}},
         {"character_id": 4, "character_name": "Copier", "skills": {"skills": [A._skill("Laboratory Operation", 1, 3406)]}},
     ]
-    actions = CharacterAssigner().assign(plan, [], A._Chars(chars), A._Admin(), price_map=prices, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, [], A._Chars(chars), A._Admin(), material_books=flat_books(prices), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert [(a.action_type, a.type_id, a.character_id, a.runs, a.quantity, a.estimated_job_fee_isk) for a in actions] == [
         ("me_research", 999, 1, None, None, 0.0),
         ("te_research", 999, 1, None, None, 0.0),
@@ -435,7 +436,7 @@ def test_probe_d_the_composed_plan_is_unchanged():
 
     items = ShoppingListBuilder().build(
         assigned_actions=actions, corp_assets=[SimpleNamespace(type_id=t, quantity=q) for t, q in stock.items()],
-        market_depth_cache=prices, admin_settings=_Adm(), blueprint_data=bp, meta_resolver=_Meta(),
+        material_books=flat_books(prices), admin_settings=_Adm(), blueprint_data=bp, meta_resolver=_Meta(),
     )
     assert [(i.shopping_category, i.type_id, i.quantity, i.estimated_total) for i in items] == [
         ("current_job", 34, 75, 75.0),
@@ -459,7 +460,7 @@ def test_probe_d_the_composed_plan_is_unchanged():
 def test_a_copying_or_invention_row_says_no_manufacture_today(stage):
     row = A._row(t1_bpo=stage == "copying")
     decision = A._decision(row, stage=stage)
-    CharacterAssigner().assign(ChainPlan(decisions=[decision]), [], A._Chars(_chars()), A._Admin(), price_map=A.PRICES, blueprint_data=NO_SKILL_REQUIREMENTS)
+    CharacterAssigner().assign(ChainPlan(decisions=[decision]), [], A._Chars(_chars()), A._Admin(), material_books=flat_books(A.PRICES), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert decision.decision_reason.count("; no manufacture today: ") == 1
 
 
@@ -488,7 +489,7 @@ def test_a_sub_build_of_several_jobs_on_one_bpo_queues_the_rest():
     bp[888]["max_production_limit"] = 40  # 100 runs -> jobs of 40, 40, 20
     plan = _planner().plan_chain([_dec(R._row(**R.BPO_ROW), 12345, "Thing", 1.0, 1)], {
         "bpo_assets_by_type_id": {999: [_bpo(1, 999)], 888: [_bpo(2, 888)]},
-        "blueprint_data": bp, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": bp, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
     })
     pilot = {"character_id": 1, "character_name": "Pilot", "skills": {"skills": [
         {"skill_id": 3387, "skill_name": "Mass Production", "trained_skill_level": 1},
@@ -536,7 +537,7 @@ def _thing_and_widget_ii(*, research_busy=False, mfg_busy=False):
     plan = _planner(10).plan_chain([thing, widget], {
         "bpo_assets_by_type_id": {999: [_bpo(11, 999, te=0)]},
         "bpc_assets_by_type_id": {999: [_bpc(78, 999, 4), _bpc(80, 999, 10)]},
-        "blueprint_data": bp, "market_depth_cache": prices, "variant_rows_by_type_id": {12345: [variant]},
+        "blueprint_data": bp, "material_books": flat_books(prices), "market_depth_cache": prices, "variant_rows_by_type_id": {12345: [variant]},
     })
     # research_busy: both pilots' only research slot is in a job, so Thing's
     # research gets no slot and it builds from its kept row.
@@ -544,7 +545,7 @@ def _thing_and_widget_ii(*, research_busy=False, mfg_busy=False):
     if mfg_busy:  # and their only manufacturing slot too
         jobs += [{"character_id": cid, "activity_id": 1, "status": "active"} for cid in (A.BEST_ID, A.COPIER_ID)]
     chars = [A._best_inventor(), {**A._copier(), "skills": {"skills": []}}]
-    actions = CharacterAssigner().assign(plan, jobs, A._Chars(chars), A._Admin(), price_map=prices, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, jobs, A._Chars(chars), A._Admin(), material_books=flat_books(prices), blueprint_data=NO_SKILL_REQUIREMENTS)
     return thing, widget, actions
 
 
@@ -623,7 +624,7 @@ def test_s3_a_bpo_in_an_active_job_is_owned_not_a_purchase():
     plan = _planner(0).plan_chain([t1], {
         "bpo_assets_by_type_id": {}, "bpc_assets_by_type_id": {}, "industry_jobs": [job],
         "busy_blueprint_item_ids": {77}, "blueprint_data": BP_B,
-        "market_depth_cache": {**A.PRICES, 998: {"spot_sell_price": 1000.0}}, "variant_rows_by_type_id": {},
+        "material_books": flat_books({**A.PRICES, 998: {"spot_sell_price": 1000.0}}), "market_depth_cache": {**A.PRICES, 998: {"spot_sell_price": 1000.0}}, "variant_rows_by_type_id": {},
     })
     assert t1.decision_reason == "test; not built: owned blueprint in an active industry job"
     assert plan.bpo_opportunities == [] and t1.bpo_market_price is None
@@ -639,7 +640,7 @@ def test_s2_a_busy_bpc_row_gets_one_not_built_reason():
     plan = _planner(0).plan_chain([t1], {
         "bpo_assets_by_type_id": {}, "bpc_assets_by_type_id": {998: [_bpc(78, 998, 10)]},
         "industry_jobs": [], "busy_blueprint_item_ids": {78}, "blueprint_data": BP_B,
-        "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
     assert t1.decision_reason == "test; not built: BPC in an active industry job (item 78)"
     assert plan.bpo_opportunities == []
@@ -651,7 +652,7 @@ def test_a_blueprint_outside_the_corp_hangar_is_not_planned_and_not_a_purchase()
     t1 = _dec(_t1_row(20), 12344, "Widget I", 1.0, 1)
     plan = _planner(0).plan_chain([t1], {
         "bpo_assets_by_type_id": {}, "bpc_assets_by_type_id": {}, "blueprint_data": BP_B,
-        "market_depth_cache": {**A.PRICES, 998: {"spot_sell_price": 1000.0}}, "variant_rows_by_type_id": {},
+        "material_books": flat_books({**A.PRICES, 998: {"spot_sell_price": 1000.0}}), "market_depth_cache": {**A.PRICES, 998: {"spot_sell_price": 1000.0}}, "variant_rows_by_type_id": {},
     })
     assert t1.decision_reason == (
         "test; not built: the owned blueprint it is priced from is in neither the corp's nor a pilot's "
@@ -686,7 +687,7 @@ def test_m8_no_component_reason_when_the_stock_covers_it():
     widget = _dec(_widget_row(), 54321, "Widget", 1.0, 1)
     plan = _planner().plan_chain([parent, widget], {
         "bpo_assets_by_type_id": {999: [_bpo(1, 999)], 888: [_bpo(2, 888)]},
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
         "corp_material_stock": {54321: 1000},
     })
     CharacterAssigner().assign(plan, [], R._Chars(R._pilot()), R._Admin(), blueprint_data=NO_SKILL_REQUIREMENTS)
@@ -698,7 +699,7 @@ def test_m8_no_component_reason_when_the_parent_gets_no_manufacture():
     widget = _dec(_widget_row(), 54321, "Widget", 1.0, 1)
     plan = _planner().plan_chain([parent, widget], {
         "bpo_assets_by_type_id": {999: [_bpo(1, 999)], 888: [_bpo(2, 888)]},
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
     })
     no_slots = {"character_id": 1, "character_name": "Pilot", "skills": {"skills": []}}
     busy = [{"character_id": 1, "activity_id": 1, "status": "active"}]
@@ -762,7 +763,7 @@ def test_p1_a_row_left_without_a_bpc_in_phase_c_copies_a_free_bpo():
     planner._claim_invention_bpcs = lambda ledger, decision, t1: []
     planner.plan_chain([t2], {
         "bpo_assets_by_type_id": {998: [_bpo(77, 998)]}, "bpc_assets_by_type_id": {998: [_bpc(78, 998, 10)]},
-        "blueprint_data": BP_B, "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
+        "blueprint_data": BP_B, "material_books": flat_books(A.PRICES), "market_depth_cache": A.PRICES, "variant_rows_by_type_id": {},
     })
     assert (t2.pipeline_stage, t2.overview_row["t1_bpo_item_ids"]) == ("copying", [77])
     assert "not built" not in t2.decision_reason
@@ -824,7 +825,7 @@ def test_m8_the_component_reason_checks_stock_pooled_across_parents():
     widget = _dec(_widget_row(), 54321, "Widget", 0.5, 1)
     plan = _planner().plan_chain([*rows, widget], {
         "bpo_assets_by_type_id": {999: [_bpo(1, 999)], 1999: [_bpo(3, 1999)], 888: [_bpo(2, 888)]},
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
         "corp_material_stock": {54321: 1000},
     })
     CharacterAssigner().assign(plan, [], R._Chars(R._pilot()), R._Admin(), blueprint_data=NO_SKILL_REQUIREMENTS)
@@ -856,9 +857,9 @@ def _p4(bpos):
     prices = {**R.MARKET, **A.PRICES}
     plan = _planner(10).plan_chain([thing, widget], {
         "bpo_assets_by_type_id": {999: bpos}, "bpc_assets_by_type_id": {999: [_bpc(80, 999, 10)]},
-        "blueprint_data": bp, "market_depth_cache": prices, "variant_rows_by_type_id": {12345: [variant]},
+        "blueprint_data": bp, "material_books": flat_books(prices), "market_depth_cache": prices, "variant_rows_by_type_id": {12345: [variant]},
     })
-    actions = CharacterAssigner().assign(plan, [], A._Chars(_chars()), A._Admin(), price_map=prices, blueprint_data=NO_SKILL_REQUIREMENTS)
+    actions = CharacterAssigner().assign(plan, [], A._Chars(_chars()), A._Admin(), material_books=flat_books(prices), blueprint_data=NO_SKILL_REQUIREMENTS)
     return thing, widget, actions
 
 
@@ -892,7 +893,7 @@ def test_m8_a_kept_row_component_reason_survives_when_the_fallback_buys_it():
     widget = _dec(_widget_row(), 54321, "Widget", 1.0, 1)
     plan = _planner().plan_chain([thing, widget], {
         "bpo_assets_by_type_id": {999: [_bpo(1, 999, te=0)], 888: [_bpo(2, 888)]},
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
         "corp_material_stock": {54321: 500},
     })
     busy = [{"character_id": 1, "activity_id": 3, "status": "active"}] * 10
@@ -967,7 +968,7 @@ def _thing_plan(bpos, bpcs, parent_row):
     parent = _dec(parent_row, 12345, "Thing", 2.0, 1)
     plan = _planner().plan_chain([parent], {
         "bpo_assets_by_type_id": bpos, "bpc_assets_by_type_id": bpcs,
-        "blueprint_data": R.BLUEPRINT_DATA, "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
+        "blueprint_data": R.BLUEPRINT_DATA, "material_books": flat_books(R.MARKET), "market_depth_cache": R.MARKET, "variant_rows_by_type_id": {},
     })
     return parent, plan
 
@@ -976,7 +977,7 @@ def test_no_sub_build_for_a_parent_whose_owner_is_busy():
     parent, plan = _thing_plan({999: [C._owned_bpo(1, 999)], 888: [_bpo(2, 888)]}, {}, R._row(**R.BPO_ROW))
     assert [d.type_id for d in plan.decisions if d.is_sub_component] == [54321]
     actions = CharacterAssigner().assign(plan, [C._busy(C.OWNER_ID, 1)], A._Chars([C._other(), C._owner()]),
-                                         A._Admin(), price_map=R.MARKET, blueprint_data=NO_SKILL_REQUIREMENTS)
+                                         A._Admin(), material_books=flat_books(R.MARKET), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert actions == []
     assert [d.type_id for d in plan.decisions if d.is_sub_component] == []
     assert "no manufacture today: owner Owner has no free slot" in parent.decision_reason
@@ -993,7 +994,7 @@ def test_no_sub_build_for_a_parent_whose_blueprints_have_several_owners():
                                {999: [C._owned_bpc(78, 999, 5), C._owned_bpc(79, 999, 5, owner=C.OTHER_ID)]}, row)
     assert [d.type_id for d in plan.decisions if d.is_sub_component] == [54321]
     actions = CharacterAssigner().assign(plan, [], A._Chars([C._other(), C._owner()]), A._Admin(),
-                                         price_map=R.MARKET, blueprint_data=NO_SKILL_REQUIREMENTS)
+                                         material_books=flat_books(R.MARKET), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert actions == []
     assert [d.type_id for d in plan.decisions if d.is_sub_component] == []
     assert "its blueprints belong to several pilots (Owner, Other)" in parent.decision_reason
@@ -1002,7 +1003,7 @@ def test_no_sub_build_for_a_parent_whose_blueprints_have_several_owners():
 def test_a_parent_that_builds_keeps_its_sub_build():
     parent, plan = _thing_plan({999: [C._owned_bpo(1, 999)], 888: [_bpo(2, 888)]}, {}, R._row(**R.BPO_ROW))
     actions = CharacterAssigner().assign(plan, [], A._Chars([C._other(), C._owner()]), A._Admin(),
-                                         price_map=R.MARKET, blueprint_data=NO_SKILL_REQUIREMENTS)
+                                         material_books=flat_books(R.MARKET), blueprint_data=NO_SKILL_REQUIREMENTS)
     assert [(a.action_type, a.type_id, a.character_id, a.runs) for a in actions] == [
         ("manufacture", 12345, C.OWNER_ID, 10), ("sub_manufacture", 54321, C.OTHER_ID, 100),
     ]

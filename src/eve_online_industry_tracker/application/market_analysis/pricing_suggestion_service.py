@@ -7,49 +7,23 @@ import statistics
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application import market_fees
+from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
 from eve_online_industry_tracker.application.industry.sales_history_service import SalesHistoryService
 from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.application.market_pricing import MarketPricingService
-from eve_online_industry_tracker.infrastructure.models import CharacterAssetsModel, CharacterAssetHistoryModel, CharacterModel, CorporationAssetHistoryModel, CharacterIndustryJobsModel
+from eve_online_industry_tracker.application.characters.cost_basis import cost_basis as cost_basis_chain
+from eve_online_industry_tracker.infrastructure.models import CharacterModel
 from eve_online_industry_tracker.infrastructure.session_provider import SessionProvider, StateSessionProvider
-
-
-def _fifo_acquisition_source(detail: str | None) -> str:
-    """The acquisition source of a FIFO lot from its label ("fifo: industry job N")."""
-    text = str(detail or "")
-    if "industry job" in text or "industry_build" in text:
-        return "manufactured"
-    if "wallet transaction" in text or "market_buy" in text:
-        return "bought"
-    return text.removeprefix("fifo: ") or "unknown"
+from eve_online_industry_tracker.domain.eve_constants import JITA_4_4_STATION_ID, JITA_REGION_ID, MARKET_ORDER_MAX_DURATION_DAYS
 
 
 def min_target_margin(state: Any) -> float:
-    """defaults.market_advisory.min_target_margin_pct as a fraction, clamped to 0-0.5; 0.08 when not set."""
-    try:
-        cfg_manager = getattr(state, "cfg_manager", None)
-        if cfg_manager:
-            cfg = cfg_manager.all() or {}
-            advisory_cfg = ((cfg.get("defaults") or {}).get("market_advisory") or {})
-            if "min_target_margin_pct" in advisory_cfg:
-                raw_fraction = float(advisory_cfg["min_target_margin_pct"]) / 100
-                fraction = max(0.0, min(0.50, raw_fraction))
-                if fraction != raw_fraction:
-                    logging.warning(
-                        "defaults.market_advisory.min_target_margin_pct=%s is outside 0-50; using %s%%",
-                        advisory_cfg["min_target_margin_pct"], f"{fraction * 100:g}",
-                    )
-                return fraction
-    except (AttributeError, TypeError, ValueError) as exc:
-        logging.warning(
-            "defaults.market_advisory.min_target_margin_pct is unreadable (%s); using the default 8%%", exc
-        )
-    return 0.08
+    """daily_planner/planner_min_margin_pct as a fraction: the one minimum margin of the app."""
+    return float(admin_setting(getattr(state, "admin_settings", None), "daily_planner", "planner_min_margin_pct")) / 100
 
 
 class PricingSuggestionService:
@@ -69,19 +43,25 @@ class PricingSuggestionService:
         type_id: int,
         current_price: float,
         hub: str = "jita",
-        region_id: int = 10000002,
+        region_id: int = JITA_REGION_ID,
         quantity: int = 0,
-        order_duration_days: int = 90,
+        order_duration_days: int = MARKET_ORDER_MAX_DURATION_DAYS,
         days_remaining: int | None = None,
         corporation_id: int | None = None,
+        paid_broker_fee: float | None = None,
+        volume_total: int | None = None,
     ) -> dict[str, Any]:
-        """Suggest a sell price with detailed breakdown, three-tier price band, and urgency signals."""
+        """Suggest a sell price with detailed breakdown, three-tier price band, and urgency signals.
+
+        paid_broker_fee: the broker fees this existing order already paid. Sunk, so left out of
+        both keeping it listed and selling now (shown as paid_broker_fee_per_unit); with it the
+        broker cost is the modification fee of a price other than current_price, none at
+        current_price; without it the broker fee rate of the price."""
         my_sales = self._sales_history.suggest_sell_price(character_id=character_id, type_id=type_id)
         market_data = self._market_history.get_price_stats(type_id=type_id, region_id=region_id)
         volume_data = self._market_history.get_volume_stats(type_id=type_id, region_id=region_id)
         cost_basis, acquisition_source, cost_source, cost_detail = self._get_cost_basis(
-            character_id=character_id, type_id=type_id, fallback_price=current_price,
-            corporation_id=corporation_id,
+            character_id=character_id, type_id=type_id, corporation_id=corporation_id,
         )
         # The book without our own orders: they are no competition and no market price.
         raw_orderbook = self._get_orderbook_levels(type_id=type_id, region_id=region_id)
@@ -94,6 +74,19 @@ class PricingSuggestionService:
             type_id=type_id, region_id=region_id, trading_days=self._vwap_days(),
         )
         min_target_margin = self._get_min_target_margin()
+
+        paid_per_unit = (float(paid_broker_fee) / volume_total
+                         if paid_broker_fee and volume_total and volume_total > 0 else None)
+        relist_fraction: float | None = None
+        if paid_per_unit is not None:
+            relist_fraction = market_fees.modification_fee_fraction(
+                broker_fee, self._advanced_broker_relations_level(character_id=character_id))
+
+        def broker_at(price: float | None) -> float:
+            """The broker fee fraction of a sell at price (None: a new price)."""
+            if relist_fraction is None:
+                return broker_fee
+            return 0.0 if price == current_price else relist_fraction
 
         fill_rate = self._get_fill_rate_velocity(
             character_id=character_id, type_id=type_id,
@@ -108,7 +101,6 @@ class PricingSuggestionService:
             volume_data=volume_data,
             hub_price=hub_price,
             hub_buy_price=hub_buy_price,
-            cost_basis=cost_basis,
             current_price=current_price,
             orderbook_levels=orderbook_levels,
             recent_trade_price=recent_trade_price,
@@ -118,9 +110,9 @@ class PricingSuggestionService:
         confidence = self._assess_confidence(my_sales, market_data, volume_data, cost_basis)
 
         avg_daily_vol = float(volume_data.get("avg_daily_volume", 0)) if volume_data.get("has_data") else 0.0
-        break_even = self._calc_break_even(cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+        break_even = self._calc_break_even(cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(None))
         min_target_price = self._calc_min_target_price(
-            cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee,
+            cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(None),
             min_target_margin=min_target_margin,
         )
 
@@ -167,15 +159,17 @@ class PricingSuggestionService:
 
         floor = min_target_price or break_even or advised_price
 
-        net_margin_advised = self._calc_net_margin(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
-        net_margin_current = self._calc_net_margin(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+        net_margin_advised = self._calc_net_margin(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price))
+        net_margin_current = self._calc_net_margin(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price))
+        net_profit_advised = self._calc_net_profit_per_unit(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price))
+        net_profit_current = self._calc_net_profit_per_unit(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price))
         est_days_advised = self._estimate_sell_days(target_price=advised_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
         est_days_current = self._estimate_sell_days(target_price=current_price, quantity=quantity, orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol, fill_rate=fill_rate)
-        isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_advised)
-        isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee, quantity=quantity, est_days=est_days_current)
+        isk_per_day_advised = self._calc_isk_per_day(price=advised_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(advised_price), quantity=quantity, est_days=est_days_advised)
+        isk_per_day_current = self._calc_isk_per_day(price=current_price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_at(current_price), quantity=quantity, est_days=est_days_current)
         instant = self._instant_sell(
             buy_levels, quantity=quantity,
-            cost_basis=cost_basis if cost_source != "market_order_fallback" else None, sales_tax=sales_tax,
+            cost_basis=cost_basis, sales_tax=sales_tax,
         )
         slow_mover, sell_now = self._sell_now_signal(
             est_days_current=est_days_current, max_days=float(self._planner_setting("planner_max_days_to_sell")),
@@ -198,6 +192,7 @@ class PricingSuggestionService:
             quantity=quantity,
             avg_daily_vol=avg_daily_vol,
             fill_rate=fill_rate,
+            broker_at=broker_at,
         )
 
         # Expiry urgency: if the order will likely expire before selling, blend toward aggressive
@@ -245,11 +240,16 @@ class PricingSuggestionService:
             "reasoning": self._with_fee_note(self._build_reasoning(breakdown, confidence), fees_assumed_reason),
             "sales_tax_fraction": sales_tax,
             "broker_fee_fraction": broker_fee,
+            "broker_fee_basis": "rate" if paid_per_unit is None else "paid_order_fees",
+            "paid_broker_fee_per_unit": paid_per_unit,
+            "relist_broker_fee_fraction": relist_fraction,
             "fees_assumed_reason": fees_assumed_reason,
             "min_target_margin_pct": round(min_target_margin * 100, 1),
             "break_even_price": break_even,
             "net_margin_pct_advised": net_margin_advised,
             "net_margin_pct_current": net_margin_current,
+            "net_profit_per_unit_advised": net_profit_advised,
+            "net_profit_per_unit_current": net_profit_current,
             "estimated_sell_days_advised": est_days_advised,
             "estimated_sell_days_current": est_days_current,
             "isk_per_day_advised": isk_per_day_advised,
@@ -327,6 +327,7 @@ class PricingSuggestionService:
         try:
             cache[key] = service_class(
                 app_session=app_session, sde_session=sde_session, market_prices=self._ledger_market_prices(),
+                admin_settings=getattr(self._state, "admin_settings", None),
             ).next_fifo_unit_costs(owner_id=int(owner_id))
         except SQLAlchemyError as exc:
             logging.warning("Pricing suggestion: FIFO cost basis unavailable for %s %s, using the asset costs: %s",
@@ -353,122 +354,16 @@ class PricingSuggestionService:
         return prices if isinstance(prices, list) else []
 
     def _get_cost_basis(
-        self, *, character_id: int, type_id: int, fallback_price: float | None = None,
-        corporation_id: int | None = None,
+        self, *, character_id: int, type_id: int, corporation_id: int | None = None,
     ) -> tuple[float | None, str | None, str | None, str | None]:
-        """(cost basis, acquisition source, cost basis source, detail): the owner's next
-        FIFO lot in the realized-profit ledger, else the asset costs as before (the
-        detail then says why the FIFO gave none)."""
-        owner_scope, owner_id = ("corporation", corporation_id) if corporation_id is not None else ("character", character_id)
-        fifo_cost, fifo_detail = self._fifo_unit_costs(owner_scope, int(owner_id)).get(int(type_id)) or (
-            None, f"fifo: no open lot of type {int(type_id)} for {owner_scope} {int(owner_id)}")
-        if fifo_cost is not None and fifo_cost > 0:
-            return float(fifo_cost), _fifo_acquisition_source(fifo_detail), "ledger_fifo", fifo_detail
-        cost, acquisition_source, cost_source = self._asset_cost_basis(
-            character_id=character_id, type_id=type_id, fallback_price=fallback_price, corporation_id=corporation_id)
-        return cost, acquisition_source, cost_source, fifo_detail
-
-    def _asset_cost_basis(
-        self, *, character_id: int, type_id: int, fallback_price: float | None = None,
-        corporation_id: int | None = None,
-    ) -> tuple[float | None, str | None, str | None]:
+        """(cost basis, acquisition source, cost basis source, detail) of the owner's stock:
+        the cost_basis chain; cost None when it has no answer."""
+        owner_kind, owner_id = ("corporation", corporation_id) if corporation_id is not None else ("character", character_id)
+        fifo = self._fifo_unit_costs(owner_kind, int(owner_id))
         app_session = self._sessions.app_session()
         try:
-            if corporation_id is not None:
-                # Corp order: skip character asset queries; use corp asset history first
-                corp_history_row = (
-                    app_session.query(CorporationAssetHistoryModel)
-                    .filter(
-                        and_(
-                            CorporationAssetHistoryModel.corporation_id == corporation_id,
-                            CorporationAssetHistoryModel.type_id == type_id,
-                            CorporationAssetHistoryModel.acquisition_unit_cost.isnot(None),
-                        )
-                    )
-                    .order_by(CorporationAssetHistoryModel.observed_at.desc())
-                    .first()
-                )
-                if corp_history_row and corp_history_row.acquisition_unit_cost and corp_history_row.acquisition_unit_cost > 0:
-                    return (
-                        float(corp_history_row.acquisition_unit_cost),
-                        corp_history_row.acquisition_source or "manufactured",
-                        "corp_asset_history",
-                    )
-
-                # Fallback: quantity-weighted average from character industry jobs
-                job_rows = (
-                    app_session.query(CharacterIndustryJobsModel)
-                    .filter(
-                        and_(
-                            CharacterIndustryJobsModel.product_type_id == type_id,
-                            CharacterIndustryJobsModel.unit_build_cost.isnot(None),
-                            CharacterIndustryJobsModel.status.in_(["delivered", "ready", "completed"]),
-                        )
-                    )
-                    .all()
-                )
-                if job_rows:
-                    total_cost = 0.0
-                    total_quantity = 0
-                    for job in job_rows:
-                        qty = int(job.output_quantity or 1)
-                        cost = float(job.unit_build_cost)
-                        total_cost += cost * qty
-                        total_quantity += qty
-                    if total_quantity > 0:
-                        avg_cost = total_cost / total_quantity
-                        return avg_cost, "manufactured", "char_industry_job"
-
-                if fallback_price and fallback_price > 0:
-                    return fallback_price, "market_order_fallback", "market_order_fallback"
-                return None, None, None
-
-            assets = app_session.query(CharacterAssetsModel).filter(
-                and_(
-                    CharacterAssetsModel.character_id == character_id,
-                    CharacterAssetsModel.type_id == type_id,
-                )
-            ).all()
-
-            if assets:
-                total_cost = 0.0
-                total_quantity = 0
-                sources: set[str] = set()
-                for asset in assets:
-                    cost = asset.acquisition_unit_cost
-                    qty = asset.quantity
-                    if cost and cost > 0 and qty and qty > 0:
-                        total_cost += cost * qty
-                        total_quantity += qty
-                    if asset.acquisition_source:
-                        sources.add(asset.acquisition_source)
-                if total_quantity > 0:
-                    avg_cost = total_cost / total_quantity
-                    source = (
-                        "manufactured" if "manufactured" in sources
-                        else "bought" if "bought" in sources or "market" in sources
-                        else list(sources)[0] if sources else None
-                    )
-                    return avg_cost, source, "asset"
-
-            history_row = (
-                app_session.query(CharacterAssetHistoryModel)
-                .filter(
-                    and_(
-                        CharacterAssetHistoryModel.character_id == character_id,
-                        CharacterAssetHistoryModel.type_id == type_id,
-                        CharacterAssetHistoryModel.acquisition_unit_cost.isnot(None),
-                    )
-                )
-                .order_by(CharacterAssetHistoryModel.observed_at.desc())
-                .first()
-            )
-            if history_row and history_row.acquisition_unit_cost and history_row.acquisition_unit_cost > 0:
-                return float(history_row.acquisition_unit_cost), history_row.acquisition_source or "unknown", "asset_history"
-
-            if fallback_price and fallback_price > 0:
-                return fallback_price, "market_order_fallback", "market_order_fallback"
-            return None, None, None
+            return cost_basis_chain(app_session=app_session, owner_kind=owner_kind, owner_id=int(owner_id),
+                              type_id=int(type_id), fifo=fifo)
         finally:
             try:
                 app_session.close()
@@ -483,6 +378,21 @@ class PricingSuggestionService:
             return char.market_fees if char is not None else None
         finally:
             app_session.close()
+
+    def _advanced_broker_relations_level(self, *, character_id: int) -> int:
+        """The character's stored Advanced Broker Relations level; 0 when unknown."""
+        app_session = self._sessions.app_session()
+        try:
+            char = app_session.query(CharacterModel).filter(CharacterModel.character_id == character_id).first()
+            raw = char.skills if char is not None else None
+        finally:
+            app_session.close()
+        try:
+            skills = (json.loads(raw) if isinstance(raw, str) else raw or {}).get("skills") or []
+            return next((int(s.get("trained_skill_level") or 0) for s in skills
+                         if str(s.get("skill_name") or "").strip().lower() == "advanced broker relations"), 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0
 
     def _get_fees(self, *, character_id: int) -> tuple[float, float, str | None]:
         """(sales tax, broker fee, None) from the character's stored skills and
@@ -504,53 +414,26 @@ class PricingSuggestionService:
             return reasoning
         return f"{reasoning} ({fee_reason})" if isinstance(reasoning, str) else reasoning
 
-    def _get_orderbook_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+    def _get_orderbook_levels(self, *, type_id: int, region_id: int = JITA_REGION_ID) -> list[list[float]]:
         try:
             from eve_online_industry_tracker.infrastructure.persistence import market_orderbook_view_cache_repo
             app_session = self._sessions.app_session()
             try:
                 views = market_orderbook_view_cache_repo.get_views(
                     app_session,
-                    hub="jita", region_id=region_id, station_id=60003760,
+                    hub="jita", region_id=region_id, station_id=JITA_4_4_STATION_ID,
                     side="sell", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
-                    return self._without_own_orders(
-                        app_session, type_id, sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0]))
+                    # The top orderbook_depth levels first, then our own orders out: the advice reads as it always did.
+                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: lv[0])[: self._market_pricing.orderbook_depth()]
+                    return MarketPricingService.without_own_orders(app_session, {int(type_id): levels})[int(type_id)]
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
             # Without them there is no gap positioning, front-of-queue guard or seller concentration.
             logging.warning("Pricing suggestion: cached order book levels of type %s unavailable: %s", type_id, exc)
         return []
-
-    @staticmethod
-    def _without_own_orders(app_session: Any, type_id: int, levels: list[Any], *,
-                            is_buy: bool = False) -> list[list[float]]:
-        """The Jita 4-4 levels of one side minus our own open orders of that
-        side there (every tracked corp and pilot; an order seen from both
-        counted once): a level holding only our units is dropped."""
-        from eve_online_industry_tracker.infrastructure.models import (
-            CharacterMarketOrdersModel,
-            CorporationMarketOrdersModel,
-        )
-        own: dict[int, tuple[float, int]] = {}
-        for model in (CorporationMarketOrdersModel, CharacterMarketOrdersModel):
-            for order in app_session.query(model).filter(
-                model.type_id == type_id, model.is_buy_order == bool(is_buy),
-                model.location_id == 60003760,
-            ):
-                if order.price and order.volume_remain:
-                    own[int(order.order_id)] = (float(order.price), int(order.volume_remain))
-        by_price: dict[float, int] = {}
-        for price, units in own.values():
-            by_price[price] = by_price.get(price, 0) + units
-        out = []
-        for price, volume in levels:
-            left = int(volume) - by_price.get(float(price), 0)
-            if left > 0:
-                out.append([float(price), left])
-        return out
 
     def _planner_setting(self, key: str) -> Any:
         """A daily_planner admin setting, as the planner reads it (schema default without settings)."""
@@ -571,12 +454,13 @@ class PricingSuggestionService:
             app_session = self._sessions.app_session()
             try:
                 views = market_orderbook_view_cache_repo.get_views(
-                    app_session, hub="jita", region_id=region_id, station_id=60003760,
+                    app_session, hub="jita", region_id=region_id, station_id=JITA_4_4_STATION_ID,
                     side="buy", at_hub=True, type_ids=[type_id], ttl_seconds=3600,
                 )
                 if int(type_id) in views:
-                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])
-                    return self._without_own_orders(app_session, type_id, levels, is_buy=True), None
+                    levels = sorted(views[int(type_id)]["levels"], key=lambda lv: -lv[0])[: self._market_pricing.orderbook_depth()]
+                    return MarketPricingService.without_own_orders(
+                        app_session, {int(type_id): levels}, is_buy=True)[int(type_id)], None
             finally:
                 app_session.close()
         except SQLAlchemyError as exc:   # the cached order book table; a bug propagates
@@ -584,7 +468,7 @@ class PricingSuggestionService:
             return None, f"cache read failed: {exc}"
         return None, "not cached"
 
-    def _get_buy_levels(self, *, type_id: int, region_id: int = 10000002) -> list[list[float]]:
+    def _get_buy_levels(self, *, type_id: int, region_id: int = JITA_REGION_ID) -> list[list[float]]:
         """The cached Jita 4-4 buy levels, best price first, minus our own buy
         orders (selling into our own order is no sale); [] when not cached
         (_buy_levels_unknown_reason tells that apart). A read book is the
@@ -593,7 +477,7 @@ class PricingSuggestionService:
         return self._get_buy_levels_with_reason(type_id=type_id, region_id=region_id)[0]
 
     def _get_buy_levels_with_reason(
-        self, *, type_id: int, region_id: int = 10000002,
+        self, *, type_id: int, region_id: int = JITA_REGION_ID,
     ) -> tuple[list[list[float]], str | None]:
         """(_get_buy_levels, _buy_levels_unknown_reason) from ONE cache read, so a TTL expiring in between cannot
         turn an unknown book into "no buyers"."""
@@ -601,12 +485,12 @@ class PricingSuggestionService:
         if levels is None:
             return [], reason
         from eve_online_industry_tracker.infrastructure.persistence import market_buy_book_snapshots_repo
-        # The cached view was already cut to orderbook_depth when it was written.
+        # _read_buy_levels cut the cached view to orderbook_depth.
         market_buy_book_snapshots_repo.save(self._sessions.app_session, {int(type_id): levels}, depth=len(levels),
                                             only_if_new=True)
         return levels, None
 
-    def _buy_levels_unknown_reason(self, type_id: int, region_id: int = 10000002) -> str | None:
+    def _buy_levels_unknown_reason(self, type_id: int, region_id: int = JITA_REGION_ID) -> str | None:
         """Why the type's buy book is unknown ("not cached", "cache read failed: ..."); None for a known book,
         an empty one included."""
         return self._read_buy_levels(type_id=type_id, region_id=region_id)[1]
@@ -627,9 +511,11 @@ class PricingSuggestionService:
             gross += take * float(price)
         if units <= 0:
             return None
-        net = gross * (1.0 - sales_tax) - units * cost_basis if cost_basis and cost_basis > 0 else None
-        return {"units": units, "gross": gross, "net_profit": net,
-                "net_margin_pct": net / gross * 100 if net is not None and gross > 0 else None}
+        proceeds = gross * (1.0 - sales_tax)
+        real_cost = cost_basis is not None and cost_basis > 0
+        fraction = market_fees.margin(proceeds, units * cost_basis) if real_cost else None
+        return {"units": units, "gross": gross, "net_profit": proceeds - units * cost_basis if real_cost else None,
+                "net_margin_pct": None if fraction is None else fraction * 100}
 
     @staticmethod
     def _sell_now_signal(*, est_days_current: float | None, max_days: float,
@@ -849,7 +735,6 @@ class PricingSuggestionService:
         volume_data: dict[str, Any],
         hub_price: float | None,
         hub_buy_price: float | None,
-        cost_basis: float | None,
         current_price: float,
         orderbook_levels: list[list[float]],
         recent_trade_price: float | None = None,
@@ -905,9 +790,6 @@ class PricingSuggestionService:
             ) / total_weight
         else:
             weighted_price = current_price
-
-        if cost_basis and cost_basis > 0:
-            weighted_price = max(weighted_price, cost_basis * 1.05)
 
         return {
             "components": components,
@@ -993,31 +875,29 @@ class PricingSuggestionService:
     def _calc_break_even(
         self, *, cost_basis: float | None, sales_tax: float, broker_fee: float
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0:
-            return None
-        net_rate = 1.0 - sales_tax - broker_fee
-        return float(cost_basis / net_rate) if net_rate > 0 else None
+        return market_fees.break_even_price(cost_basis, sales_tax, broker_fee)
 
     def _calc_min_target_price(
-        self,
-        *,
-        cost_basis: float | None,
-        sales_tax: float,
-        broker_fee: float,
-        min_target_margin: float,
+        self, *, cost_basis: float | None, sales_tax: float, broker_fee: float, min_target_margin: float,
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0 or min_target_margin <= 0:
-            return None
-        net_rate = 1.0 - min_target_margin - sales_tax - broker_fee
-        return float(cost_basis / net_rate) if net_rate > 0 else None
+        return market_fees.min_target_price(cost_basis, sales_tax, broker_fee, min_target_margin)
 
     def _calc_net_margin(
         self, *, price: float, cost_basis: float | None, sales_tax: float, broker_fee: float
     ) -> float | None:
+        """Margin on net proceeds, in percent."""
         if not cost_basis or cost_basis <= 0 or not price or price <= 0:
             return None
-        net_proceeds = price * (1.0 - sales_tax - broker_fee)
-        return float((net_proceeds - cost_basis) / price * 100)
+        fraction = market_fees.margin(market_fees.net_unit(price, sales_tax, broker_fee), cost_basis)
+        return None if fraction is None else float(fraction * 100)
+
+    @staticmethod
+    def _calc_net_profit_per_unit(
+        *, price: float, cost_basis: float | None, sales_tax: float, broker_fee: float
+    ) -> float | None:
+        if not cost_basis or cost_basis <= 0 or not price or price <= 0:
+            return None
+        return float(market_fees.net_unit(price, sales_tax, broker_fee) - cost_basis)
 
     def _calc_isk_per_day(
         self,
@@ -1029,12 +909,8 @@ class PricingSuggestionService:
         quantity: int,
         est_days: float | None,
     ) -> float | None:
-        if not cost_basis or cost_basis <= 0 or not quantity or quantity <= 0:
-            return None
-        if not est_days or est_days <= 0:
-            return None
-        profit_per_unit = price * (1.0 - sales_tax - broker_fee) - cost_basis
-        return float(profit_per_unit * quantity / est_days)
+        net = market_fees.net_unit(price, sales_tax, broker_fee)
+        return market_fees.isk_per_day(net, cost_basis, quantity, est_days)
 
     # ── Velocity ──────────────────────────────────────────────────────────────
 
@@ -1095,7 +971,9 @@ class PricingSuggestionService:
         quantity: int,
         avg_daily_vol: float,
         fill_rate: dict[str, Any] | None = None,
+        broker_at: Any = None,
     ) -> dict[str, Any]:
+        """broker_at(price): the broker fee fraction at that price; default broker_fee."""
         floor = min_target_price or break_even_price or target_price
 
         if orderbook_levels:
@@ -1135,11 +1013,12 @@ class PricingSuggestionService:
                 orderbook_levels=orderbook_levels, avg_daily_volume=avg_daily_vol,
                 fill_rate=fill_rate,
             )
+            broker = broker_at(price) if broker_at else broker_fee
             isk_d = self._calc_isk_per_day(
                 price=price, cost_basis=cost_basis, sales_tax=sales_tax,
-                broker_fee=broker_fee, quantity=quantity, est_days=est_d,
+                broker_fee=broker, quantity=quantity, est_days=est_d,
             )
-            margin = self._calc_net_margin(price=price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker_fee)
+            margin = self._calc_net_margin(price=price, cost_basis=cost_basis, sales_tax=sales_tax, broker_fee=broker)
             return {"estimated_sell_days": est_d, "isk_per_day": isk_d, "net_margin_pct": margin}
 
         return {
@@ -1256,7 +1135,7 @@ class PricingSuggestionService:
         if breakdown.get("floored_to_break_even"):
             reasoning += " (Price raised to break-even — weighted average did not cover fees.)"
         if breakdown.get("floored_to_target_margin"):
-            m = breakdown.get("min_target_margin_pct", 8)
+            m = breakdown["min_target_margin_pct"]
             reasoning += f" (Price raised to meet {m}% target margin.)"
         if breakdown.get("gap_positioned"):
             gap = breakdown.get("gap_price", 0)

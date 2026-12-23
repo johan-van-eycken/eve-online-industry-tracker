@@ -10,8 +10,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from eve_online_industry_tracker.application.market_pricing.order_values import readable_int, readable_number
 from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA, AdminSettingInvalid
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS
+from eve_online_industry_tracker.application.market_analysis.market_history_service import MarketHistoryService
 from eve_online_industry_tracker.infrastructure.models import MarketHistoryModel
 from eve_online_industry_tracker.infrastructure.session_provider import StateSessionProvider
+from eve_online_industry_tracker.domain.eve_constants import JITA, MARKET_HUBS
 
 #: How far back the VWAP looks for a thin market's last trades.
 # Without a trade in this many days there is no recent price (vwap_5d None): the planner does not build.
@@ -21,11 +23,6 @@ _LAST_TRADES_MAX_AGE_DAYS = 30
 #: the others are still refreshed.
 _DATA_ERRORS: tuple[type[Exception], ...] = (ValueError,)   # a TypeError is a bug: it propagates
 
-HUB_REGION: dict[str, int] = {
-    "jita": 10000002,
-}
-
-
 class MarketDepthCollector:
     def __init__(self, *, state: Any, admin_settings: Any = None):
         self._state = state
@@ -34,15 +31,15 @@ class MarketDepthCollector:
 
     def _get_hub_and_region(self) -> tuple[str, int]:
         """(daily_planner/planner_market_hub, its region). The setting is a
-        strict select of the HUB_REGION hubs: a stored invalid value raises
+        strict select of the MARKET_HUBS hubs: a stored invalid value raises
         AdminSettingInvalid naming it, so the cycle fails loudly (logged and
         kept as the job's last_error) instead of collecting Jita silently.
         Jita without a settings store."""
-        hub = "jita" if self._admin is None else self._admin.get("daily_planner", "planner_market_hub")
-        if hub not in HUB_REGION:
+        hub = JITA if self._admin is None else self._admin.get("daily_planner", "planner_market_hub")
+        if hub not in MARKET_HUBS:
             raise ValueError(f"daily_planner/planner_market_hub={hub!r} is not a hub with a known region "
-                             f"({', '.join(sorted(HUB_REGION))})")
-        return hub, HUB_REGION[hub]
+                             f"({', '.join(sorted(MARKET_HUBS))})")
+        return hub, MARKET_HUBS[hub]["region_id"]
 
     def _get_outlier_sigma(self) -> float:
         if self._admin:
@@ -134,31 +131,12 @@ class MarketDepthCollector:
 
     def _compute_vwap_5d(self, type_id: int, region_id: int, days: int | None = None) -> float | None:
         """The VWAP over the last planner_vwap_days trading days (5 by
-        default; the cache column keeps its vwap_5d name) from
-        MarketHistoryModel, within the last 30 days: a thin market's last
-        trades, not an asking price, price it. None without a trade in
-        those 30 days."""
+        default; the cache column keeps its vwap_5d name) within the last 30
+        days, None without a trade in them."""
         days = self._vwap_days() if days is None else int(days)   # run() reads it once per cycle
-        app_session = self._sessions.app_session()
-        try:
-            cutoff = (datetime.utcnow() - timedelta(days=_LAST_TRADES_MAX_AGE_DAYS)).date().isoformat()
-            rows = app_session.query(MarketHistoryModel).filter(
-                MarketHistoryModel.type_id == type_id,
-                MarketHistoryModel.region_id == region_id,
-                MarketHistoryModel.date >= cutoff,
-            ).order_by(MarketHistoryModel.date.desc()).limit(days).all()
-
-            # Only include rows where both close price and volume are present
-            valid_rows = [r for r in rows if r.volume and r.close]
-            total_vol = sum(r.volume for r in valid_rows)
-            if total_vol <= 0:
-                return None
-            return sum(r.close * r.volume for r in valid_rows) / total_vol
-        finally:
-            try:
-                app_session.close()
-            except SQLAlchemyError:
-                pass
+        return MarketHistoryService(state=self._state, sessions=self._sessions).recent_trade_prices(
+            [type_id], region_id=region_id, trading_days=days, max_age_days=_LAST_TRADES_MAX_AGE_DAYS,
+        ).get(type_id)
 
     def _get_avg_30d_stats(self, type_id: int, region_id: int) -> tuple[float | None, float | None]:
         """Returns (avg_30d, std_30d) for outlier filtering."""
@@ -332,6 +310,14 @@ class MarketDepthCollector:
             logging.warning("MarketDepthCollector: type_id=%s could not be marked stale (%s): %s",
                             type_id, reason, exc)
 
+    @staticmethod
+    def _spot_at_station(orders: list[dict], own_ids: set[int], station_id: int) -> float | None:
+        """The lowest competitor ask at the hub station: our own asking price is
+        no market price, and an ask at another station of the region is not sold at the hub."""
+        prices = [o["price"] for o in orders
+                  if o.get("order_id") not in own_ids and o.get("location_id") == station_id]
+        return min(prices) if prices else None
+
     def _process_type(
         self, *, type_id: int, orders: list[dict], hub: str, region_id: int, sigma: float, vwap_days: int,
         corp_ids: set[int], character_ids: set[int],
@@ -343,7 +329,8 @@ class MarketDepthCollector:
             units = readable_int(order.get("volume_remain")) if isinstance(order, dict) else None
             if price is None or price <= 0 or units is None:
                 continue
-            readable.append({"price": price, "volume_remain": units, "order_id": order.get("order_id")})
+            readable.append({"price": price, "volume_remain": units, "order_id": order.get("order_id"),
+                             "location_id": order.get("location_id")})
         if len(readable) < len(orders):
             logging.warning("MarketDepthCollector: type_id=%s skipped %d of %d sell order(s) with an unreadable "
                             "price or volume", type_id, len(orders) - len(readable), len(orders))
@@ -375,10 +362,8 @@ class MarketDepthCollector:
         own_units = sum(int(getattr(r, "volume_remain", 0) or 0) for r in own_orders)
         competitor_units = max(0, total_units - own_units)
 
-        # Spot price = the lowest competitor price: our own asking price is no market price
         own_ids = {int(r.order_id) for r in own_orders if getattr(r, "order_id", None) is not None}
-        competitor_prices = [o["price"] for o in orders if o.get("order_id") not in own_ids]
-        spot_sell_price: float | None = min(competitor_prices) if competitor_prices else None
+        spot_sell_price = self._spot_at_station(orders, own_ids, MARKET_HUBS[hub]["station_id"])
 
         # VWAP
         # None without a recent trade: an asking price is no trade price

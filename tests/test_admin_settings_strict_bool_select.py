@@ -47,11 +47,11 @@ def test_no_bool_or_select_is_startup_critical():
 
 
 def test_the_market_hub_is_a_strict_select_of_the_collector_hubs():
-    from eve_online_industry_tracker.application.market_intelligence.market_depth_collector import HUB_REGION
+    from eve_online_industry_tracker.application.market_intelligence.market_depth_collector import MARKET_HUBS
 
     spec = ADMIN_SETTINGS_SCHEMA[HUB[0]]["settings"][HUB[1]]
     assert spec["type"] == "select" and spec["strict"] and spec["default"] == "jita"
-    assert [opt["value"] for opt in spec["options"]] == sorted(HUB_REGION)
+    assert [opt["value"] for opt in spec["options"]] == sorted(MARKET_HUBS)
 
 
 # --- saving ------------------------------------------------------------------------------

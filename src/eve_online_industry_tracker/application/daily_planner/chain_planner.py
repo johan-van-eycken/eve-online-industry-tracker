@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
-from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr, utc_now as _now
+from eve_online_industry_tracker.application.daily_planner.values import attr as _get_attr
 from eve_online_industry_tracker.application.daily_planner import research_first
 from eve_online_industry_tracker.application.daily_planner.admin_setting import admin_setting, planner_setting as _adm
 from eve_online_industry_tracker.application.daily_planner.blueprint_ledger import (
@@ -24,7 +24,7 @@ from eve_online_industry_tracker.application.daily_planner.blueprint_ledger impo
     owner_character_id,
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
-from eve_online_industry_tracker.application.daily_planner import facility_bonus
+from eve_online_industry_tracker.application.daily_planner import component_stock, facility_bonus
 from eve_online_industry_tracker.application.daily_planner.item_decision_engine import slot_day_profit
 from eve_online_industry_tracker.application.daily_planner.models import (
     AssignedAction,
@@ -144,6 +144,7 @@ class ChainPlanner:
         phase1_data must contain:
           - corp_assets: list of corp asset objects
           - market_depth_cache: dict[int, MarketDepthCacheModel]
+          - material_books: dict[int, SellBook] (build vs buy walks them)
           - industry_jobs: list of active industry jobs
           - bpo_assets_by_type_id: dict[int, list] — owned BPO assets keyed by blueprint type_id
           - bpc_assets_by_type_id: dict[int, list] — owned BPC assets keyed by blueprint type_id
@@ -168,11 +169,10 @@ class ChainPlanner:
         bpo_assets_by_type_id: dict[int, list] = phase1_data.get("bpo_assets_by_type_id", {})
         bpc_assets_by_type_id: dict[int, list] = phase1_data.get("bpc_assets_by_type_id", {})
         blueprint_data: dict[int, dict] = phase1_data.get("blueprint_data", {})
-        # Phase 1's merged price map (market depth, plus hub prices for the
-        # materials depth does not hold), the same source as the shopping list.
-        market_depth_cache: dict[int, Any] = phase1_data.get(
-            "price_map", phase1_data.get("market_depth_cache", {}),
-        )
+        # The raw depth rows: the BPO analysis reads a blueprint's spot price there.
+        market_depth_cache: dict[int, Any] = phase1_data.get("market_depth_cache", {})
+        # Phase 1's Jita 4-4 sell books: build vs buy walks them (book_cost), as the shopping list.
+        material_books: dict[int, Any] = phase1_data.get("material_books", {})
         invention_success_rates: dict[int, float] = phase1_data.get("invention_success_rates", {})
         # Research first: the owned-BPC variants dedupe_by_type_id dropped,
         # and the raw market depth their profit is scored on.
@@ -317,7 +317,7 @@ class ChainPlanner:
                 self._apply_research_first(
                     decision, bp_type_id, bpo_plan, ctx["variants"],
                     raw_market_depth.get(int(decision.type_id)),
-                    bp_data=ctx["bp_data"], market_depth_cache=market_depth_cache, taken=taken,
+                    bp_data=ctx["bp_data"], material_books=material_books, taken=taken,
                 )
                 self._claim_t1_build(ledger, decision, bpo_plan, keys, label)
                 return
@@ -572,12 +572,15 @@ class ChainPlanner:
         requests_by_parent: list[tuple[int, list[dict[str, Any]]]] = []
         fallback_requests: dict[int, list[dict[str, Any]]] = {}
         # A sub job goes to whichever pilot has a slot, so
-        # only corp BPOs sub-build; a component with only a pilot's BPO is
-        # bought (never under-bought).
-        corp_bpo_assets_by_type_id = {
-            t: corp for t, assets in free_bpo_assets_by_type_id.items()
+        # only corp BPOs (else corp BPCs) sub-build; a component with only a
+        # pilot's blueprint is bought (never under-bought).
+        corp_bpo_assets_by_type_id, corp_bpc_assets_by_type_id = ({
+            t: corp for t, assets in free.items()
             if (corp := [a for a in assets if owner_character_id(a) is None])
-        }
+        } for free in (free_bpo_assets_by_type_id, free_bpc_assets_by_type_id))
+
+        # Every owned blueprint type, busy ones too: tells "in a job" from "none owned".
+        owned_types = {t for d in (bpo_assets_by_type_id, bpc_assets_by_type_id) for t, a in d.items() if a}
 
         def _phase_d(decision: ItemDecision) -> None:
             # Which of this batch's materials the corp could build itself.
@@ -590,10 +593,11 @@ class ChainPlanner:
             requests = self._collect_sub_manufacture_requests(
                 decision=decision,
                 bpo_assets_by_type_id=corp_bpo_assets_by_type_id,
+                bpc_assets_by_type_id=corp_bpc_assets_by_type_id,
                 product_to_blueprint=product_to_blueprint,
                 ledger=ledger, top_level_build_types=top_level_build_types,
                 stock=phase1_data.get("corp_material_stock") or {},
-                need_sink=primary_need,
+                need_sink=primary_need, owned_blueprint_type_ids=owned_types,
             )
             requests_by_parent.append((int(decision.type_id), requests))
             kept_row = self._research_first_fallback_row(decision.overview_row)
@@ -601,10 +605,11 @@ class ChainPlanner:
                 fallback_requests[int(decision.type_id)] = self._collect_sub_manufacture_requests(
                     decision=decision, row=kept_row,
                     bpo_assets_by_type_id=corp_bpo_assets_by_type_id,
+                    bpc_assets_by_type_id=corp_bpc_assets_by_type_id,
                     product_to_blueprint=product_to_blueprint,
                     ledger=ledger, top_level_build_types=top_level_build_types,
                     stock=phase1_data.get("corp_material_stock") or {},
-                    need_sink=fallback_need,
+                    need_sink=fallback_need, owned_blueprint_type_ids=owned_types,
                 )
             for type_id in {*primary_need, *fallback_need}:
                 bought_need[type_id] = bought_need.get(type_id, 0) + max(
@@ -665,7 +670,23 @@ class ChainPlanner:
                 request["parent_wait_cost"] = sum(wait.get(int(p), 0.0) for p in request["requested_by_type_ids"])
             today_need.clear()
             today_need.update({t: int(r["quantity"]) for t, r in merged.items()})
-            subs = self._resolve_sub_requests(merged, market_depth_cache, phase1_data, buy_reasons=buy_reasons)
+            # The phase D BPC lists are frozen: the last sizing's BPC claims go
+            # back (also a dropped parent's), and a BPC someone else claimed
+            # since (_replan_t2) is left out.
+            for type_id in {int(r["type_id"]) for _, rs in requests_by_parent for r in rs if "bpcs" in r} | {
+                int(r["type_id"]) for rs in fallback_requests.values() for r in rs if "bpcs" in r
+            }:
+                for key, label in ledger.claims_of(type_id):
+                    # An ahead or stock job's BPC stays booked: that job is planned.
+                    if (ledger.type_of(key) or ("",))[0] == "bpc" and not label.startswith(_EARLY_SUB_CLAIM):
+                        ledger.release(key, type_id)
+            merged = {t: _without_claimed_bpcs(r, ledger) for t, r in merged.items()}
+            subs = self._resolve_sub_requests(merged, material_books, phase1_data, buy_reasons=buy_reasons)
+            for sub in subs:
+                for job in sub.overview_row["sub_job_batches"]:
+                    if job.get("blueprint_item_id") is not None:
+                        key = ledger.bpc_key(int(sub.overview_row["blueprint_type_id"]), job["blueprint_item_id"])
+                        ledger.claim(key, sub.type_id, f"sub-build of {sub.type_name} ({sub.type_id})")
             # A component bought for an unknown fee
             # says why on every parent that requested it, each in its own words.
             parents = {int(d.type_id): d for d in build_decisions}
@@ -692,10 +713,10 @@ class ChainPlanner:
             merged = self._merge_sub_requests([
                 (parent, requests) for parent, requests in requests_by_parent if parent in built and requests
             ])
-            merged = {t: r for t, r in merged.items() if t not in busy}
+            merged = {t: _without_claimed_bpcs(r, ledger) for t, r in merged.items() if t not in busy}
             stock = phase1_data.get("corp_material_stock") or {}
             left = {t: max(0, int(stock.get(t, 0)) - today_need.get(t, 0)) for t in merged}
-            subs = self._resolve_sub_requests(merged, market_depth_cache, {**phase1_data, "corp_material_stock": left})
+            subs = self._resolve_sub_requests(merged, material_books, {**phase1_data, "corp_material_stock": left})
             for sub in subs:
                 parents = ", ".join(sorted({
                     d.type_name for d in build_decisions if int(d.type_id) in sub.overview_row["requested_by_type_ids"]
@@ -703,6 +724,48 @@ class ChainPlanner:
                 sub.decision_reason = f"Sub-manufacture ahead: components for the next batch of {parents}"
                 sub.overview_row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
             return subs
+
+        def _stock(regular_type_ids: set[int], taken: dict[int, int], busy: set[int]) -> list[ItemDecision]:
+            # One batch of each regular product's components in corp stock,
+            # net of the stock today's jobs take and the corp jobs running. No
+            # wait cost: no parent waits on it. Its buy reasons are discarded.
+            rows = {int(r.get("type_id") or 0): r for r in phase1_data.get("overview_rows") or [] if isinstance(r, dict)}
+            per_parent = []
+            for type_id in sorted(regular_type_ids):
+                row = rows.get(int(type_id))
+                if row is None:
+                    logger.info("ChainPlanner: regular product type_id=%s has no overview row; no component stock",
+                                type_id)
+                    continue
+                stand_in = SimpleNamespace(type_id=int(type_id), type_name=row.get("type_name"),
+                                           pipeline_stage="manufacturing", overview_row={})
+                per_parent.append((int(type_id), self._collect_sub_manufacture_requests(
+                    decision=stand_in, row={k: v for k, v in row.items() if k != "research_first"},
+                    bpo_assets_by_type_id=corp_bpo_assets_by_type_id,
+                    bpc_assets_by_type_id=corp_bpc_assets_by_type_id,
+                    product_to_blueprint=product_to_blueprint,
+                    ledger=ledger, top_level_build_types=top_level_build_types,
+                    owned_blueprint_type_ids=owned_types,
+                )))
+            merged = {t: r for t, r in self._merge_sub_requests(per_parent).items() if int(t) not in busy}
+            stock = phase1_data.get("corp_material_stock") or {}
+            running = component_stock.running_output(industry_jobs, blueprint_data)
+            have = {t: max(0, int(stock.get(t, 0)) - int(taken.get(t, 0))) + running.get(int(t), 0) for t in merged}
+            subs = self._resolve_sub_requests(merged, material_books, {**phase1_data, "corp_material_stock": have})
+            for sub in subs:
+                row = sub.overview_row
+                names = ", ".join(sorted(str(rows[p].get("type_name")) for p in row["requested_by_type_ids"]))
+                saving = row["market_buy_cost"] - row["sub_manufacture_cost"] - row["sub_install_fee"]
+                sub.decision_reason = (f"Stock: {row['quantity_needed']} of {row['quantity_requested']} for one "
+                                       f"batch of {names}; building saves {saving / 1e6:.1f}M")
+                row["for_stock"] = True
+                row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
+            return subs
+
+        def _claim_sub_bpc(sub: ItemDecision, item_id: int) -> bool:
+            key = ledger.bpc_key(int(sub.overview_row["blueprint_type_id"]), int(item_id))
+            return key is not None and ledger.claim(key, int(sub.type_id),
+                                                    f"{_EARLY_SUB_CLAIM} {sub.type_name} ({sub.type_id})")
 
         all_decisions = _rebuild(_sub_decisions(set()))
 
@@ -795,6 +858,8 @@ class ChainPlanner:
             claim_parallel_blueprint=_claim_parallel,
             swap_to_fitting_bpc=_swap,
             plan_ahead_sub_builds=_ahead,
+            plan_stock_sub_builds=_stock,
+            claim_sub_blueprint=_claim_sub_bpc,
         )
 
     @staticmethod
@@ -901,7 +966,7 @@ class ChainPlanner:
     def _resolve_sub_requests(
         self,
         sub_requests: dict[int, dict[str, Any]],
-        market_depth_cache: dict[int, Any],
+        material_books: dict[int, Any],
         phase1_data: dict[str, Any],
         *,
         buy_reasons: dict[int, dict[int, str]] | None = None,
@@ -913,7 +978,7 @@ class ChainPlanner:
             try:
                 sub_decision = self._resolve_sub_manufacture(
                     request=request,
-                    market_depth_cache=market_depth_cache,
+                    material_books=material_books,
                     phase1_data=phase1_data,
                     buy_reasons=buy_reasons,
                 )
@@ -1499,20 +1564,6 @@ class ChainPlanner:
         claimed = [e for e in picked if ledger.claim(e[0], decision.type_id, label)]
         return sorted(claimed, key=lambda e: (-e[2], str(e[0])))
 
-    def _blueprint_for_product(
-        self,
-        product_type_id: int,
-        product_to_blueprint: dict[int, int],
-        bpo_assets_by_blueprint_type_id: dict[int, list],
-    ) -> int | None:
-        """The blueprint type_id the corp owns for this product, if any."""
-        blueprint_type_id = product_to_blueprint.get(int(product_type_id))
-        if blueprint_type_id is None:
-            return None
-        if not bpo_assets_by_blueprint_type_id.get(blueprint_type_id):
-            return None
-        return blueprint_type_id
-
     def _apply_research_first(
         self,
         decision: ItemDecision,
@@ -1522,7 +1573,7 @@ class ChainPlanner:
         market_depth: Any | None,
         *,
         bp_data: dict[str, Any] | None = None,
-        market_depth_cache: dict[int, Any] | None = None,
+        material_books: dict[int, Any] | None = None,
         taken: dict[int, str] | None = None,
     ) -> None:
         """Research first (see research_first.py): when research is scheduled
@@ -1621,7 +1672,7 @@ class ChainPlanner:
                 note = f"{cause}: built from another BPO at {build}"
             else:
                 new_row, sized_reason, bonus_wording = self._size_on_other_bpo(
-                    row, assets[other], bp_data or {}, market_depth_cache or {},
+                    row, assets[other], bp_data or {}, material_books or {},
                 )
                 if new_row is None:
                     unsized.append(f"the BPO at {build}: {sized_reason}")
@@ -1705,7 +1756,7 @@ class ChainPlanner:
         row: dict[str, Any],
         asset: Any,
         bp_data: dict[str, Any],
-        market_depth_cache: dict[int, Any],
+        material_books: dict[int, Any],
     ) -> tuple[dict[str, Any] | None, str | None, str | None]:
         """The kept row rebuilt on another owned BPO that has no producer row
         of its own: (row, None, which bonuses were
@@ -1801,7 +1852,7 @@ class ChainPlanner:
             str(t): {**(entries.get(t) or {"type_id": t, "type_name": names.get(t) or f"type_{t}"}), "quantity": q}
             for t, q in batch.items()
         }
-        cost = self._price_materials(batch, market_depth_cache)
+        cost = self._price_materials(batch, material_books)
         kept_material = orow.get_material_cost_total(row)
         kept_total = orow.get_total_cost(row)
         other_fees = kept_total - kept_material if kept_total is not None and kept_material is not None else None
@@ -1839,14 +1890,16 @@ class ChainPlanner:
         decision: ItemDecision,
         bpo_assets_by_type_id: dict[int, list],
         product_to_blueprint: dict[int, int],
+        bpc_assets_by_type_id: dict[int, list] | None = None,
         row: dict[str, Any] | None = None,
         ledger: BlueprintLedger | None = None,
         top_level_build_types: set[int] | frozenset[int] = frozenset(),
         stock: dict[int, int] | None = None,
         need_sink: dict[int, int] | None = None,
+        owned_blueprint_type_ids: set[int] | frozenset[int] = frozenset(),
     ) -> list[dict[str, Any]]:
-        """This batch's materials that the corp owns a BPO for, with the
-        quantity the batch actually consumes. `row` is the parent row to
+        """This batch's materials that the corp owns a free BPO (else free
+        BPCs) for, with the quantity the batch actually consumes. `row` is the parent row to
         size from (default: the decision's).
 
         The plan's ledger: a component is requested only when a
@@ -1854,7 +1907,9 @@ class ChainPlanner:
         today), and never when the component is a top-level build row
         itself (one ItemDecision per type_id). Otherwise the parent buys
         its full need and its persisted reason says why. A request carries
-        the unclaimed BPOs: as many of its jobs run in parallel.
+        the unclaimed BPOs: as many of its jobs run in parallel. Without one
+        it carries the unclaimed corp BPCs of known ME instead (`bpcs`:
+        (ledger key, item_id, runs, ME), smallest runs first), one job each.
 
         The "component bought" reason is kept on the row
         (`component_buy_reasons`, {type_id: reason}) and only when corp
@@ -1911,29 +1966,57 @@ class ChainPlanner:
         profile = manufacturing_job.get("industry_profile")
         requests: list[dict[str, Any]] = []
         for mat_type_id, quantity in batch_materials.items():
-            # mat_type_id is a product; BPO ownership is keyed by blueprint.
-            mat_blueprint_type_id = self._blueprint_for_product(
-                mat_type_id, product_to_blueprint, bpo_assets_by_type_id
-            )
+            # mat_type_id is a product; blueprint ownership is keyed by blueprint.
+            mat_blueprint_type_id = product_to_blueprint.get(int(mat_type_id))
             if mat_blueprint_type_id is None:
-                continue  # no BPO for this material → buy from market
+                continue  # not manufacturable → buy from market
             name = str(names.get(mat_type_id) or f"type_{mat_type_id}")
             if ledger is not None:
                 unclaimed = [
                     a for k, a in ledger.free_bpos(mat_blueprint_type_id) if ledger.owner_of(k) is None
                 ]
+                corp_bpcs = [] if unclaimed else [
+                    (k, a) for kind, k, a in ledger.free_blueprints(mat_blueprint_type_id)
+                    if kind == "bpc" and ledger.owner_of(k) is None
+                ]
             else:
-                unclaimed = list(bpo_assets_by_type_id[mat_blueprint_type_id])
+                unclaimed = list(bpo_assets_by_type_id.get(mat_blueprint_type_id) or [])
+                corp_bpcs = [] if unclaimed else [
+                    (research_first.item_id(a), a) for a in (bpc_assets_by_type_id or {}).get(mat_blueprint_type_id) or []
+                ]
+            # A sub job names its BPC, so an unnamed one, one without runs or
+            # of unknown ME is not used.
+            bpcs = sorted((
+                (k, item, _blueprint_runs(a), me) for k, a in corp_bpcs
+                if (item := research_first.item_id(a)) is not None and _blueprint_runs(a) > 0
+                and (me := _blueprint_efficiency(a, "material")) is not None
+            ), key=lambda b: (b[2], str(b[0])))
             # Whether the plan buys it is judged on the need pooled across
             # every parent: plan_chain drops the reasons
             # of the components the pooled corp stock covers.
             reasons = decision.overview_row.setdefault("component_buy_reasons", {})
-            if not unclaimed or int(mat_type_id) in top_level_build_types:
+            if not (unclaimed or bpcs) or int(mat_type_id) in top_level_build_types:
                 if need_sink is not None:
                     need_sink[int(mat_type_id)] = need_sink.get(int(mat_type_id), 0) + int(quantity)
-            if not unclaimed:
-                holders = _holders(ledger.bpo_claim_labels(mat_blueprint_type_id) if ledger else [])
-                reasons.setdefault(int(mat_type_id), f"component {name} bought: its BPO is used by {holders} today")
+            if not (unclaimed or bpcs):
+                if bpo_assets_by_type_id.get(mat_blueprint_type_id):
+                    holders = _holders(ledger.bpo_claim_labels(mat_blueprint_type_id) if ledger else [])
+                    why = f"its BPO is used by {holders} today"
+                elif corp_bpcs:
+                    why = "the ME of its BPCs is unknown"
+                elif (bpc_assets_by_type_id or {}).get(mat_blueprint_type_id):
+                    holders = _holders(ledger.bpc_claim_labels(mat_blueprint_type_id) if ledger else [])
+                    why = f"its BPCs are used by {holders} today"
+                elif pilot_owner := next((
+                    o for _kind, k, _a in (ledger.free_blueprints(mat_blueprint_type_id) if ledger else [])
+                    if (o := ledger.owner_of(k)) is not None
+                ), None):
+                    why = f"only character {pilot_owner}'s blueprint; its output would not reach corp stock"
+                elif mat_blueprint_type_id in owned_blueprint_type_ids:
+                    why = "its blueprints are in running industry jobs"
+                else:
+                    why = "no blueprint owned"
+                reasons.setdefault(int(mat_type_id), f"component {name} bought: {why}")
                 continue
             if int(mat_type_id) in top_level_build_types:
                 reasons.setdefault(
@@ -1949,6 +2032,7 @@ class ChainPlanner:
                 "blueprint_me": _lowest_known_me(unclaimed),
                 # Its jobs run in parallel on at most this many BPOs.
                 "bpo_count": len(unclaimed),
+                **({} if unclaimed else {"bpcs": bpcs}),
                 "quantity": quantity,
                 # The component's fee per run as the parent's producer row
                 # priced it: used when the component has no
@@ -1966,7 +2050,7 @@ class ChainPlanner:
         self,
         *,
         request: dict[str, Any],
-        market_depth_cache: dict[int, Any],
+        material_books: dict[int, Any],
         phase1_data: dict[str, Any],
         buy_reasons: dict[int, dict[int, str]] | None = None,
     ) -> ItemDecision | None:
@@ -1991,29 +2075,55 @@ class ChainPlanner:
             )
             return None
 
-        me = request.get("blueprint_me")
-        if me is None:
-            logger.warning(
-                "ChainPlanner: owned BPO %s for type_id=%s has unknown ME; buying the "
-                "component instead of sub-manufacturing it",
-                mat_blueprint_type_id, mat_type_id,
-            )
-            return None
-
-        batch = self._sub_batch(
-            product_type_id=mat_type_id, blueprint_type_id=mat_blueprint_type_id,
-            qty_to_build=qty_to_build, me=int(me), phase1_data=phase1_data,
-            facility_reductions=(
-                float(request.get("structure_material_reduction") or 0.0),
-                float(request.get("rig_material_reduction") or 0.0),
-            ),
+        facility_reductions = (
+            float(request.get("structure_material_reduction") or 0.0),
+            float(request.get("rig_material_reduction") or 0.0),
         )
-        if batch is None:
-            return None
-        runs, batch_materials, material_reduction, jobs = batch
+        on_bpcs = "bpcs" in request
+        qty_needed = qty_to_build
+        if on_bpcs:
+            # One job per BPC, smallest first, each within the BPC's runs.
+            runs, batch_materials, material_reduction, jobs = 0, {}, 1.0, []
+            for _key, item_id, bpc_runs, bpc_me in request["bpcs"]:
+                left = qty_needed - sum(j["quantity"] for j in jobs)
+                if left <= 0:
+                    break
+                part = self._sub_batch(
+                    product_type_id=mat_type_id, blueprint_type_id=mat_blueprint_type_id,
+                    qty_to_build=left, me=int(bpc_me), phase1_data=phase1_data,
+                    facility_reductions=facility_reductions, max_runs=int(bpc_runs),
+                )
+                if part is None:
+                    return None
+                runs += part[0]
+                for t, q in part[1].items():
+                    batch_materials[t] = batch_materials.get(t, 0) + q
+                material_reduction = min(material_reduction, part[2])
+                jobs += [{**job, "blueprint_item_id": item_id} for job in part[3]]
+            if not jobs:
+                return None
+            qty_to_build = sum(j["quantity"] for j in jobs)
+        else:
+            me = request.get("blueprint_me")
+            if me is None:
+                logger.warning(
+                    "ChainPlanner: owned BPO %s for type_id=%s has unknown ME; buying the "
+                    "component instead of sub-manufacturing it",
+                    mat_blueprint_type_id, mat_type_id,
+                )
+                return None
 
-        sub_cost = self._price_materials(batch_materials, market_depth_cache)
-        market_cost = self._estimate_market_cost(mat_type_id, qty_to_build, market_depth_cache)
+            batch = self._sub_batch(
+                product_type_id=mat_type_id, blueprint_type_id=mat_blueprint_type_id,
+                qty_to_build=qty_to_build, me=int(me), phase1_data=phase1_data,
+                facility_reductions=facility_reductions,
+            )
+            if batch is None:
+                return None
+            runs, batch_materials, material_reduction, jobs = batch
+
+        sub_cost = self._price_materials(batch_materials, material_books)
+        market_cost = self._estimate_market_cost(mat_type_id, qty_to_build, material_books)
         if sub_cost is None or market_cost is None:
             return None  # Can't compare -> default to buy
         # The install fee per run: the component's own overview row, else the
@@ -2068,13 +2178,19 @@ class ChainPlanner:
         job_batches = [
             {
                 **job,
-                "cost": self._price_materials(job["materials"], market_depth_cache),
+                "cost": self._price_materials(job["materials"], material_books),
                 "fee": fee_per_run * job["runs"] if fee_per_run is not None else None,
                 "fee_unknown_reason": fee_unknown_reason,
-                "after_job": index - bpos + 1 if index >= bpos else None,
+                # A BPC job runs on its own BPC today.
+                "after_job": index - bpos + 1 if index >= bpos and not on_bpcs else None,
             }
             for index, job in enumerate(jobs)
         ]
+        if qty_to_build < qty_needed and buy_reasons is not None:
+            buy_reasons[mat_type_id] = {
+                int(p): f"component {request['type_name']} partly bought: BPC runs cover {qty_to_build} of {qty_needed}"
+                for p in request["requested_by_type_ids"]
+            }
 
         mat_name = request["type_name"]
         return ItemDecision(
@@ -2166,6 +2282,7 @@ class ChainPlanner:
         me: int,
         phase1_data: dict[str, Any],
         facility_reductions: tuple[float, ...] = (),
+        max_runs: int | None = None,
     ) -> tuple[int, dict[int, int], float, list[dict[str, Any]]] | None:
         """(runs, {material type_id: units for all the sub jobs}, combined
         material reduction, jobs) at the owned BPO's ME in the parent's
@@ -2191,7 +2308,9 @@ class ChainPlanner:
         facility_bonus.sub_job_facility_reductions). A group-specific rig
         whose coverage is unknown contributes 0, so the result is then an
         upper bound, never an under-buy. Implant material bonuses are not
-        applied.
+        applied. `max_runs` (a BPC's runs) makes it one job of at most
+        min(max_runs, the job limit) runs, covering min(qty_to_build, its
+        runs x output per run).
         None (with a WARNING) when the blueprint cannot say how to build the
         component.
         """
@@ -2242,8 +2361,8 @@ class ChainPlanner:
             )
             return None
 
-        max_runs = _max_runs_per_job(bp_data)
-        if max_runs is None:
+        job_limit = _max_runs_per_job(bp_data)
+        if job_limit is None:
             logger.warning(
                 "ChainPlanner: blueprint %s has no usable max runs per job "
                 "(max_production_limit=%r), so the job split and its rounding are "
@@ -2253,8 +2372,12 @@ class ChainPlanner:
             return None
 
         runs = math.ceil(qty_to_build / output_per_run)
-        full_jobs, remainder = divmod(runs, max_runs)
-        job_runs = [max_runs] * full_jobs + ([remainder] if remainder else [])
+        if max_runs is not None:
+            # One job per BPC: its runs past the job limit wait for a later plan.
+            runs = min(runs, int(max_runs), job_limit)
+            qty_to_build = min(qty_to_build, runs * output_per_run)
+        full_jobs, remainder = divmod(runs, job_limit)
+        job_runs = [job_limit] * full_jobs + ([remainder] if remainder else [])
         jobs: list[dict[str, Any]] = []
         units_left = qty_to_build
         for runs_in_job in job_runs:
@@ -2265,6 +2388,8 @@ class ChainPlanner:
                 "runs": runs_in_job,
                 "output": output,
                 "quantity": quantity,
+                "base_materials": base_materials,
+                "material_reduction": material_reduction,
                 "materials": {
                     mat_type_id: reduced_batch_quantity(base_qty, runs_in_job, material_reduction)
                     for mat_type_id, base_qty in base_materials.items()
@@ -2277,12 +2402,12 @@ class ChainPlanner:
         return runs, batch, material_reduction, jobs
 
     def _price_materials(
-        self, materials: dict[int, int], market_depth_cache: dict[int, Any]
+        self, materials: dict[int, int], material_books: dict[int, Any]
     ) -> float | None:
         """Market cost of a material list, or None when any line has no price."""
         total = 0.0
         for mat_type_id, quantity in materials.items():
-            cost = self._estimate_market_cost(mat_type_id, quantity, market_depth_cache)
+            cost = self._estimate_market_cost(mat_type_id, quantity, material_books)
             if cost is None:
                 logger.info(
                     "ChainPlanner: no market price for sub-job input type_id=%s; "
@@ -2296,20 +2421,13 @@ class ChainPlanner:
         self,
         type_id: int,
         quantity: int,
-        market_depth_cache: dict[int, Any],
+        material_books: dict[int, Any],
     ) -> float | None:
-        """Estimate market buy cost using vwap_5d (fallback: spot_sell_price)."""
-        entry = market_depth_cache.get(type_id)
-        if entry is None:
-            return None
+        """The buy cost of `quantity`: the walk of its untouched Jita 4-4 sell book (book_cost)."""
+        # Imported here: shopping_list_builder imports this module.
+        from eve_online_industry_tracker.application.daily_planner.shopping_list_builder import book_cost
 
-        vwap = _get_attr(entry, "vwap_5d")
-        spot = _get_attr(entry, "spot_sell_price")
-        # 0 or negative is no price, never a free material.
-        price = next((float(p) for p in (vwap, spot) if p is not None and float(p) > 0), None)
-        if price is None:
-            return None
-        return price * quantity
+        return book_cost(material_books, type_id, quantity)
 
     def _analyze_bpo_investment(
         self,
@@ -2344,7 +2462,7 @@ class ChainPlanner:
         bpo_market_price: float | None = None
         if bpo_cache_entry is not None:
             spot = _get_attr(bpo_cache_entry, "spot_sell_price")
-            # 0 or negative is no price (as service._has_depth_price), never a free BPO.
+            # 0 or negative is no price, never a free BPO.
             bpo_market_price = float(spot) if spot is not None and float(spot) > 0 else None
         if bpo_market_price is None:
             self._skip_bpo_analysis(decision, f"no BPO market price for bp_type_id={bp_type_id}")
@@ -2835,6 +2953,17 @@ def _material_unit_prices(manufacturing_job: dict[str, Any]) -> dict[int, float]
             except (TypeError, ValueError):
                 continue
     return prices
+
+
+#: The ledger label prefix of a BPC an ahead or stock sub job uses.
+_EARLY_SUB_CLAIM = "built ahead or for stock:"
+
+
+def _without_claimed_bpcs(request: dict[str, Any], ledger: BlueprintLedger) -> dict[str, Any]:
+    """The request without the BPCs someone holds in the ledger."""
+    if "bpcs" not in request:
+        return request
+    return {**request, "bpcs": [b for b in request["bpcs"] if ledger.claim_of(b[0]) is None]}
 
 
 def _lowest_known_me(bpo_assets: list[Any]) -> int | None:

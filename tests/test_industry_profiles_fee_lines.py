@@ -43,8 +43,8 @@ def test_the_rates_fall_back_to_the_defaults_without_admin_settings(monkeypatch)
     values, failed_caption = page._admin_industry_values()
     # One SCC default (the producer's), and the page says
     # the rates shown are the defaults because the read failed.
-    assert page._npc_admin_defaults(values) == (page._NPC_STATION_FACILITY_TAX, page.DEFAULT_SCC_SURCHARGE)
-    assert page._job_scc_rates(values) == (page.DEFAULT_SCC_SURCHARGE, page.DEFAULT_RESEARCH_SCC_SURCHARGE)
+    assert page._npc_admin_defaults(values) == (page._NPC_STATION_FACILITY_TAX, page._SCC_SURCHARGE)
+    assert page._job_scc_rates(values) == (page._SCC_SURCHARGE, page._RESEARCH_SCC_SURCHARGE)
     assert failed_caption is not None and "default" in failed_caption
     assert not hasattr(page, "_NPC_STATION_SCC_SURCHARGE")
 
@@ -81,6 +81,6 @@ def test_an_invalid_stored_rate_is_not_shown_as_the_stored_setting(monkeypatch):
                                                    "startup_critical": False}}}}}
     monkeypatch.setattr(page, "api_get", lambda path, *a, **k: payload)
     values, caption = page._admin_industry_values()
-    assert page._job_scc_rates(values) == (page.DEFAULT_SCC_SURCHARGE, 0.02)
+    assert page._job_scc_rates(values) == (page._SCC_SURCHARGE, 0.02)
     assert page._npc_admin_defaults(values)[0] == 0.003
     assert caption is not None and "industry/scc_surcharge" in caption and "0.9" in caption and "default" in caption

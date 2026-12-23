@@ -29,7 +29,7 @@ TYPE = 34
 
 def _book(*units, price=5.0):
     return SimpleNamespace(get_sell_order_book=lambda type_ids, region_id=None: {
-        TYPE: [{"price": price, "volume_remain": u} for u in units]})
+        TYPE: [{"price": price, "volume_remain": u, "location_id": 60003760} for u in units]})
 
 
 def _state(app_engine, *, book_units=(100,), corps=(CORP_A, CORP_B), chars=(CHAR_A, CHAR_B)):
@@ -184,7 +184,7 @@ def _own_sell_state(app_engine, *, char_corp=CORP):
         corp_manager=SimpleNamespace(_corporation_ids={CORP}),
         char_manager=SimpleNamespace(_character_list=[SimpleNamespace(character_id=CHAR, corporation_id=char_corp)]),
         esi_service=SimpleNamespace(get_sell_order_book=lambda type_ids, region_id=None: {
-            TYPE: [{"price": 5.0, "volume_remain": 100}, {"price": 5.0, "volume_remain": 50}]}),
+            TYPE: [{"price": 5.0, "volume_remain": 100, "location_id": 60003760}, {"price": 5.0, "volume_remain": 50, "location_id": 60003760}]}),
     )
 
 
@@ -269,8 +269,8 @@ def test_the_spot_price_leaves_out_our_own_sell_orders(app_engine, monkeypatch):
     _seed_orders(app_engine)   # our corp order ids 1 and 2
     state = _state(app_engine)
     state.esi_service = SimpleNamespace(get_sell_order_book=lambda type_ids, region_id=None: {TYPE: [
-        {"price": 120.0, "volume_remain": 10, "order_id": 1},    # ours
-        {"price": 150.0, "volume_remain": 5, "order_id": 777},   # a competitor
+        {"price": 120.0, "volume_remain": 10, "location_id": 60003760, "order_id": 1},    # ours
+        {"price": 150.0, "volume_remain": 5, "location_id": 60003760, "order_id": 777},   # a competitor
     ]})
     c = _collector(monkeypatch, state)
     c.run()
@@ -283,7 +283,7 @@ def test_without_trades_in_the_window_the_vwap_is_the_last_known_trades(app_engi
     _seed_history(app_engine, (12, 100.0, 1), (20, 110.0, 1), (200, 999.0, 1))
     state = _state(app_engine)
     state.esi_service = SimpleNamespace(get_sell_order_book=lambda type_ids, region_id=None: {TYPE: [
-        {"price": 150.0, "volume_remain": 5, "order_id": 777}]})
+        {"price": 150.0, "volume_remain": 5, "location_id": 60003760, "order_id": 777}]})
     c = _collector(monkeypatch, state)
     c.run()
     assert _cache_rows(app_engine)[0]["vwap_5d"] == pytest.approx(105.0)
@@ -295,7 +295,7 @@ def test_without_a_trade_in_30_days_there_is_no_recent_price(app_engine, monkeyp
     _seed_history(app_engine, (40, 10.0, 1), (108, 12.0, 1))
     state = _state(app_engine)
     state.esi_service = SimpleNamespace(get_sell_order_book=lambda type_ids, region_id=None: {TYPE: [
-        {"price": 350.0, "volume_remain": 1, "order_id": 777}]})
+        {"price": 350.0, "volume_remain": 1, "location_id": 60003760, "order_id": 777}]})
     c = _collector(monkeypatch, state)
     c.run()
     row = _cache_rows(app_engine)[0]

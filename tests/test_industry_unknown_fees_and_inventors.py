@@ -28,6 +28,7 @@ from eve_online_industry_tracker.application.industry.invention_model import (
 from eve_online_industry_tracker.application.industry.service import IndustryService
 from eve_online_industry_tracker.application.industry.shopping_list import aggregate_shopping_list
 from fakes import _fresh_once_warnings  # noqa: F401  (autouse fixture)
+from pricing_fakes import flat_books
 
 PLUS_RUN = DecryptorOption(type_id=34203, type_name="PlusRun", probability_multiplier=0.6,
                            me_modifier=-2, te_modifier=2, max_run_modifier=9)
@@ -265,7 +266,7 @@ def test_g_planner_case_a_sizes_at_the_qualifying_pilots_chance(monkeypatch):
     plan = mj["invention_bpc_plan"]
     p = 0.30 * (1 + 6 / 30 + 3 / 40)
     action = assigned_invention(row, character_id=2, skill_levels_by_id=levels[2], probability_floor=0.01,
-                                price_map={})
+                                material_books=flat_books({}))
     assert action.best_probability == pytest.approx(p)
     assert action.probability == pytest.approx(p)
     assert "(best inventor)" in action.note

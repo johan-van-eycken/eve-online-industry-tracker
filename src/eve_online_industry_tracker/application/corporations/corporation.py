@@ -1,7 +1,7 @@
 import logging
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,12 +13,21 @@ from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ER
 from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
-from eve_online_industry_tracker.infrastructure.persistence import market_order_snapshots_repo
+from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationStructuresModel \
     , CorporationMemberModel, CorporationAssetsModel
 from eve_online_industry_tracker.infrastructure.models import Types, Groups, Categories, Factions, Races, NpcCorporations
 from eve_online_industry_tracker.infrastructure.models import CorporationWalletJournalModel, CorporationWalletTransactionsModel, CorporationIndustryJobsModel
-from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel
+from eve_online_industry_tracker.infrastructure.models import CorporationMarketOrdersModel, CorporationWarModel, StructureAlertModel
+from eve_online_industry_tracker.application.corporations.war_status import (
+    parse_esi_datetime,
+    parse_structure_alerts,
+    same_war,
+    war_end,
+    war_role,
+    wars_from_notifications,
+    wars_without_end_reason,
+)
 from eve_online_industry_tracker.application.characters.character import Character
 from eve_online_industry_tracker.application.characters.character_manager import CharacterManager
 from eve_online_industry_tracker.application.characters.asset_provenance import (
@@ -45,6 +54,9 @@ from eve_online_industry_tracker.application.characters.asset_history import (
 )
 from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CHAR_PUBLIC,
+    ESI_CHARACTER_NOTIFICATIONS,
+    ESI_WAR,
+    ESI_WARS,
     ESI_CORP_PUBLIC,
     ESI_CORP_DIVISIONS,
     ESI_CORP_WALLETS,
@@ -56,6 +68,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import (
     ESI_CORP_MEMBERS_TITLES,
     ESI_CORP_TITLES,
     ESI_CORP_ORDERS,
+    ESI_CORP_ORDERS_HISTORY,
     ESI_CORP_ASSETS,
     ESI_CORP_ASSETS_NAMES,
     ESI_CORP_BLUEPRINTS,
@@ -83,6 +96,39 @@ def _in_query(session, model_class, ids: set, chunk_size: int = 900) -> list:
         chunk = ids_list[i:i + chunk_size]
         result.extend(session.query(model_class).filter(model_class.id.in_(chunk)).all())
     return result
+
+
+WAR_REFRESH_MIN_INTERVAL = timedelta(hours=1)  # refresh_war_state at plan time, at most this often
+WAR_MATCH_DETAIL_CAP = 100  # /wars/{id} reads per refresh when matching notification-built wars
+
+
+def _war_values(war: Dict[str, Any]) -> Dict[str, Any]:
+    """ESI /wars/{id} as CorporationWarModel columns (without names and role)."""
+    aggressor, defender = war.get("aggressor") or {}, war.get("defender") or {}
+    return dict(
+        aggressor_corporation_id=aggressor.get("corporation_id"),
+        aggressor_alliance_id=aggressor.get("alliance_id"),
+        defender_corporation_id=defender.get("corporation_id"),
+        defender_alliance_id=defender.get("alliance_id"),
+        declared=war.get("declared"),
+        started=war.get("started"),
+        finished=war.get("finished"),
+        retracted=war.get("retracted"),
+        mutual=war.get("mutual"),
+        open_for_allies=war.get("open_for_allies"),
+        allies_json=war.get("allies") or [],
+        aggressor_isk_destroyed=aggressor.get("isk_destroyed"),
+        defender_isk_destroyed=defender.get("isk_destroyed"),
+    )
+
+
+def _war_row(row: CorporationWarModel) -> Dict[str, Any]:
+    return {c: getattr(row, c) for c in CorporationWarModel.__table__.columns.keys()}
+
+
+def _still_open(row: CorporationWarModel, now: datetime) -> bool:
+    finished = parse_esi_datetime(row.finished)
+    return finished is None or finished > now
 
 
 class Corporation:
@@ -130,6 +176,9 @@ class Corporation:
             self.ticker: Optional[str] = None
             self.url: Optional[str] = None
             self.war_eligible: Optional[bool] = None
+            self.alliance_id: Optional[int] = None
+            self.war_status_unknown_reason: Optional[str] = "wars not checked yet"
+            self.wars_refreshed_at: Optional[datetime] = None
             self.image_url: Optional[str] = None
             self.wallets: List[Dict[str, str]] = []
             self.standings: List[Dict[str, str]] = []
@@ -159,6 +208,10 @@ class Corporation:
         if record:
             self.wallets = list(record.wallets or [])
             self.wallets_refreshed_at = record.wallets_refreshed_at
+            self.alliance_id = record.alliance_id
+            if record.wars_refreshed_at:  # before the first war read the status stays unknown
+                self.war_status_unknown_reason = record.war_status_unknown_reason
+                self.wars_refreshed_at = record.wars_refreshed_at.replace(tzinfo=timezone.utc)  # SQLite drops the zone
 
     # -------------------
     # Get Corporation as dict
@@ -209,6 +262,11 @@ class Corporation:
             "tax_rate": self.tax_rate,
             "url": self.url,
             "war_eligible": self.war_eligible,
+            "alliance_id": self.alliance_id,
+            "wars": self._stored_wars(),
+            "war_status_unknown_reason": self.war_status_unknown_reason,
+            "wars_refreshed_at": self.wars_refreshed_at.isoformat() if self.wars_refreshed_at else None,
+            "structure_alerts": self._recent_structure_alerts(),
             "image_url": self.image_url,
             "date_founded": self.date_founded,
             "wallets": self.wallets,
@@ -377,8 +435,9 @@ class Corporation:
                 self.refresh_structures,
                 self.refresh_assets,
                 self.refresh_market_orders,
+                self.refresh_wars,
             ]
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            with ThreadPoolExecutor(max_workers=7) as pool:
                 futures = [pool.submit(m) for m in parallel_methods]
                 for f in as_completed(futures):
                     f.result()
@@ -434,6 +493,7 @@ class Corporation:
             self.ticker = corp_data.get("ticker")
             self.url = corp_data.get("url")
             self.war_eligible = corp_data.get("war_eligible")
+            self.alliance_id = corp_data.get("alliance_id")
             self.refresh_wallet_balances()
             for w in self.wallets:  # ESI division names win over the stored ones
                 w["division_name"] = divisions_lookup.get(int(w["division"]), w["division_name"])
@@ -541,6 +601,209 @@ class Corporation:
             error_message = f"Failed to refresh corporation structures for '{self.corporation_name}'. Error: {str(e)}"
             logging.error(error_message)
             raise Exception(error_message)
+
+    # -------------------
+    # Wars and structure alerts
+    # -------------------
+    def _stored_wars(self) -> List[Dict[str, Any]]:
+        rows = self._db_app.session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id).all()
+        return _serialize_rows(rows)
+
+    def _recent_structure_alerts(self, per_structure: int = 20) -> List[Dict[str, Any]]:
+        """Newest first, at most per_structure alerts for each structure."""
+        rows = (
+            self._db_app.session.query(StructureAlertModel)
+            .filter_by(corporation_id=self.corporation_id)
+            .order_by(StructureAlertModel.timestamp.desc())
+            .all()
+        )
+        counts: Dict[int, int] = {}
+        out = []
+        for row in rows:
+            counts[row.structure_id] = counts.get(row.structure_id, 0) + 1
+            if counts[row.structure_id] <= per_structure:
+                out.append(row)
+        return _serialize_rows(out)
+
+    def refresh_war_state(self) -> None:
+        """refresh_wars, then refresh_structures (which raises on failure), unless wars were read less than
+        WAR_REFRESH_MIN_INTERVAL ago: a war not matched to its /wars id repeats up to 100 /wars reads."""
+        checked = self.wars_refreshed_at
+        if checked is not None and datetime.now(timezone.utc) - checked < WAR_REFRESH_MIN_INTERVAL:
+            return
+        self.refresh_wars()
+        self.refresh_structures()
+
+    def refresh_wars(self) -> None:
+        """Wars and structure alerts from the default ESI character's notifications.
+        Never raises: when the war status cannot be read, war_status_unknown_reason says why."""
+        try:
+            self._refresh_wars()
+        except Exception as e:  # a war read must never fail refresh_all
+            logging.error("Failed to refresh wars of '%s': %s", self.corporation_name, e)
+            self._rollback_quietly()
+            self._save_war_status(f"war refresh failed: {e}")
+
+    def _refresh_wars(self) -> None:
+        char = self._default_esi_character
+        esi = char._esi_client
+        try:
+            notifications = esi.esi_get(ESI_CHARACTER_NOTIFICATIONS.format(character_id=char.character_id))
+        except ESI_REQUEST_ERRORS as exc:
+            self._save_war_status(f"notifications of {char.character_name} could not be read: {exc}")
+            return
+        if not isinstance(notifications, list):  # the client gives None on a 403 (scope missing)
+            self._save_war_status(
+                f"no access to the notifications of {char.character_name}: "
+                "log in again to grant esi-characters.read_notifications.v1"
+            )
+            return
+
+        self._save_structure_alerts(parse_structure_alerts(notifications))
+
+        session = self._db_app.session
+        ours = dict(corporation_id=self.corporation_id, alliance_id=self.alliance_id)
+        built, ends, unreadable = wars_from_notifications(notifications, **ours)
+        rows = session.query(CorporationWarModel).filter_by(corporation_id=self.corporation_id).all()
+        for war in built:
+            role = war["role"]
+            if role is None or any(r.war_id > 0 and same_war(_war_row(r), war, ends) for r in rows):
+                continue  # not our war, or already matched to its real war id
+            row = next((r for r in rows if r.war_id == war["war_id"]), None)
+            if row is None:
+                row = CorporationWarModel(corporation_id=self.corporation_id, war_id=war["war_id"])
+                session.add(row)
+                rows.append(row)
+            for key, value in war.items():
+                setattr(row, key, value)
+        for row in rows:  # an end notification can outlive its declaration
+            if row.war_id < 0 and not row.finished:
+                row.finished = war_end(_war_row(row), ends)
+        self._drop_duplicate_wars(rows, ends)
+
+        now = datetime.now(timezone.utc)
+        failed = []
+        for row in rows:
+            if row.war_id < 0 or not _still_open(row, now):
+                continue
+            try:
+                war = esi.esi_get(ESI_WAR.format(war_id=row.war_id))
+            except ESI_REQUEST_ERRORS as exc:
+                logging.warning("War %s of '%s' could not be read: %s", row.war_id, self.corporation_name, exc)
+                war = None
+            if isinstance(war, dict):
+                self._apply_war(row, war)
+            else:
+                failed.append(row.war_id)
+        self._match_war_ids(esi, rows, now)
+        self._drop_duplicate_wars(rows, ends)
+        self._name_wars(rows)
+        session.commit()
+
+        reasons = []
+        if unreadable:
+            reasons.append(f"war notification(s) could not be read: {', '.join(sorted(unreadable))}")
+        if failed:
+            reasons.append(f"war(s) {', '.join(map(str, failed))} could not be read")
+        if aged := wars_without_end_reason([_war_row(r) for r in rows], now):
+            reasons.append(aged)
+        self._save_war_status("; ".join(reasons) or None)
+
+    def _match_war_ids(self, esi, rows: List[CorporationWarModel], now: datetime) -> None:
+        """Give open notification-built wars their real /wars id (allies, ISK destroyed, an authoritative end).
+        Unmatched they stay as built: still active or pending, not unknown."""
+        unmatched = [r for r in rows if r.war_id < 0 and _still_open(r, now)]
+        if not unmatched:
+            return
+        known = {r.war_id for r in rows}
+        try:
+            war_ids = esi.esi_get(ESI_WARS)
+            # shortcut: at most WAR_MATCH_DETAIL_CAP /wars/{id} reads per refresh over the newest ids, so an older
+            # war stays notification-built; page with max_war_id or raise the cap when that matters.
+            details = 0
+            for war_id in sorted(war_ids or [], reverse=True):
+                if not unmatched or details >= WAR_MATCH_DETAIL_CAP:
+                    break
+                if war_id in known:
+                    continue
+                war = esi.esi_get(ESI_WAR.format(war_id=war_id))
+                details += 1
+                if not isinstance(war, dict):
+                    continue
+                row = next((r for r in unmatched if same_war(_war_row(r), _war_values(war))), None)
+                if row is not None:
+                    row.war_id = war_id
+                    self._apply_war(row, war)
+                    unmatched.remove(row)
+        except ESI_REQUEST_ERRORS as exc:
+            logging.warning("Wars of '%s' not matched to /wars ids; they stay notification-built: %s", self.corporation_name, exc)
+
+    def _drop_duplicate_wars(self, rows: List[CorporationWarModel], ends: List[Dict[str, Any]]) -> None:
+        """Delete a notification-built row that is the same war as a real row or an earlier built one."""
+        self._db_app.session.flush()  # a just-added row must be persisted before it can be deleted
+        kept: List[CorporationWarModel] = []
+        for row in sorted(rows, key=lambda r: (r.war_id < 0, r.declared or "")):  # real rows first
+            if row.war_id < 0 and any(same_war(_war_row(k), _war_row(row), ends) for k in kept):
+                self._db_app.session.delete(row)
+                rows.remove(row)
+            else:
+                kept.append(row)
+
+    def _apply_war(self, row: CorporationWarModel, war: Dict[str, Any]) -> None:
+        for key, value in _war_values(war).items():
+            setattr(row, key, value)
+        row.role = war_role(_war_row(row), corporation_id=self.corporation_id, alliance_id=self.alliance_id) or row.role
+
+    def _name_wars(self, rows: List[CorporationWarModel]) -> None:
+        """Side names from one /universe/names batch: the alliance name, else the corporation name."""
+        ids = sorted({
+            getattr(r, f"{side}_{kind}_id") for r in rows for side in ("aggressor", "defender") for kind in ("alliance", "corporation")
+        } - {None})
+        if not ids:
+            return
+        names = self._default_esi_character.esi_service.resolve_universe_names(ids)
+        for r in rows:
+            for side in ("aggressor", "defender"):
+                name = names.get(getattr(r, f"{side}_alliance_id")) or names.get(getattr(r, f"{side}_corporation_id"))
+                if name:
+                    setattr(r, f"{side}_name", name)
+
+    def _save_structure_alerts(self, alerts: List[Dict[str, Any]]) -> None:
+        if not alerts:
+            return
+        stmt = sqlite_insert(StructureAlertModel).values([
+            dict(
+                notification_id=a["notification_id"],
+                corporation_id=self.corporation_id,
+                structure_id=a["structure_id"],
+                type=a["type"],
+                timestamp=a["timestamp"],
+                text_json=a["text"],
+            )
+            for a in alerts if a.get("notification_id") is not None
+        ]).on_conflict_do_nothing(index_elements=["notification_id"])
+        self._db_app.session.execute(stmt)
+        self._db_app.session.commit()
+
+    def _save_war_status(self, reason: Optional[str]) -> None:
+        """Only the war-status columns, like refresh_wallet_balances: save_corporation would blank other fields."""
+        self.war_status_unknown_reason = reason
+        self.wars_refreshed_at = datetime.now(timezone.utc)
+        try:
+            record = self._db_app.session.query(CorporationModel).filter_by(corporation_id=self.corporation_id).first()
+            if record is not None:
+                record.war_status_unknown_reason = reason
+                record.wars_refreshed_at = self.wars_refreshed_at
+                self._db_app.session.commit()
+        except SQLAlchemyError as e:
+            logging.error("Could not store the war status of '%s': %s", self.corporation_name, e)
+            self._rollback_quietly()
+
+    def _rollback_quietly(self) -> None:
+        try:
+            self._db_app.session.rollback()
+        except SQLAlchemyError:
+            pass
 
     # -------------------
     # Refresh Members
@@ -1231,6 +1494,7 @@ class Corporation:
             )
             if not isinstance(order_list, list):
                 return
+            closed_orders = self._closed_market_orders()  # before the delete: no ESI call inside the write
 
             # Cache name lookups to avoid repeated ESI calls.
             location_name_cache: Dict[int, Optional[str]] = {}
@@ -1305,6 +1569,9 @@ class Corporation:
                 )
             market_order_snapshots_repo.record(
                 self._db_app.session, orders, owner_kind="corporation", owner_id=self.corporation_id)
+            market_order_issues_repo.record(
+                self._db_app.session, orders + closed_orders,
+                owner_kind="corporation", owner_id=self.corporation_id)
             self._db_app.session.commit()
 
             logging.debug(
@@ -1319,6 +1586,21 @@ class Corporation:
                 str(e),
             )
             return
+
+    def _closed_market_orders(self) -> List[Dict[str, Any]]:
+        """Closed and expired corp orders of the last 90 days (their last issued):
+        orders placed and filled between two refreshes are only seen here.
+        Best-effort: a failure leaves the orders refresh as it is."""
+        try:
+            history = self._default_esi_character._esi_client.esi_get(
+                ESI_CORP_ORDERS_HISTORY.format(corporation_id=self.corporation_id),
+                paginate=True,
+            )
+        except Exception as e:
+            logging.warning("Corporation order history unavailable for %s (%s): %s",
+                            self.corporation_name, self.corporation_id, e)
+            return []
+        return history if isinstance(history, list) else []
 
     # -------------------
     # Refresh Assets
@@ -1381,11 +1663,17 @@ class Corporation:
             faction_ids = set(t.factionID for t in type_data_map.values() if hasattr(t, "factionID") and t.factionID is not None)
             faction_data_map = {f.id: f for f in self._db_sde.session.query(Factions).filter(Factions.id.in_(faction_ids)).all()}
             blueprint_data_map = {bp["item_id"]: bp for bp in blueprints}
+            # First row per type wins, as the per-asset scan did; raw values, 0.0 when absent.
+            adjusted_by_type: dict[Any, Any] = {}
+            average_by_type: dict[Any, Any] = {}
+            for item in market_prices:
+                adjusted_by_type.setdefault(item.get("type_id"), item.get("adjusted_price", 0.0))
+                average_by_type.setdefault(item.get("type_id"), item.get("average_price", 0.0))
             for asset in assets:
                 type_id = asset.get("type_id")
                 type_data = type_data_map.get(type_id)
-                type_adjusted_price = next((item.get("adjusted_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
-                type_average_price = next((item.get("average_price", 0.0) for item in market_prices if item.get("type_id") == type_id), 0.0)
+                type_adjusted_price = adjusted_by_type.get(type_id, 0.0)
+                type_average_price = average_by_type.get(type_id, 0.0)
                 group_data = group_data_map.get(type_data.groupID) if type_data else None
                 category_data = category_data_map.get(group_data.categoryID) if group_data else None
                 race_data = race_data_map.get(type_data.raceID) if type_data and hasattr(type_data, "raceID") else None

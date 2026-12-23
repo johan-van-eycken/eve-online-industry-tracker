@@ -8,11 +8,9 @@ from streamlit_ui.state.session_state import ensure_state_defaults
 from streamlit_ui.api.streamlit_client import cached_api_get
 from streamlit_ui.components.selectors import select_character_id
 from streamlit_ui.components.webpage_ui import render_aggrid_table, require_aggrid
-from eve_online_industry_tracker.config.admin_settings import ADMIN_SETTINGS_SCHEMA
+from eve_online_industry_tracker.config.admin_settings import schema_default
 from eve_online_industry_tracker.domain import security_band as _security_band
 from eve_online_industry_tracker.application.industry.job_cost import (
-    DEFAULT_RESEARCH_SCC_SURCHARGE,
-    DEFAULT_SCC_SURCHARGE,
     job_fee_rates_summary,
 )
 
@@ -260,9 +258,10 @@ def _security_band_of_system(system: dict | None) -> str | None:
 # NPC station facility tax (fraction): admin setting industry/npc_station_facility_tax,
 # read per render and stored in an NPC profile when it is created; its schema
 # default when the settings cannot be read (the caption says so). The SCC
-# default is the producer's one DEFAULT_SCC_SURCHARGE.
-_NPC_STATION_FACILITY_TAX = float(
-    ADMIN_SETTINGS_SCHEMA["industry"]["settings"]["npc_station_facility_tax"]["default"])
+# default is the schema default.
+_NPC_STATION_FACILITY_TAX = float(schema_default("industry", "npc_station_facility_tax"))
+_SCC_SURCHARGE = float(schema_default("industry", "scc_surcharge"))
+_RESEARCH_SCC_SURCHARGE = float(schema_default("industry", "research_scc_surcharge"))
 
 #: Shown when /admin_settings cannot be read: the rates
 #: on the page are then the defaults, not the stored settings.
@@ -304,7 +303,7 @@ def _npc_admin_defaults(industry_values: dict) -> tuple[float, float]:
     """NPC facility tax and SCC surcharge (falls back to module defaults)."""
     return (
         float(industry_values.get("npc_station_facility_tax", _NPC_STATION_FACILITY_TAX)),
-        float(industry_values.get("scc_surcharge", DEFAULT_SCC_SURCHARGE)),
+        float(industry_values.get("scc_surcharge", _SCC_SURCHARGE)),
     )
 
 
@@ -312,8 +311,8 @@ def _job_scc_rates(industry_values: dict) -> tuple[float, float]:
     """(SCC, ME/TE research SCC): the admin settings the producer charges
     (falls back to the producer's defaults)."""
     return (
-        float(industry_values.get("scc_surcharge", DEFAULT_SCC_SURCHARGE)),
-        float(industry_values.get("research_scc_surcharge", DEFAULT_RESEARCH_SCC_SURCHARGE)),
+        float(industry_values.get("scc_surcharge", _SCC_SURCHARGE)),
+        float(industry_values.get("research_scc_surcharge", _RESEARCH_SCC_SURCHARGE)),
     )
 
 
@@ -1287,6 +1286,8 @@ def render():
 
     if selected_character_id is None:
         st.stop()
+    st.caption("Profiles and the default are shared by all characters. The character only picks the corporation "
+               "structures to choose from and is saved as the profile's creator.")
     rig_options, rig_bonus_map, rig_option_ids, rigs_load_problem = _load_rig_catalog()
 
     # Fetch profiles (cached to avoid repeated backend calls on reruns)

@@ -58,7 +58,7 @@ DEPTH = {34: {"vwap_5d": 5.0}}
 
 def _build(actions, assets, blueprints=BLUEPRINTS, resolver=None):
     return ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=assets, market_depth_cache=DEPTH,
+        assigned_actions=actions, corp_assets=assets, material_books=flat_books(DEPTH),
         admin_settings=_Admin(), blueprint_data=blueprints,
         meta_resolver=resolver or _NoBlueprints(),
     )
@@ -172,7 +172,7 @@ def test_material_with_no_market_price_is_bought_with_an_unknown_price_not_zero(
     is never priced at 0.0, which would make it look free; nor dropped, which
     under-buys it: its price is None."""
     items = ShoppingListBuilder().build(
-        assigned_actions=[_action(runs=20)], corp_assets=[], market_depth_cache={},
+        assigned_actions=[_action(runs=20)], corp_assets=[], material_books=flat_books({}),
         admin_settings=_Admin(), blueprint_data=BLUEPRINTS,
         meta_resolver=_NoBlueprints(),
     )
@@ -199,6 +199,7 @@ def test_sub_manufacture_with_no_usable_per_run_output_falls_back_to_one_run():
 # no invention activity of its own. The invent action carries the T2 product.
 
 import logging  # noqa: E402
+from pricing_fakes import flat_books
 
 DATACORE_ID = 20416
 INVENTION_BLUEPRINTS = {
@@ -234,7 +235,7 @@ def _invent_action(type_id=12345, runs=1):
 
 def _build_invention(actions, assets=(), blueprints=INVENTION_BLUEPRINTS, depth=INVENTION_DEPTH):
     return ShoppingListBuilder().build(
-        assigned_actions=actions, corp_assets=list(assets), market_depth_cache=depth,
+        assigned_actions=actions, corp_assets=list(assets), material_books=flat_books(depth),
         admin_settings=_Admin(), blueprint_data=blueprints,
         meta_resolver=_NoBlueprints(),
     )
@@ -343,7 +344,7 @@ def test_a_sub_manufactured_component_is_not_also_bought_for_the_parent():
     depth = {34: {"vwap_5d": 5.0}, 54321: {"vwap_5d": 7.0}}
 
     items = ShoppingListBuilder().build(
-        assigned_actions=[parent, sub], corp_assets=[], market_depth_cache=depth,
+        assigned_actions=[parent, sub], corp_assets=[], material_books=flat_books(depth),
         admin_settings=_Admin(), blueprint_data=blueprints, meta_resolver=_NoBlueprints(),
     )
 
@@ -364,7 +365,7 @@ def test_sub_manufacture_covers_several_parents_in_order():
 
     items = ShoppingListBuilder().build(
         assigned_actions=[*parents, sub], corp_assets=[],
-        market_depth_cache={54321: {"vwap_5d": 7.0}}, admin_settings=_Admin(),
+        material_books=flat_books({54321: {"vwap_5d": 7.0}}), admin_settings=_Admin(),
         blueprint_data=blueprints, meta_resolver=_NoBlueprints(),
     )
 
@@ -383,7 +384,7 @@ def test_a_sub_manufacture_action_buys_its_own_me_adjusted_batch_materials():
         "products": [{"type_id": 54321, "quantity": 10}],
     }}}
     items = ShoppingListBuilder().build(
-        assigned_actions=[sub], corp_assets=[], market_depth_cache={34: {"vwap_5d": 5.0}},
+        assigned_actions=[sub], corp_assets=[], material_books=flat_books({34: {"vwap_5d": 5.0}}),
         admin_settings=_Admin(), blueprint_data=blueprints, meta_resolver=_NoBlueprints(),
     )
     assert [(i.type_id, i.quantity) for i in items] == [(34, 18)]   # not the SDE's 2 x 10
@@ -402,7 +403,7 @@ def test_an_unpriced_manufacturing_material_is_still_bought_at_an_unknown_cost(c
     with caplog.at_level("WARNING"):
         items = ShoppingListBuilder().build(
             assigned_actions=[_action(runs=1, materials={35: 10})], corp_assets=[],
-            market_depth_cache={}, admin_settings=_Admin(), blueprint_data=BLUEPRINTS,
+            material_books=flat_books({}), admin_settings=_Admin(), blueprint_data=BLUEPRINTS,
             meta_resolver=_NoBlueprints(),
         )
     assert [(i.type_id, i.quantity, i.estimated_unit_price, i.estimated_total) for i in items] == [
@@ -434,7 +435,7 @@ def test_an_unpriced_material_makes_capital_reserved_unknown():
 
     items = ShoppingListBuilder().build(
         assigned_actions=[_action(runs=1, materials={35: 10})], corp_assets=[],
-        market_depth_cache={}, admin_settings=_Admin(), blueprint_data=BLUEPRINTS,
+        material_books=flat_books({}), admin_settings=_Admin(), blueprint_data=BLUEPRINTS,
         meta_resolver=_NoBlueprints(),
     )
     rows = ActionPlanBuilder()._build_buy_material_actions(0, items, datetime(2026, 1, 1))
@@ -463,16 +464,6 @@ def test_split_sub_jobs_buy_one_merged_line_per_material():
         (34, 37, 37 * 5.0, "current_job")]
     assert items[0].estimated_unit_price == 5.0
     assert items[0].notes is None
-
-
-def test_merged_lines_keep_the_spot_price_note():
-    jobs = [_action(runs=1, materials={34: 2}), _action(runs=1, materials={34: 3})]
-    items = ShoppingListBuilder().build(
-        assigned_actions=jobs, corp_assets=[], market_depth_cache={34: {"spot_sell_price": 4.0}},
-        admin_settings=_Admin(), blueprint_data=BLUEPRINTS, meta_resolver=_NoBlueprints(),
-    )
-    assert [(i.quantity, i.estimated_total, i.notes) for i in items] == [
-        (5, 20.0, "price: spot (no VWAP data)")]
 
 
 def test_each_job_names_the_materials_it_is_short_of():

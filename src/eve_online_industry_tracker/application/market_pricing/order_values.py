@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 from typing import Any, Iterable
+from eve_online_industry_tracker.domain.eve_constants import JITA_REGION_ID
 
 NA_STATUS = "⚪N/A"
 
@@ -77,7 +78,7 @@ def refresh_market_history(market_history_svc: Any, type_ids: Iterable[int], *, 
     unavailable: dict[int, str] = {}
     for type_id in sorted(type_ids):
         try:
-            reason = market_history_svc.fetch_and_store_history(type_id=type_id, region_id=10000002)
+            reason = market_history_svc.fetch_and_store_history(type_id=type_id, region_id=JITA_REGION_ID)
         except AdminSettingInvalid:
             raise  # a stored invalid setting fails loudly, naming it
         except ESI_REQUEST_ERRORS + (SQLAlchemyError, ValueError) as exc:
