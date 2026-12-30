@@ -1012,6 +1012,7 @@ class AdminSettingsManager:
         self._load_problems: list[str] = []
         self._backed_up: list[str] = []
         self._load()
+        self._publish()
 
     # -- public API ---------------------------------------------------------
 
@@ -1020,9 +1021,10 @@ class AdminSettingsManager:
         schema default when it is not stored. A stored invalid value raises
         AdminSettingInvalid (a startup_critical one gives the default)."""
         spec = self._spec(category, key)
-        with self._lock:
-            value = self._data.get(category, {}).get(key, spec["default"])
-            problem = self._invalid.get((category, key))
+        # No lock: the builder's threads read constantly, and writers swap in a new (data, invalid) pair.
+        data, invalid = self._view
+        value = data.get(category, {}).get(key, spec["default"])
+        problem = invalid.get((category, key))
         if problem is None:
             return value
         if spec.get("startup_critical"):
@@ -1088,8 +1090,9 @@ class AdminSettingsManager:
             data.setdefault(category, {})[key] = coerced
             self._persist(data)
             self._data = data
-            self._invalid.pop((category, key), None)
+            self._invalid = {k: v for k, v in self._invalid.items() if k != (category, key)}
             self._notices = []   # the migrated values are in the file now
+            self._publish()
 
     def set_bulk(self, updates: dict[str, dict[str, Any]]) -> None:
         """Update multiple settings at once and persist. Every value is
@@ -1107,9 +1110,10 @@ class AdminSettingsManager:
                 data.setdefault(category, {})[key] = coerced
             self._persist(data)
             self._data = data
-            for category, key, _coerced in checked:
-                self._invalid.pop((category, key), None)
+            fixed = {(category, key) for category, key, _coerced in checked}
+            self._invalid = {k: v for k, v in self._invalid.items() if k not in fixed}
             self._notices = []   # the migrated values are in the file now
+            self._publish()
 
     def reset_to_defaults(self) -> None:
         """Reset all settings to schema defaults and persist."""
@@ -1118,8 +1122,14 @@ class AdminSettingsManager:
             self._data = {}
             self._invalid = {}
             self._notices = []
+            self._publish()
 
     # -- internals ----------------------------------------------------------
+
+    def _publish(self) -> None:
+        """What get() reads: one attribute, so a reader never pairs new data with old problems.
+        _data and _invalid are replaced, never changed in place, after this."""
+        self._view = (self._data, self._invalid)
 
     @staticmethod
     def _spec(category: str, key: str) -> dict[str, Any]:
