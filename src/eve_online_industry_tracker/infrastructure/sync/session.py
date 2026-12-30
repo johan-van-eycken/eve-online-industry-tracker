@@ -10,6 +10,7 @@ from pathlib import Path
 from .settings import SyncSettings, SyncState, pc_id
 from .snapshot import Snapshot, make_snapshot, stage_snapshot, swap_in
 from .store import LockHeld, LockLost, S3Store
+from utils.requests_ssl import quiet_truststore_warning_for_host_pattern
 
 DB_NAMES = ("eve_app.db", "eve_oauth.db")
 
@@ -165,20 +166,7 @@ def quiet_truststore_false_alarm() -> None:
     (expired and self-signed certificates are rejected). Kept when verification is really off
     (EIT_SSL_VERIFY=0) or truststore isn't active, and for every non-AWS host.
     """
-    import ssl
-    import warnings
-
-    from urllib3.exceptions import InsecureRequestWarning
-
-    if not ssl.SSLContext.__module__.startswith("truststore"):
-        return
-    if str(os.getenv("EIT_SSL_VERIFY") or "").strip().lower() in {"0", "false", "no", "off"}:
-        return
-    warnings.filterwarnings(
-        "ignore",
-        message=r"Unverified HTTPS request is being made to host '[^']*\.amazonaws\.com'",
-        category=InsecureRequestWarning,
-    )
+    quiet_truststore_warning_for_host_pattern(r"[^']*\.amazonaws\.com")
 
 
 def build_session(settings: SyncSettings) -> SyncSession:

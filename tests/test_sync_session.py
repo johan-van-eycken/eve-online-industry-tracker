@@ -454,3 +454,29 @@ def test_truststore_false_alarm_kept_without_truststore_or_with_verify_off(monke
     monkeypatch.setattr(ssl, "SSLContext", type("SSLContext", (), {"__module__": "truststore._api"}))
     monkeypatch.setenv("EIT_SSL_VERIFY", "0")
     assert _s3_and_other_warnings() == ["bucket.s3.eu-west-1.amazonaws.com", "esi.evetech.net"]
+
+
+def test_esi_truststore_false_alarm_is_hidden_only_when_verification_is_enabled(monkeypatch):
+    import ssl
+    import warnings
+    from urllib3.exceptions import InsecureRequestWarning
+    from utils.requests_ssl import quiet_truststore_warning_for_host_pattern
+
+    monkeypatch.setattr(ssl, "SSLContext", type("SSLContext", (), {"__module__": "truststore._api"}))
+
+    def warned_hosts():
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            quiet_truststore_warning_for_host_pattern(r"esi\.evetech\.net")
+            for host in ("esi.evetech.net", "other.example"):
+                warnings.warn(
+                    f"Unverified HTTPS request is being made to host '{host}'.",
+                    InsecureRequestWarning,
+                )
+        return [str(w.message).split("'")[1] for w in seen]
+
+    monkeypatch.delenv("EIT_SSL_VERIFY", raising=False)
+    assert warned_hosts() == ["other.example"]
+
+    monkeypatch.setenv("EIT_SSL_VERIFY", "0")
+    assert warned_hosts() == ["esi.evetech.net", "other.example"]
