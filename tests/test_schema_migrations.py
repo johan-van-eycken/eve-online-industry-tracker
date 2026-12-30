@@ -105,3 +105,17 @@ def test_a_db_error_on_an_index_is_a_warning(exc, caplog):
 def test_a_programming_error_on_an_index_propagates():
     with pytest.raises(TypeError):
         sm._ensure_index(_IndexDb(TypeError("execute() got an unexpected keyword")), ddl="CREATE INDEX x", name="ix_test")
+
+
+@pytest.mark.parametrize("table,owner", [("character_asset_history", "character_id"),
+                                         ("corporation_asset_history", "corporation_id")])
+def test_the_job_acquisition_update_uses_an_index(table, owner):
+    # The re-snapshot updates the history of one industry job at a time; without this index each
+    # update scans every row of the owner (1.3s per job on 1.8M rows).
+    db = _Db()
+    sm.ensure_app_schema(db)
+    plan = db.query(
+        f"EXPLAIN QUERY PLAN UPDATE {table} SET acquisition_unit_cost = 1 WHERE {owner} = 1 "
+        "AND acquisition_reference_type = 'industry_job' AND acquisition_reference_id = 5")
+    detail = " ".join(str(row[-1]) for row in plan)
+    assert "acquisition_reference_id=?" in detail, detail

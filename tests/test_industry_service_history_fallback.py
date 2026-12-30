@@ -147,3 +147,40 @@ def test_get_owned_item_inventory_prefers_historical_cost_over_market_fallback(s
 
     assert quantity_by_type_id[34] == 5
     assert unit_cost_by_type_id[34] == 7.5
+
+
+def test_only_the_history_of_blueprints_in_active_jobs_is_loaded(session_provider) -> None:
+    # The history holds millions of rows: loading all of them took minutes on Windows.
+    from sqlalchemy import event
+
+    app_session = session_provider.app_session()
+    for item_id, observed_at, runs in ((9001, "2026-01-01T00:00:00Z", 2), (9001, "2026-01-03T00:00:00Z", 4),
+                                       (9002, "2026-01-03T00:00:00Z", 7)):
+        app_session.add(CharacterAssetHistoryModel(
+            character_id=1, item_id=item_id, observed_at=observed_at, snapshot_source="asset_refresh",
+            type_id=5001, type_name="Historical Test Blueprint", location_id=6001, quantity=1,
+            is_blueprint_copy=True, blueprint_runs=runs))
+    app_session.add(CharacterIndustryJobsModel(character_id=1, job_id=1, status="active", blueprint_item_id=9001))
+    app_session.commit()
+    app_session.close()
+    sde_session = session_provider.sde_session()
+    sde_session.add(Blueprints(blueprintTypeID=5001, maxProductionLimit=1, activities={}))
+    sde_session.commit()
+    sde_session.close()
+
+    loaded: list[int] = []
+
+    def _on_load(target, _context):
+        loaded.append(int(target.item_id))
+
+    event.listen(CharacterAssetHistoryModel, "load", _on_load)
+    try:
+        service = _build_service(sessions=session_provider,
+                                 characters=[{"character_id": 1, "character_name": "Builder", "corporation_id": 10}],
+                                 corporations=[])
+        character_assets, *_ = service._get_owned_blueprint_assets(owned_blueprints_scope="character:1")
+    finally:
+        event.remove(CharacterAssetHistoryModel, "load", _on_load)
+
+    assert [(int(a.item_id), int(a.blueprint_runs)) for a in character_assets] == [(9001, 4)]
+    assert 9002 not in loaded

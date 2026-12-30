@@ -311,42 +311,6 @@ class OwnedAssetsMixin:
         normalized_character_ids = sorted({int(owner_id) for owner_id in character_ids if int(owner_id) > 0})
         normalized_corporation_ids = sorted({int(owner_id) for owner_id in corporation_ids if int(owner_id) > 0})
 
-        if normalized_character_ids:
-            candidate_character_rows = (
-                app_session.query(CharacterAssetHistoryModel)
-                .filter(CharacterAssetHistoryModel.character_id.in_(normalized_character_ids))
-                .all()
-            )
-        if normalized_corporation_ids:
-            candidate_corporation_rows = (
-                app_session.query(CorporationAssetHistoryModel)
-                .filter(CorporationAssetHistoryModel.corporation_id.in_(normalized_corporation_ids))
-                .all()
-            )
-
-        latest_character_rows = self._latest_history_rows_by_item(candidate_character_rows)
-        latest_corporation_rows = self._latest_history_rows_by_item(candidate_corporation_rows)
-        candidate_type_ids = sorted(
-            {
-                int(getattr(row, "type_id", 0) or 0)
-                for row in [*latest_character_rows, *latest_corporation_rows]
-                if int(getattr(row, "type_id", 0) or 0) > 0
-            }
-        )
-        if not candidate_type_ids:
-            return [], []
-
-        blueprint_type_ids = {
-            int(blueprint_type_id)
-            for (blueprint_type_id,) in (
-                sde_session.query(Blueprints.blueprintTypeID)
-                .filter(Blueprints.blueprintTypeID.in_(candidate_type_ids))
-                .all()
-            )
-        }
-        if not blueprint_type_ids:
-            return [], []
-
         # Only include historical blueprints that are currently locked inside an
         # active industry job.  A blueprint absent from both current assets and
         # any active job has been consumed (1-run BPC) or sold — not available.
@@ -383,6 +347,46 @@ class OwnedAssetsMixin:
         # A blueprint locked in a corp job must NOT also appear as a historical char
         # asset — it would produce a duplicate product row.
         char_eligible_item_ids = in_active_char_job_item_ids - in_active_corp_job_item_ids
+
+        # Only the history of those job blueprints is read: the whole history is millions of rows.
+        if char_eligible_item_ids:
+            candidate_character_rows = (
+                app_session.query(CharacterAssetHistoryModel)
+                .filter(CharacterAssetHistoryModel.character_id.in_(normalized_character_ids))
+                .filter(CharacterAssetHistoryModel.item_id.in_(sorted(char_eligible_item_ids)))
+                .all()
+            )
+        if in_active_corp_job_item_ids:
+            candidate_corporation_rows = (
+                app_session.query(CorporationAssetHistoryModel)
+                .filter(CorporationAssetHistoryModel.corporation_id.in_(normalized_corporation_ids))
+                .filter(CorporationAssetHistoryModel.item_id.in_(sorted(in_active_corp_job_item_ids)))
+                .all()
+            )
+
+        latest_character_rows = self._latest_history_rows_by_item(candidate_character_rows)
+        latest_corporation_rows = self._latest_history_rows_by_item(candidate_corporation_rows)
+        candidate_type_ids = sorted(
+            {
+                int(getattr(row, "type_id", 0) or 0)
+                for row in [*latest_character_rows, *latest_corporation_rows]
+                if int(getattr(row, "type_id", 0) or 0) > 0
+            }
+        )
+        if not candidate_type_ids:
+            return [], []
+
+        blueprint_type_ids = {
+            int(blueprint_type_id)
+            for (blueprint_type_id,) in (
+                sde_session.query(Blueprints.blueprintTypeID)
+                .filter(Blueprints.blueprintTypeID.in_(candidate_type_ids))
+                .all()
+            )
+        }
+        if not blueprint_type_ids:
+            return [], []
+
 
         historical_character_assets: list[CharacterAssetsModel] = []
         for row in latest_character_rows:
