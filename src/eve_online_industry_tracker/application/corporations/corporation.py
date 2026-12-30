@@ -596,6 +596,13 @@ class Corporation:
                 ))
             
             self.save_corporation_structures(self.structures)
+            # A structure ESI no longer returns was destroyed or unanchored: drop it so no war state or tile lingers.
+            gone = self._db_app.session.query(CorporationStructuresModel).filter(
+                CorporationStructuresModel.corporation_id == self.corporation_id,
+                CorporationStructuresModel.structure_id.notin_([s.structure_id for s in self.structures]),
+            )
+            if gone.delete(synchronize_session=False):
+                self._db_app.session.commit()
             logging.debug(f"Corporation structures successfully updated for {self.corporation_name}.")
         except Exception as e:
             error_message = f"Failed to refresh corporation structures for '{self.corporation_name}'. Error: {str(e)}"

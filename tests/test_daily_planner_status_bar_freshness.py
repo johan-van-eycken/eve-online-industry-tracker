@@ -129,3 +129,18 @@ def test_render_shows_unknown_without_a_drift_warning(monkeypatch):
     assert fake.metrics["Freshness"] == "unknown"
     assert fake.warnings == []
     assert not any("drifted" in c for c in fake.captions)
+
+
+def test_an_expired_plan_shows_no_war_banner_from_its_old_summary(monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+    plan = _plan(1.0)
+    plan["plan"]["created_at"] = (datetime.now(tz=timezone.utc) - timedelta(days=8)).isoformat()
+    plan["plan"]["plan_summary_json"] = json.dumps({"war": {
+        "corporation": "Our Corp", "opponent": "Gankers", "live_at": "2026-12-22T01:44:00+00:00",
+        "cutoff": "2026-12-23T01:44:00+00:00", "exposed_structures": ["Home Raitaru (armor_reinforce)"],
+        "held_back": 1}})
+    shown = []
+    monkeypatch.setattr(status_bar, "plan_war_banners", lambda summary, now: shown.append(summary) or [])
+    _render(monkeypatch, plan)
+    assert shown == []
