@@ -604,6 +604,7 @@ def _corp_journal_fee_breakdown(
     broker_rate_by_character: dict[int, float] | None = None,
     fallback_broker_rate: float | None = None,
     estimate_broker_fee: bool = False,
+    entry_index: dict[Any, Any] | None = None,
 ) -> tuple[float, float, float, str, list[str]]:
     """Match corp sell transaction to its brokers_fee and transaction_tax journal entries.
 
@@ -622,27 +623,61 @@ def _corp_journal_fee_breakdown(
     Each journal entry is consumed once (via used_journal_ids) to prevent double-matching.
     With estimate_broker_fee (a sale before the corp's order records) a sale without a broker fee
     pays gross x the seller's (the tax entry's payer) broker rate, else fallback_broker_rate.
+    entry_index: a dict the caller keeps for one ledger run. The entries' dates are then parsed and
+    sorted once, not once per sale (the matching was quadratic); the result is the same.
     """
     fallback_broker_rate = _fallback_fee_rates(None)[1] if fallback_broker_rate is None else fallback_broker_rate
     notes: list[str] = []
     gross = float(gross_revenue)
+    cache = {} if entry_index is None else entry_index
+
+    def _cached(kind: str, entries: list[Any], build: Any) -> Any:
+        # Keyed by the list's id; the list is kept in the entry so its id is never reused.
+        hit = cache.get((kind, id(entries)))
+        if hit is None or hit[0] is not entries:
+            hit = (entries, build(entries))
+            cache[(kind, id(entries))] = hit
+        return hit[1]
+
+    def _dated(entries: list[Any]) -> tuple[list[datetime], list[tuple[datetime, int, Any]]]:
+        rows = []
+        for position, entry in enumerate(entries):
+            entry_date = _parse_eve_date(entry.date)
+            if entry_date:
+                rows.append((entry_date.replace(tzinfo=None), position, entry))
+        rows.sort(key=lambda row: (row[0], row[1]))
+        return [row[0] for row in rows], rows
 
     def _in_window(entries: list[Any], window: int, division: int | None) -> list[tuple[float, Any]]:
+        if not sell_date:
+            return []
+        sd = sell_date.replace(tzinfo=None)
+        dates, rows = _cached("dated", entries, _dated)
+        span = timedelta(seconds=window)
+        candidates = rows[bisect.bisect_left(dates, sd - span):bisect.bisect_right(dates, sd + span)]
         found: list[tuple[float, Any]] = []
-        for entry in entries:
+        for entry_date, _position, entry in sorted(candidates, key=lambda row: row[1]):  # the entries' own order
             if getattr(entry, "wallet_journal_id", None) in used_journal_ids:
                 continue
             if division is not None and getattr(entry, "division", None) is not None:
                 if entry.division != division:
                     continue
-            entry_date = _parse_eve_date(entry.date)
-            if entry_date and sell_date:
-                sd = sell_date.replace(tzinfo=None)
-                ed = entry_date.replace(tzinfo=None)
-                delta = abs((ed - sd).total_seconds())
-                if delta <= window:
-                    found.append((delta, entry))
+            delta = abs((entry_date - sd).total_seconds())
+            if delta <= window:
+                found.append((delta, entry))
         return found
+
+    def _by_context(entries: list[Any]) -> dict[Any, list[Any]]:
+        out: dict[Any, list[Any]] = {}
+        for entry in entries:
+            ctx = getattr(entry, "context_id", None)
+            if ctx is not None:
+                out.setdefault(ctx, []).append(entry)
+        return out
+
+    def by_context_null(entries: list[Any]) -> list[Any]:
+        return _cached("null_context", entries,
+                       lambda es: [e for e in es if getattr(e, "context_id", None) is None])
 
     def _find_by_date(entries: list[Any], window: int, division: int | None) -> Any | None:
         return min(_in_window(entries, window, division), key=lambda item: item[0], default=(None, None))[1]
@@ -650,7 +685,8 @@ def _corp_journal_fee_breakdown(
     def _find_tax_entry(division: int | None) -> Any | None:
         # Try exact context_id match first
         if sell_transaction_id is not None:
-            for entry in transaction_tax_entries:
+            by_context = _cached("by_context", transaction_tax_entries, _by_context)
+            for entry in by_context.get(sell_transaction_id, ()):
                 if getattr(entry, "wallet_journal_id", None) in used_journal_ids:
                     continue
                 if division is not None and getattr(entry, "division", None) is not None:
@@ -666,7 +702,7 @@ def _corp_journal_fee_breakdown(
         # Date-proximity fallback: only entries where context_id IS NULL are eligible —
         # entries with a non-null context_id that didn't match the exact-match pass above
         # belong to a different transaction and must not be attributed here.
-        null_ctx_entries = [e for e in transaction_tax_entries if getattr(e, "context_id", None) is None]
+        null_ctx_entries = by_context_null(transaction_tax_entries)
         if expected_tax_rate is None and tax_rate_by_character is None:
             return _find_by_date(null_ctx_entries, _CORP_TAX_DATE_FALLBACK_WINDOW_SECONDS, division)
         if gross <= 0:
@@ -2510,6 +2546,7 @@ class CorporationRealizedProfitLedgerService(_BaseRealizedProfitLedgerService):
             fallback_broker_rate=owner_context.get("fallback_broker_rate"),
             # Without any order records the corp keeps its journal-only fees.
             estimate_broker_fee=sell_date is not None and since is not None and sell_date.replace(tzinfo=None) < since,
+            entry_index=owner_context.setdefault("fee_entry_index", {}),
         )
         if sell_transaction_id is not None and sell_transaction_id in (owner_context.get("estimated_placement_tx_ids") or ()):
             notes.append("The sell order's placement fee was not linked from the wallet journal; it is estimated "
