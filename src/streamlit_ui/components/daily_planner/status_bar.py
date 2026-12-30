@@ -594,7 +594,8 @@ def render_status_bar(page_state: DailyPlannerPageState, planner_settings: dict[
             "Recomputing will plan from your current slot availability, stock, and market state."
         )
 
-    for level, text in plan_war_banners(summary, datetime.now(tz=timezone.utc)):
+    # An expired plan's war block is history: the Corporations page shows the current war, a recompute a new block.
+    for level, text in ([] if plan_expired else plan_war_banners(summary, datetime.now(tz=timezone.utc))):
         getattr(st, level)(text)
 
     # The market intelligence job's status: the Market Data tile and its last_error warning
