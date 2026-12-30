@@ -526,6 +526,15 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
             "ON character_asset_history(character_id, type_id, observed_at)"
         ),
     )
+    # The industry-job re-snapshot updates one job's history rows at a time.
+    _ensure_index(
+        db_app,
+        name="idx_character_asset_history_owner_acquisition_ref",
+        ddl=(
+            "CREATE INDEX IF NOT EXISTS idx_character_asset_history_owner_acquisition_ref "
+            "ON character_asset_history(character_id, acquisition_reference_type, acquisition_reference_id)"
+        ),
+    )
 
     _ensure_table(
         db_app,
@@ -572,6 +581,15 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
         ddl=(
             "CREATE INDEX IF NOT EXISTS idx_corporation_asset_history_owner_type_time "
             "ON corporation_asset_history(corporation_id, type_id, observed_at)"
+        ),
+    )
+    # The industry-job re-snapshot updates one job's history rows at a time.
+    _ensure_index(
+        db_app,
+        name="idx_corporation_asset_history_owner_acquisition_ref",
+        ddl=(
+            "CREATE INDEX IF NOT EXISTS idx_corporation_asset_history_owner_acquisition_ref "
+            "ON corporation_asset_history(corporation_id, acquisition_reference_type, acquisition_reference_id)"
         ),
     )
 
