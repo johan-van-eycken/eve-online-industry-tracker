@@ -31,7 +31,7 @@ from eve_online_industry_tracker.infrastructure.esi_versions import ESI_COMPATIB
 from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.models import EsiCache, OAuthCharacter
 from eve_online_industry_tracker.infrastructure.oauth import OAuthHandler, OAuthServer
-from utils.requests_ssl import get_requests_ssl_kwargs
+from utils.requests_ssl import get_requests_ssl_kwargs, quiet_truststore_warning_for_host_pattern
 
 class EsiRequestError(RuntimeError):
     """An ESI request failed for a reason that is not a bug in our code: "failed
@@ -486,6 +486,7 @@ class ESIClient:
         self.user_agent = self.cfg.get("app")["user_agent"]
 
         # Persistent HTTP session for connection pooling (TCP + TLS reuse).
+        quiet_truststore_warning_for_host_pattern(r"esi\.evetech\.net")
         self._http_session = requests.Session()
         self._http_session.headers.update({
             "Accept": self.esi_header_accept,

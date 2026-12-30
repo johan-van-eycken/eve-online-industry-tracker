@@ -43,3 +43,21 @@ def get_requests_ssl_verify() -> bool | str:
 
 def get_requests_ssl_kwargs() -> dict[str, Any]:
     return {"verify": get_requests_ssl_verify()}
+
+
+def quiet_truststore_warning_for_host_pattern(host_pattern: str) -> None:
+    """Hide urllib3's false warning when truststore is performing certificate verification."""
+    import ssl
+    import warnings
+
+    from urllib3.exceptions import InsecureRequestWarning
+
+    if not ssl.SSLContext.__module__.startswith("truststore"):
+        return
+    if str(os.getenv("EIT_SSL_VERIFY") or "").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    warnings.filterwarnings(
+        "ignore",
+        message=rf"Unverified HTTPS request is being made to host '{host_pattern}'",
+        category=InsecureRequestWarning,
+    )
