@@ -1,10 +1,12 @@
 import logging
 import json
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -100,6 +102,7 @@ def _in_query(session, model_class, ids: set, chunk_size: int = 900) -> list:
 
 WAR_REFRESH_MIN_INTERVAL = timedelta(hours=1)  # refresh_war_state at plan time, at most this often
 WAR_MATCH_DETAIL_CAP = 100  # /wars/{id} reads per refresh when matching notification-built wars
+SQLITE_LOCK_RETRIES = 2
 
 
 def _war_values(war: Dict[str, Any]) -> Dict[str, Any]:
@@ -789,8 +792,22 @@ class Corporation:
             )
             for a in alerts if a.get("notification_id") is not None
         ]).on_conflict_do_nothing(index_elements=["notification_id"])
-        self._db_app.session.execute(stmt)
-        self._db_app.session.commit()
+        session = self._db_app.session
+        for attempt in range(SQLITE_LOCK_RETRIES):
+            try:
+                session.execute(stmt)
+                session.commit()
+                return
+            except OperationalError as exc:
+                session.rollback()
+                error_code = getattr(exc.orig, "sqlite_errorcode", None)
+                if (
+                    not isinstance(error_code, int)
+                    or (error_code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or attempt == SQLITE_LOCK_RETRIES - 1
+                ):
+                    raise
+                time.sleep(0.1 * (attempt + 1))
 
     def _save_war_status(self, reason: Optional[str]) -> None:
         """Only the war-status columns, like refresh_wallet_balances: save_corporation would blank other fields."""

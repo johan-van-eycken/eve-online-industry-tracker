@@ -1,8 +1,10 @@
 """War status from ESI notifications: parsing, active/pending wars, and an unknown status on a missing scope. Fake ids."""
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from eve_online_industry_tracker.application.corporations.corporation import Corporation
 from eve_online_industry_tracker.application.corporations.war_status import (
@@ -211,6 +213,33 @@ def test_refresh_wars_builds_the_war_from_the_notification_when_no_war_id_matche
     assert active["pending"] is True
     assert corp.war_status_unknown_reason is None  # a notification-built war is known, not unknown
     assert [(a["structure_id"], a["type"]) for a in corp._recent_structure_alerts()] == [(1035000000001, "StructureUnderAttack")]
+
+
+def test_refresh_wars_retries_a_transient_sqlite_lock_when_saving_alerts(app_session, monkeypatch) -> None:
+    corp = _corp(app_session, _WarEsi([ALERT]), NAMES)
+    execute = app_session.execute
+    attempts = 0
+
+    def execute_with_transient_lock(statement, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError("INSERT", {}, error)
+        result = execute(statement, *args, **kwargs)
+        monkeypatch.setattr(app_session, "execute", execute)
+        return result
+
+    monkeypatch.setattr(app_session, "execute", execute_with_transient_lock)
+
+    corp.refresh_wars()
+
+    assert attempts == 2
+    assert [(a["structure_id"], a["type"]) for a in corp._recent_structure_alerts()] == [
+        (1035000000001, "StructureUnderAttack")
+    ]
+    assert corp.war_status_unknown_reason is None
 
 
 def test_refresh_wars_matches_the_real_war_id_and_then_reads_it_by_id(app_session) -> None:
