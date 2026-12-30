@@ -140,7 +140,8 @@ def get_analytics() -> dict[str, Any]:
 
 def fetch_ready_to_sell() -> dict[str, Any]:
     """GET /planner/ready_to_sell — {"rows": [...], "notes": [...]}; raises with the API's reason."""
-    body, error = api_get_or_error("/planner/ready_to_sell")
+    # The route replays each owner's FIFO ledger: well over the default 10 s on a slow disk.
+    body, error = api_get_or_error("/planner/ready_to_sell", timeout_seconds=120)
     if error is not None or not isinstance(body, dict) or body.get("status") != "success":
         raise RuntimeError(str(error or (body or {}).get("message") or "Failed to load ready to sell"))
     data = body.get("data")

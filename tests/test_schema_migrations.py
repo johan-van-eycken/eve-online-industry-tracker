@@ -119,3 +119,21 @@ def test_the_job_acquisition_update_uses_an_index(table, owner):
         "AND acquisition_reference_type = 'industry_job' AND acquisition_reference_id = 5")
     detail = " ".join(str(row[-1]) for row in plan)
     assert "acquisition_reference_id=?" in detail, detail
+
+
+@pytest.mark.parametrize("table,owner", [("character_asset_history", "character_id"),
+                                         ("corporation_asset_history", "corporation_id")])
+def test_the_owner_bpc_evidence_query_reads_only_an_index(table, owner):
+    # load_owner_invention_evidence groups an owner's BPC rows (1.45M for the corp); from the table that took 8s on Windows.
+    db = _Db()
+    sm.ensure_app_schema(db)
+    plan = db.query(
+        f"EXPLAIN QUERY PLAN SELECT item_id, type_id, min(observed_at), max(blueprint_runs), "
+        f"min(blueprint_material_efficiency), max(blueprint_material_efficiency), "
+        f"min(blueprint_time_efficiency), max(blueprint_time_efficiency) FROM {table} "
+        f"WHERE {owner} = 1 AND is_blueprint_copy = 1 "
+        "AND (snapshot_source IS NULL OR snapshot_source != 'historical_backfill') "
+        "AND blueprint_material_efficiency IS NOT NULL AND blueprint_time_efficiency IS NOT NULL "
+        "AND blueprint_runs > 0 GROUP BY item_id, type_id")
+    detail = " ".join(str(row[-1]) for row in plan)
+    assert "COVERING INDEX" in detail and "TEMP B-TREE" not in detail, detail
