@@ -324,3 +324,17 @@ def test_the_planners_naive_utc_now_is_accepted(app_engine):
     session = _db(app_engine, _job(1, "active"))
     naive_now = NOW.replace(tzinfo=None)
     assert [l.status for l in sale_stock(session, ["Market"], now=naive_now)] == ["to deliver"]
+
+
+def test_without_delivered_jobs_the_asset_history_is_not_read(app_engine):
+    """The last snapshot per owner scanned all ~1.8M history rows on every Ready-to-sell load."""
+    from sqlalchemy import event
+    session = _db(app_engine, _asset(1, 34), _job(1, "active"))
+    reads = []
+    listener = lambda conn, cur, stmt, *a: reads.append(stmt) if "asset_history" in stmt else None  # noqa: E731
+    event.listen(app_engine, "before_cursor_execute", listener)
+    try:
+        sale_stock(session, ["Market"], now=NOW)
+    finally:
+        event.remove(app_engine, "before_cursor_execute", listener)
+    assert reads == []

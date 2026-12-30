@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from eve_online_industry_tracker.application.characters.cost_basis import cost_basis
@@ -106,16 +106,22 @@ def sale_stock(
             lines.append(StockLine(row.type_id, row.type_name, kind, owner_id, int(row.quantity),
                                    cost, source, _parse(row.acquisition_date), IN_MARKET))
 
+        container_jobs = app_session.query(jobs).filter(
+            jobs.activity_id == ACTIVITY_MANUFACTURING, jobs.output_location_id.in_(container_ids)).all()
+        delivered_owners = {getattr(job, owner_col) for job in container_jobs
+                            if job.status == "delivered" and job.job_id not in seen_jobs}
         snapshots: dict[int, datetime] = {}
         # Only asset refreshes are snapshots: the jobs refresh writes "historical_backfill" rows stamped with
-        # a job's completion time, which says nothing about the assets.
-        for owner_id, observed in app_session.query(owner_of(history), history.observed_at).filter(
-                history.snapshot_source == "asset_refresh").distinct():
-            moment = _parse(observed)
-            if moment and (owner_id not in snapshots or moment > snapshots[owner_id]):
-                snapshots[owner_id] = moment
-        for job in app_session.query(jobs).filter(
-                jobs.activity_id == ACTIVITY_MANUFACTURING, jobs.output_location_id.in_(container_ids)):
+        # a job's completion time, which says nothing about the assets. Read only when a delivered job needs it:
+        # the history is ~1.8M rows. The max of the text is the latest moment: every stamp is ISO UTC.
+        if delivered_owners:
+            for owner_id, observed in app_session.query(owner_of(history), func.max(history.observed_at)).filter(
+                    history.snapshot_source == "asset_refresh", owner_of(history).in_(delivered_owners)
+            ).group_by(owner_of(history)):
+                moment = _parse(observed)
+                if moment:
+                    snapshots[owner_id] = moment
+        for job in container_jobs:
             owner_id = getattr(job, owner_col)
             if job.job_id in seen_jobs:
                 continue
