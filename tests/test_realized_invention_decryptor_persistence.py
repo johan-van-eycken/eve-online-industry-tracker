@@ -912,3 +912,31 @@ def test_the_corporation_job_refresh_passes_the_corporations_bpcs(app_session, m
     corp.refresh_industry_jobs()
 
     assert [b.item_id for b in seen["blueprint_copies"]] == [90]
+
+
+_NOT_PLANNED = (f"invention cost unknown: blueprint {_TARGET_BP}: no decryptor choice "
+                "(this blueprint is not planned by the overview)")
+
+
+def test_a_not_planned_job_whose_blueprint_is_still_not_planned_is_skipped(session_provider, sde_engine, monkeypatch):
+    """Every start re-snapshotted these jobs to the same reason: seconds of history reads per job."""
+    _seed_sde(sde_engine)
+    _store_job_without_a_choice(session_provider, reason=_NOT_PLANNED)
+    snapshots = []
+    real = ap.resolve_industry_job_cost_snapshot
+    monkeypatch.setattr(ap, "resolve_industry_job_cost_snapshot", lambda **kw: snapshots.append(1) or real(**kw))
+    _service(_state(), session_provider).publish_decryptor_choices({990004: DecryptorChoice(NO_DECRYPTOR, "x")})
+    assert snapshots == []
+    with session_provider.app_session() as session:
+        job = session.query(CharacterIndustryJobsModel).filter_by(job_id=5001).one()
+        assert job.invention_cost_unknown_reason == _NOT_PLANNED
+
+
+def test_a_not_planned_job_is_re_snapshotted_once_its_blueprint_is_planned(session_provider, sde_engine):
+    _seed_sde(sde_engine)
+    _store_job_without_a_choice(session_provider, reason=_NOT_PLANNED)
+    _service(_state(), session_provider).publish_decryptor_choices({_TARGET_BP: DecryptorChoice(_DECRYPTOR, "chosen")})
+    with session_provider.app_session() as session:
+        job = session.query(CharacterIndustryJobsModel).filter_by(job_id=5001).one()
+        assert job.invention_cost_unknown_reason is None
+        assert job.invention_cost is not None and job.invention_cost > 0

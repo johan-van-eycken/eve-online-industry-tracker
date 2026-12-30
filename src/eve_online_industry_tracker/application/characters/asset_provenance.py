@@ -799,7 +799,14 @@ def resnapshot_jobs_without_decryptor_choice(
             .filter(model.invention_cost_unknown_reason.like(f"%{NO_DECRYPTOR_CHOICE_REASON}%"))
             .all()
         )
+        inputs = invention_refresh.inputs
         for row in rows:
+            # Still not planned: re-snapshotting gives the same reason again, at seconds of history reads per job.
+            # shortcut: a new stored invention job does not reach such a job's reason, until its blueprint is planned.
+            if (inputs is not None and inputs.decryptor_choices_published and row.blueprint_type_id is not None
+                    and "(this blueprint is not planned by the overview)" in (row.invention_cost_unknown_reason or "")
+                    and inputs.decryptor_for(int(row.blueprint_type_id)) is None):
+                continue
             raw = row.raw if isinstance(row.raw, dict) else None
             if raw is None:
                 logging.warning(
