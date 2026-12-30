@@ -1550,13 +1550,17 @@ class _BaseRealizedProfitLedgerService:
         wanted = {int(job_id): float(unit) for job_id, unit in unit_cost_by_job_id.items() if unit}
         if not wanted:
             return
+        job_ids = sorted(wanted)
         for model in (CorporationAssetHistoryModel, CharacterAssetHistoryModel):
-            rows = (
-                self._app_session.query(model.id, model.acquisition_reference_id, model.quantity,
-                                        model.acquisition_unit_cost)
-                .filter(model.acquisition_reference_type == "industry_job", model.acquisition_reference_id.isnot(None))
+            rows = [
+                row
+                for start in range(0, len(job_ids), _SQL_IN_CHUNK)
+                for row in self._app_session.query(model.id, model.acquisition_reference_id, model.quantity,
+                                                   model.acquisition_unit_cost)
+                .filter(model.acquisition_reference_type == "industry_job",
+                        model.acquisition_reference_id.in_(job_ids[start:start + _SQL_IN_CHUNK]))
                 .all()
-            )
+            ]
             updates = [
                 {"id": row_id, "acquisition_unit_cost": wanted[int(job_id)],
                  "acquisition_total_cost": wanted[int(job_id)] * float(quantity or 0)}
