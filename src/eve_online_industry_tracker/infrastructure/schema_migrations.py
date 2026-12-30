@@ -535,6 +535,16 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
             "ON character_asset_history(character_id, acquisition_reference_type, acquisition_reference_id)"
         ),
     )
+    # load_owner_invention_evidence groups an owner's BPC rows: read from this index alone, no table rows.
+    _ensure_index(
+        db_app,
+        name="idx_character_asset_history_owner_bpc_evidence",
+        ddl=(
+            "CREATE INDEX IF NOT EXISTS idx_character_asset_history_owner_bpc_evidence "
+            "ON character_asset_history(character_id, is_blueprint_copy, item_id, type_id, observed_at, blueprint_runs, "
+            "blueprint_material_efficiency, blueprint_time_efficiency, snapshot_source)"
+        ),
+    )
 
     _ensure_table(
         db_app,
@@ -590,6 +600,16 @@ def ensure_app_schema(db_app: DatabaseManager) -> None:
         ddl=(
             "CREATE INDEX IF NOT EXISTS idx_corporation_asset_history_owner_acquisition_ref "
             "ON corporation_asset_history(corporation_id, acquisition_reference_type, acquisition_reference_id)"
+        ),
+    )
+    # load_owner_invention_evidence groups an owner's BPC rows: read from this index alone, no table rows.
+    _ensure_index(
+        db_app,
+        name="idx_corporation_asset_history_owner_bpc_evidence",
+        ddl=(
+            "CREATE INDEX IF NOT EXISTS idx_corporation_asset_history_owner_bpc_evidence "
+            "ON corporation_asset_history(corporation_id, is_blueprint_copy, item_id, type_id, observed_at, blueprint_runs, "
+            "blueprint_material_efficiency, blueprint_time_efficiency, snapshot_source)"
         ),
     )
 
