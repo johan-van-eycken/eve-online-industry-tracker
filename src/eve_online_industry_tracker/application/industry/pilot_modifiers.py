@@ -14,7 +14,9 @@ from typing import Any
 from sqlalchemy import bindparam, text
 from eve_online_industry_tracker.application.errors import ServiceError
 from eve_online_industry_tracker.infrastructure.industry_adapter import get_type_data
-from eve_online_industry_tracker.application.industry.research_time import research_skill_reductions
+from eve_online_industry_tracker.application.industry.research_time import (
+    manufacturing_skill_time_multiplier, research_skill_reductions,
+)
 from eve_online_industry_tracker.application.industry.invention_model import CharacterSlotCapacity
 from eve_online_industry_tracker.application.industry.character_slots import (
     research_slot_capacity,
@@ -434,7 +436,12 @@ class PilotModifiersMixin:
 
     @classmethod
     def _manufacturing_required_skill_time_reduction(cls, required_skill_entries: list[dict[str, Any]]) -> float:
-        reductions: list[float] = []
+        return 1.0 - manufacturing_skill_time_multiplier(0, 0, cls._manufacturing_required_skill_levels(required_skill_entries))
+
+    @staticmethod
+    def _manufacturing_required_skill_levels(required_skill_entries: list[dict[str, Any]]) -> list[int]:
+        """The trained levels of a job's required skills other than Industry and Advanced Industry."""
+        levels: list[int] = []
         for entry in required_skill_entries:
             if not isinstance(entry, dict):
                 continue
@@ -445,10 +452,9 @@ class PilotModifiersMixin:
                 trained_skill_level = int(entry.get("trained_skill_level") or 0)
             except (TypeError, ValueError):
                 trained_skill_level = 0
-            if trained_skill_level <= 0:
-                continue
-            reductions.append(0.01 * trained_skill_level)
-        return cls._combine_reductions(reductions)
+            if trained_skill_level > 0:
+                levels.append(trained_skill_level)
+        return levels
 
     @classmethod
     def _skill_time_reduction(
@@ -460,11 +466,11 @@ class PilotModifiersMixin:
     ) -> float:
         reductions: list[float] = []
         if activity in {"manufacturing", "reaction"}:
-            reductions.append(0.04 * int(skill_levels_by_name.get("Industry", 0) or 0))
-            reductions.append(0.03 * int(skill_levels_by_name.get("Advanced Industry", 0) or 0))
-            reductions.append(
-                cls._manufacturing_required_skill_time_reduction(required_skill_entries or [])
-            )
+            reductions.append(1.0 - manufacturing_skill_time_multiplier(
+                int(skill_levels_by_name.get("Industry", 0) or 0),
+                int(skill_levels_by_name.get("Advanced Industry", 0) or 0),
+                cls._manufacturing_required_skill_levels(required_skill_entries or []),
+            ))
         elif activity == "copying":
             reductions.append(0.05 * int(skill_levels_by_name.get("Science", 0) or 0))
             reductions.append(0.03 * int(skill_levels_by_name.get("Advanced Industry", 0) or 0))
