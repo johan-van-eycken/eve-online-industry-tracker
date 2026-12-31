@@ -324,6 +324,8 @@ def _esi_error_log_key(*, method: str, endpoint: Optional[str], url: str) -> str
 
 
 _SSO_ISSUER = "https://login.eveonline.com"
+# The hosts whose truststore-verified requests urllib3 still flags as unverified: ESI and the SSO.
+TRUSTSTORE_QUIET_HOSTS = r"(esi\.evetech\.net|login\.eveonline\.com)"
 _SSO_JWKS_URL = "https://login.eveonline.com/oauth/jwks"
 _SSO_JWKS_TTL_SECONDS = 24 * 3600
 _SSO_JWKS_LOCK = threading.Lock()
@@ -486,7 +488,7 @@ class ESIClient:
         self.user_agent = self.cfg.get("app")["user_agent"]
 
         # Persistent HTTP session for connection pooling (TCP + TLS reuse).
-        quiet_truststore_warning_for_host_pattern(r"esi\.evetech\.net")
+        quiet_truststore_warning_for_host_pattern(TRUSTSTORE_QUIET_HOSTS)
         self._http_session = requests.Session()
         self._http_session.headers.update({
             "Accept": self.esi_header_accept,

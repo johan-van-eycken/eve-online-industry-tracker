@@ -480,3 +480,20 @@ def test_esi_truststore_false_alarm_is_hidden_only_when_verification_is_enabled(
 
     monkeypatch.setenv("EIT_SSL_VERIFY", "0")
     assert warned_hosts() == ["esi.evetech.net", "other.example"]
+
+
+def test_the_esi_client_also_hides_the_false_alarm_for_eve_sso(monkeypatch):
+    import ssl
+    import warnings
+    from urllib3.exceptions import InsecureRequestWarning
+    from eve_online_industry_tracker.infrastructure.esi_client import TRUSTSTORE_QUIET_HOSTS
+    from utils.requests_ssl import quiet_truststore_warning_for_host_pattern
+
+    monkeypatch.setattr(ssl, "SSLContext", type("SSLContext", (), {"__module__": "truststore._api"}))
+    monkeypatch.delenv("EIT_SSL_VERIFY", raising=False)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        quiet_truststore_warning_for_host_pattern(TRUSTSTORE_QUIET_HOSTS)
+        for host in ("esi.evetech.net", "login.eveonline.com", "login.eveonline.com.evil.example"):
+            warnings.warn(f"Unverified HTTPS request is being made to host '{host}'.", InsecureRequestWarning)
+    assert [str(w.message).split("'")[1] for w in seen] == ["login.eveonline.com.evil.example"]
