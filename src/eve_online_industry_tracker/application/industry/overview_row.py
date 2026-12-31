@@ -473,7 +473,13 @@ def get_manufacturing_implant_time_multiplier(row: dict[str, Any], character_id:
     """The share of a manufacturing job's duration pilot `character_id`'s
     implants leave (manufacturing_job.manufacturing_implant_time_multiplier_by_character_id),
     or None when the producer published none for that pilot."""
-    table = get_manufacturing_job(row).get("manufacturing_implant_time_multiplier_by_character_id")
+    return implant_time_multiplier(
+        get_manufacturing_job(row).get("manufacturing_implant_time_multiplier_by_character_id"), character_id)
+
+
+def implant_time_multiplier(table: Any, character_id: int) -> float | None:
+    """Pilot `character_id`'s entry of an implant multiplier table
+    ({str(character_id): share}), or None when absent or not in (0, 1]."""
     value = table.get(str(int(character_id))) if isinstance(table, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < float(value) <= 1:
         return None

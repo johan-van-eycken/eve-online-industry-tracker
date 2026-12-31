@@ -898,16 +898,23 @@ class CharacterAssigner:
         if why is not None:
             logger.info("CharacterAssigner: type_id=%s not built ahead: %s", type_id, why)
             return []
-        fit = math.floor(deadlines[0] / seconds)
+        skill_ids = skill_gate.other_required_skill_ids(orow.get_blueprint_type_id(row), "manufacturing")
+        now = _now()
         out: list[AssignedAction] = []
         for job in _sub_jobs(type_id, row):
-            if job.get("after_job") is not None or fit < 1:
+            if job.get("after_job") is not None:
                 continue
             char_id, char_name = self._best_mfg_char(char_slots, characters, qualified=qualified)
             if char_id is None:
                 break
+            # Fit to the chosen pilot's time: a slower pilot gets fewer runs.
+            per_run, timing = _sub_seconds_per_run(row, char_slots[char_id], char_id, skill_ids)
+            fit = math.floor(deadlines[0] / (per_run or seconds))
+            if fit < 1:
+                continue
             runs = min(int(job["runs"]), fit)
-            war = self._war_hold(type_id, row.get("requested_by_type_ids") or [], runs * seconds)
+            job_seconds = math.ceil((per_run or seconds) * runs)
+            war = self._war_hold(type_id, row.get("requested_by_type_ids") or [], runs * (per_run or seconds))
             if war is not None:
                 logger.info("CharacterAssigner: type_id=%s not built ahead: %s", type_id, war)
                 continue
@@ -943,10 +950,12 @@ class CharacterAssigner:
                 type_id=type_id, type_name=sub.type_name, action_type="sub_manufacture",
                 character_id=char_id, character_name=char_name,
                 quantity=min(int(job["quantity"]), math.floor(runs * per_run)), runs=runs,
-                estimated_cost_isk=cost, estimated_profit_isk=None, estimated_completion=None,
+                estimated_cost_isk=cost, estimated_profit_isk=None,
+                estimated_completion=now + timedelta(seconds=job_seconds),
                 notes=(f"{sub.decision_reason}; cheaper to build than buy (market: "
                        f"{(row.get('market_buy_cost') or 0) / 1e6:.1f}M ISK); ends before the next daily check"
                        + (f"; cut from {job['runs']} to {runs} runs" if runs < int(job["runs"]) else "")
+                       + f"; duration {_format_duration(job_seconds)}, {timing}"
                        + _on_bpc_note(job)),
                 materials=materials,
                 for_next_batch=True,
@@ -1557,6 +1566,8 @@ class CharacterAssigner:
                 _note_skill_block(decision, blocked)
                 return actions
             pilots: list[tuple[int | None, str | None]] = []
+            ends: list[datetime | None] = []
+            skill_ids = skill_gate.other_required_skill_ids(orow.get_blueprint_type_id(row), "manufacturing")
             # The slots its parent reserved at its own turn (_BuildCharger),
             # used first; extra jobs of a re-size look for a free slot.
             reserved = list(row.get("reserved_sub_pilots") or [])
@@ -1581,6 +1592,13 @@ class CharacterAssigner:
                         len(jobs) - index, len(jobs), type_id,
                     )
                     break
+                # A queued job starts when the earlier job on its BPO ends.
+                per_run, timing = _sub_seconds_per_run(row, char_slots[char_id], char_id, skill_ids)
+                start = ends[after - 1] if queued else now
+                job_seconds = None if per_run is None else math.ceil(per_run * int(job["runs"]))
+                end = None if start is None or job_seconds is None else start + timedelta(seconds=job_seconds)
+                duration = ("; duration unknown" if job_seconds is None
+                            else f"; duration {_format_duration(job_seconds)}, {timing}")
                 actions.append(AssignedAction(
                     type_id=type_id,
                     type_name=type_name,
@@ -1591,8 +1609,8 @@ class CharacterAssigner:
                     runs=job["runs"],
                     estimated_cost_isk=job["cost"],
                     estimated_profit_isk=None,
-                    estimated_completion=None,
-                    notes=_sub_manufacture_notes(row, job, index, len(jobs)) + (
+                    estimated_completion=end,
+                    notes=_sub_manufacture_notes(row, job, index, len(jobs)) + duration + (
                         f"; sequential on the same BPO (later): starts after job {after}" if queued else ""
                     ) + _on_bpc_note(job),
                     materials=job["materials"],
@@ -1601,6 +1619,7 @@ class CharacterAssigner:
                     **_job_fee(job.get("fee"), job.get("fee_unknown_reason"), "sub_manufacture", type_id),
                 ))
                 pilots.append((char_id, char_name))
+                ends.append(end)
                 if not queued and not from_reserved:
                     self._take_slot(char_slots, char_id, "sub_manufacture")
             # Reserved for jobs the re-size no longer has: free again.
@@ -3270,31 +3289,55 @@ _PILOT_IMPLANTS = "structure: the producer's; implants: the pilot's"
 _NO_PILOT_IMPLANTS = "structure: the producer's; the pilot's implants are unknown, none applied"
 
 
-def _manufacturing_seconds(
-    row: dict[str, Any], runs: int, pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
-) -> tuple[int, str]:
-    """(seconds, note) of `runs` runs of the row's manufacturing batch for
-    the assigned pilot: the producer's skill- and implant-free time x the
-    pilot's manufacturing-skill multiplier x its implant multiplier (none
-    applied when the producer published none for it: longer, never
-    understated). Without a base time or the pilot's skills: the producer's
-    time, at the builder pilot's skills, said in the note."""
-    batch = int(orow.get_manufacturing_job(row).get("runs") or runs or 1)
+def _pilot_seconds_per_run(
+    base_per_run: float | None, producer_per_run: float | None, implants: float | None,
+    pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
+) -> tuple[float | None, str]:
+    """(seconds of one manufacturing run for the assigned pilot, note): the
+    producer's skill- and implant-free time x the pilot's manufacturing-skill
+    multiplier x its implant multiplier (none applied when the producer
+    published none for it: longer, never understated). Without a base time
+    or the pilot's skills: the producer's time, at the builder pilot's
+    skills, said in the note (None when that is unknown too)."""
     name = str(pilot_slot.get("character_name") or pilot_id)
-    base = orow.get_manufacturing_base_seconds(row)
     by_id = pilot_slot.get("skills_by_id")
-    if base is None or by_id is None:
-        why = "no base time published: refresh the product overview" if base is None else f"{name}'s skills are not loaded"
-        producer = (orow.get_elapsed_time_seconds(row) or 0) / batch * runs
-        return math.ceil(producer), f"timed at the builder pilot's skills ({why})"
+    if base_per_run is None or by_id is None:
+        why = ("no base time published: refresh the product overview" if base_per_run is None
+               else f"{name}'s skills are not loaded")
+        return producer_per_run, f"timed at the builder pilot's skills ({why})"
     skills = pilot_slot.get("skills") or {}
     multiplier = manufacturing_skill_time_multiplier(
         skills.get("Industry", 0), skills.get("Advanced Industry", 0),
         [int(by_id.get(int(tid), 0) or 0) for tid in required_skill_ids],
     )
-    implants = orow.get_manufacturing_implant_time_multiplier(row, pilot_id)
     note = f"at {name}'s skills" + ("" if implants is not None else "; implants unknown, none applied")
-    return math.ceil(base / batch * runs * multiplier * (implants or 1.0)), note
+    return base_per_run * multiplier * (implants or 1.0), note
+
+
+def _manufacturing_seconds(
+    row: dict[str, Any], runs: int, pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
+) -> tuple[int, str]:
+    """(seconds, note) of `runs` runs of a top-level row's manufacturing
+    batch for the assigned pilot (_pilot_seconds_per_run)."""
+    batch = int(orow.get_manufacturing_job(row).get("runs") or runs or 1)
+    base = orow.get_manufacturing_base_seconds(row)
+    per_run, note = _pilot_seconds_per_run(
+        None if base is None else base / batch, (orow.get_elapsed_time_seconds(row) or 0) / batch,
+        orow.get_manufacturing_implant_time_multiplier(row, pilot_id), pilot_slot, pilot_id, required_skill_ids,
+    )
+    return math.ceil((per_run or 0) * runs), note
+
+
+def _sub_seconds_per_run(
+    row: dict[str, Any], pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
+) -> tuple[float | None, str]:
+    """(seconds of one run, note) of a sub-build for the assigned pilot, from
+    its component row's times (ChainPlanner); None when unknown."""
+    return _pilot_seconds_per_run(
+        row.get("sub_base_seconds_per_run"), row.get("sub_seconds_per_run") or None,
+        orow.implant_time_multiplier(row.get("sub_implant_time_multiplier_by_character_id"), pilot_id),
+        pilot_slot, pilot_id, required_skill_ids,
+    )
 
 
 def _time_manufacture(
