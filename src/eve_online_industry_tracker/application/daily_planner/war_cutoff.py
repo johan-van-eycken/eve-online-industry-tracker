@@ -112,8 +112,9 @@ class WarGate:
             self.held.setdefault(int(type_id), why)
         return why
 
-    def manufacture(self, type_id: int, row: dict) -> str | None:
-        """A top-level batch: it starts once today's sub-builds of its components end (self.waits)."""
-        elapsed = orow.get_elapsed_time_seconds(row)
+    def manufacture(self, type_id: int, row: dict, seconds: float | None = None) -> str | None:
+        """A top-level batch: it starts once today's sub-builds of its components end (self.waits).
+        seconds: the job's time at its assigned pilot; None: the row's (builder pilot's) time."""
+        elapsed = orow.get_elapsed_time_seconds(row) if seconds is None else seconds
         wait = self.waits.get(int(type_id), 0.0)
         return self.hold(type_id, [type_id], None if elapsed is None or wait is None else wait + elapsed)

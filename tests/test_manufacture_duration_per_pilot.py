@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -139,3 +140,46 @@ def test_a_parallel_job_is_sized_and_timed_at_its_own_pilot():
         job = jobs[name]
         assert job.estimated_completion == NOW + timedelta(seconds=math.ceil(BASE * multiplier * job.runs))
         assert f"at {name}'s skills" in job.notes
+
+
+# --- final review fixes ---------------------------------------------------------
+
+def test_no_run_fits_does_not_also_say_it_ends_before_a_check():
+    job = _job(_decision(builder_multiplier=AT_5_5, implants={"1": 1.0}, base_per_run=100 * HOUR), _char(3, 0))
+    assert "ends before a daily check" not in job.notes
+
+
+def test_the_war_gate_holds_a_job_that_ends_after_the_cutoff_at_its_pilots_time():
+    from eve_online_industry_tracker.application.daily_planner.war_cutoff import WarGate
+    # 10 runs: 6.8h at the builder's skills, 8.8h at Industry 3; the cutoff is 8h away.
+    decision = _decision(builder_multiplier=AT_5_5, implants={"1": 1.0})
+    decision.overview_row["manufacturing_job"]["industry_profile"] = {"location_id": 7}
+    decision.overview_row["manufacturing_job"]["job_segments"][0]["source"] = "owned_blueprint_copy"
+    gate = WarGate({7: {"label": "Home", "live_at": NOW, "cutoff": NOW + timedelta(hours=8)}},
+                   [decision.overview_row], NOW)
+    plan = ChainPlan(decisions=[decision], sub_request_parent_type_ids=frozenset())
+    actions = CharacterAssigner().assign(
+        plan, [], _Chars([_char(3, 0)]), _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}),
+        blueprint_data=NO_SKILL_REQUIREMENTS, war_gate=gate,
+    )
+    assert [a for a in actions if a.action_type == "manufacture"] == []
+    assert "war: Home" in gate.held[100]
+
+
+def test_a_job_without_any_known_time_gets_no_completion():
+    decision = _decision(builder_multiplier=AT_5_5, base=False)
+    decision.overview_row["manufacturing_job"]["job_segments"][0]["source"] = "owned_blueprint_copy"
+    del decision.overview_row["manufacturing_job"]["time_seconds"]
+    job = _job(decision, _char(3, 0))
+    assert job.estimated_completion is None
+    assert "duration unknown" in job.notes
+
+
+def test_a_parent_waiting_for_its_sub_build_completes_after_the_next_check():
+    sub = SimpleNamespace(is_sub_component=True, type_id=54321, overview_row={"requested_by_type_ids": [100]})
+    parent = SimpleNamespace(action_type="manufacture", type_id=100, notes="Build",
+                             estimated_completion=NOW + timedelta(hours=2))
+    built = SimpleNamespace(action_type="sub_manufacture", type_id=54321, type_name="Widget",
+                            character_name="Knight", for_next_batch=False)
+    character_assigner._note_waiting_parents([sub], [parent, built], first_check_seconds=21.5 * HOUR)
+    assert parent.estimated_completion == NOW + timedelta(hours=23.5)

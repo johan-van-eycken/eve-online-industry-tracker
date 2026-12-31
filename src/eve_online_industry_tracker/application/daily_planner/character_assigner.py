@@ -503,7 +503,7 @@ class CharacterAssigner:
 
         # A parent whose components are sub-built today waits for them: it
         # starts at the next daily check (ChainPlanner counted that wait).
-        _note_waiting_parents(chain_plan.decisions, assigned_actions)
+        _note_waiting_parents(chain_plan.decisions, assigned_actions, (self._deadlines or [None])[0])
         if not low:
             stock_actions = _ahead_and_stock([])
         if low and stock_actions:
@@ -689,6 +689,9 @@ class CharacterAssigner:
                 cut_batch(action, pilot_runs, bp_runs)
                 action.notes += f"; sized to {pilot_runs} runs (ends before a daily check)"
                 bp_runs = pilot_runs
+        if self._pilot_war_hold(int(decision.type_id), row, bp_runs, char_slots[char_id], char_id, skill_ids):
+            lanes[key] = None
+            return None
         self._take_slot(char_slots, char_id, "manufacture")
         if charger is not None and not charger.charge(decision, action, bp_runs, extra=True,
                                                       require_whole=blueprint.get("kind") == "bpc"):
@@ -1269,6 +1272,18 @@ class CharacterAssigner:
         gate = getattr(self, "_war_gate", None)
         return None if gate is None else gate.hold(type_id, type_ids, seconds)
 
+    def _pilot_war_hold(
+        self, type_id: int, row: dict[str, Any], runs: int, pilot_slot: dict[str, Any], pilot_id: int,
+        required_skill_ids: Iterable[int],
+    ) -> str | None:
+        """The war gate's reason to hold back a top-level job of `runs` at its
+        pilot's time, after today's sub-builds it waits on (WarGate.waits)."""
+        gate = getattr(self, "_war_gate", None)
+        if gate is None:
+            return None
+        seconds, _ = _manufacturing_seconds(row, runs, pilot_slot, pilot_id, required_skill_ids)
+        return gate.manufacture(type_id, row, seconds) if seconds is not None else None
+
     def _take_slot(self, char_slots: dict[int, dict], char_id: int, action_type: str) -> None:
         """Consume one slot immediately, so sibling actions cannot reuse it."""
         slot = char_slots.get(char_id)
@@ -1767,6 +1782,12 @@ class CharacterAssigner:
                     "manufacture", type_id,
                 ),
             ))
+            war = self._pilot_war_hold(type_id, row, int(first["runs"]), char_slots[char_id], char_id, mfg_skill_ids)
+            if war is not None:
+                actions.pop()
+                logger.info("CharacterAssigner: type_id=%s no manufacture today: %s", type_id, war)
+                _no_manufacture_today(decision, war)
+                return actions
             self._take_slot(char_slots, char_id, "manufacture")
             if charger is not None and not charger.charge(decision, actions[-1], int(first["runs"])):
                 actions.pop()
@@ -1830,22 +1851,32 @@ class CharacterAssigner:
                 ),
             ))
             day_runs = self._day_runs.get(int(type_id)) if first is None or first["mode"] == "other_bpo" else None
+            late = False
             if day_runs is not None:
                 # The type's runs are sized at the builder pilot's time; the
                 # assigned pilot may be slower (fewer runs fit before the check).
                 batch_seconds, _ = _manufacturing_seconds(row, runs, char_slots[char_id], char_id, mfg_skill_ids)
-                pilot_runs = day_sized_runs(seconds_per_run=batch_seconds / runs,
-                                            room_runs=int(decision.market_room_runs), deadlines=self._deadlines)
+                pilot_runs = None if not batch_seconds else day_sized_runs(
+                    seconds_per_run=batch_seconds / runs, room_runs=int(decision.market_room_runs),
+                    deadlines=self._deadlines)
                 if pilot_runs is None:
+                    late = True
                     actions[-1].notes += f"; ends after the daily check at {char_name}'s skills"
                 else:
                     day_runs = min(day_runs, pilot_runs)
             if day_runs is not None and day_runs != runs:
-                hours = _manufacturing_seconds(row, day_runs, char_slots[char_id], char_id, mfg_skill_ids)[0] / 3600
+                hours = (_manufacturing_seconds(row, day_runs, char_slots[char_id], char_id, mfg_skill_ids)[0] or 0) / 3600
                 cut_batch(actions[-1], day_runs, runs)
-                actions[-1].notes += f"; sized to {day_runs} runs, {hours:.0f}h of job time (ends before a daily check)"
+                actions[-1].notes += f"; sized to {day_runs} runs, {hours:.0f}h of job time" + (
+                    "" if late else " (ends before a daily check)")
                 # The charger cuts to market_cap_runs: the sized batch is the cap now.
                 decision.market_cap_runs = runs = day_runs
+            war = self._pilot_war_hold(type_id, row, runs, char_slots[char_id], char_id, mfg_skill_ids)
+            if war is not None:
+                actions.pop()
+                logger.info("CharacterAssigner: type_id=%s no manufacture today: %s", type_id, war)
+                _no_manufacture_today(decision, war)
+                return actions
             self._take_slot(char_slots, char_id, "manufacture")
             if charger is not None and not charger.charge(
                     decision, actions[-1], runs, whole_bpc=row is decision.overview_row):
@@ -3328,16 +3359,16 @@ def _pilot_seconds_per_run(
 
 def _manufacturing_seconds(
     row: dict[str, Any], runs: int, pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
-) -> tuple[int, str]:
+) -> tuple[int | None, str]:
     """(seconds, note) of `runs` runs of a top-level row's manufacturing
     batch for the assigned pilot (_pilot_seconds_per_run)."""
     batch = int(orow.get_manufacturing_job(row).get("runs") or runs or 1)
-    base = orow.get_manufacturing_base_seconds(row)
+    base, producer = orow.get_manufacturing_base_seconds(row), orow.get_elapsed_time_seconds(row)
     per_run, note = _pilot_seconds_per_run(
-        None if base is None else base / batch, (orow.get_elapsed_time_seconds(row) or 0) / batch,
+        None if base is None else base / batch, None if not producer else producer / batch,
         orow.get_manufacturing_implant_time_multiplier(row, pilot_id), pilot_slot, pilot_id, required_skill_ids,
     )
-    return math.ceil((per_run or 0) * runs), note
+    return (None if per_run is None else math.ceil(per_run * runs)), note
 
 
 def _sub_seconds_per_run(
@@ -3359,6 +3390,10 @@ def _time_manufacture(
     """The manufacture action's completion and duration note, for its final
     runs (after any day-sizing and wallet cut) at its pilot's time."""
     seconds, note = _manufacturing_seconds(row, int(action.runs or 0), pilot_slot, int(action.character_id), required_skill_ids)
+    if seconds is None:
+        action.estimated_completion = None
+        action.notes += "; duration unknown"
+        return
     action.estimated_completion = now + timedelta(seconds=seconds)
     action.notes += f"; duration {_format_duration(seconds)}, {note}"
 
@@ -3493,9 +3528,12 @@ def _sub_jobs(type_id: int, row: dict[str, Any]) -> list[dict[str, Any]]:
     return jobs
 
 
-def _note_waiting_parents(decisions: list[ItemDecision], actions: list[AssignedAction]) -> None:
+def _note_waiting_parents(
+    decisions: list[ItemDecision], actions: list[AssignedAction], first_check_seconds: float | None = None,
+) -> None:
     """Each manufacture action whose components a sub-build of today makes
-    says it starts at the next daily check, after that sub-build."""
+    says it starts at the next daily check, after that sub-build, and its
+    completion moves that far (`first_check_seconds` from now)."""
     by_type: dict[int, list[str]] = {}
     for action in actions:
         if action.action_type == "sub_manufacture" and not action.for_next_batch:
@@ -3509,6 +3547,8 @@ def _note_waiting_parents(decisions: list[ItemDecision], actions: list[AssignedA
         if action.action_type == "manufacture" and int(action.type_id) in waits:
             subs = ", ".join(dict.fromkeys(waits[int(action.type_id)]))
             action.notes = f"{action.notes}; starts at the next daily check, after the sub-build of {subs}"
+            if action.estimated_completion is not None and first_check_seconds:
+                action.estimated_completion += timedelta(seconds=first_check_seconds)
 
 
 def _on_bpc_note(job: dict[str, Any]) -> str:
