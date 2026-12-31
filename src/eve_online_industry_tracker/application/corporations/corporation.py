@@ -395,12 +395,10 @@ class Corporation:
         if not corporation_assets:
             logging.debug(f"No corporation assets to save for {self.corporation_name}.")
             return
-        try:
-            self.assets = []
-            for asset in corporation_assets:
-                new_asset = CorporationAssetsModel(**asset)
-                self.assets.append(new_asset)
-            if self.assets:
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            try:
+                self.assets = [CorporationAssetsModel(**asset) for asset in corporation_assets]
                 sync_asset_history(
                     app_session=self._db_app.session,
                     owner_kind="corporation",
@@ -410,13 +408,21 @@ class Corporation:
                 self._db_app.session.query(CorporationAssetsModel).filter_by(corporation_id=self.corporation_id).delete()
                 self._db_app.session.bulk_save_objects(self.assets)
                 self._db_app.session.commit()
-            else:
-                logging.debug(f"No new corporation assets to save for {self.corporation_name}.")
-            logging.debug(f"Corporation assets saved ({len(self.assets)}) for {self.corporation_name}.")
-        except Exception as e:
-            error_message = f"Failed to save Corporation assets for '{self.corporation_name}'. Error: {str(e)}"
-            logging.error(error_message)
-            raise Exception(error_message)
+                logging.debug(f"Corporation assets saved ({len(self.assets)}) for {self.corporation_name}.")
+                return
+            except Exception as e:
+                self._db_app.session.rollback()
+                if "database is locked" in str(e) and attempt < max_retries:
+                    wait = attempt * 2
+                    logging.warning(
+                        "Database locked saving assets for %s, retry %s/%s in %ss",
+                        self.corporation_name, attempt, max_retries, wait,
+                    )
+                    time.sleep(wait)
+                    continue
+                error_message = f"Failed to save Corporation assets for '{self.corporation_name}'. Error: {str(e)}"
+                logging.error(error_message)
+                raise Exception(error_message)
 
     # -------------------
     # Refresh All Data
