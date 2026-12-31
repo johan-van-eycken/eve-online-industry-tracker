@@ -120,3 +120,22 @@ def test_the_manufacture_action_gets_its_completion():
     job = _job(_decision(builder_multiplier=AT_5_5, implants={"1": 1.0}), _char(3, 0))
     assert job.estimated_completion == NOW + timedelta(seconds=math.ceil(BASE * AT_3_0 * 78))
     assert "duration 2d 20h 38m" in job.notes
+
+
+def test_a_parallel_job_is_sized_and_timed_at_its_own_pilot():
+    from test_daily_planner_parallel_jobs import _Blueprints
+    blueprints = _Blueprints({"item_id": 2, "owner_character_id": None, "kind": "bpo"})
+    plan = ChainPlan(decisions=[_decision(builder_multiplier=AT_5_5, implants={"1": 1.0, "2": 1.0})],
+                     claim_parallel_blueprint=blueprints, sub_request_parent_type_ids=frozenset())
+    actions = CharacterAssigner().assign(
+        plan, [], _Chars([_char(5, 5, char_id=1, name="Duke X1"), _char(3, 0, char_id=2, name="Earl X1")]),
+        _AdminStub(), flat_books({MAT: {"vwap_5d": 1.0 * M}}), blueprint_data=NO_SKILL_REQUIREMENTS,
+    )
+    jobs = {a.character_name: a for a in actions if a.action_type == "manufacture"}
+    assert set(jobs) == {"Duke X1", "Earl X1"}
+    assert jobs["Duke X1"].runs == 102
+    assert jobs["Earl X1"].runs == 78
+    for name, multiplier in (("Duke X1", AT_5_5), ("Earl X1", AT_3_0)):
+        job = jobs[name]
+        assert job.estimated_completion == NOW + timedelta(seconds=math.ceil(BASE * multiplier * job.runs))
+        assert f"at {name}'s skills" in job.notes

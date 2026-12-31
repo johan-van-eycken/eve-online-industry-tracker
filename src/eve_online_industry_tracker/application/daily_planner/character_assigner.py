@@ -678,12 +678,24 @@ class CharacterAssigner:
         bp_runs = int(blueprint.get("runs") or runs)
         if bp_runs < runs:
             cut_batch(action, bp_runs, runs)
+        row = decision.overview_row
+        skill_ids = skill_gate.other_required_skill_ids(orow.get_blueprint_type_id(row), "manufacturing")
+        if blueprint.get("kind") == "bpo" and int(decision.type_id) in getattr(self, "_day_runs", {}):
+            # A day-sized BPO batch at another pilot's time: fewer runs when slower.
+            batch_seconds, _ = _manufacturing_seconds(row, bp_runs, char_slots[char_id], char_id, skill_ids)
+            pilot_runs = day_sized_runs(seconds_per_run=batch_seconds / bp_runs,
+                                        room_runs=int(lane["room"]), deadlines=self._deadlines)
+            if pilot_runs is not None and pilot_runs < bp_runs:
+                cut_batch(action, pilot_runs, bp_runs)
+                action.notes += f"; sized to {pilot_runs} runs (ends before a daily check)"
+                bp_runs = pilot_runs
         self._take_slot(char_slots, char_id, "manufacture")
         if charger is not None and not charger.charge(decision, action, bp_runs, extra=True,
                                                       require_whole=blueprint.get("kind") == "bpc"):
             self._release_slot(char_slots, char_id, "manufacture")
             lanes[key] = None
             return None
+        _time_manufacture(action, row, char_slots[char_id], _now(), skill_ids)
         _take_buy_exit(decision, action, decision.overview_row)
         # One job per blueprint: no copy or invention on it today.
         if item_id is not None:
