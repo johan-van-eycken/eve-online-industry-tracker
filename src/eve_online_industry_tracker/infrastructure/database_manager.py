@@ -1,9 +1,17 @@
 import os
 import json
+import sqlite3
 import pandas as pd  # pyright: ignore[reportMissingModuleSource]
 from sqlalchemy import create_engine, text, DDL, event  # pyright: ignore[reportMissingImports]
 from sqlalchemy.orm import scoped_session, sessionmaker  # pyright: ignore[reportMissingImports]
 from typing import Optional, List
+
+
+def is_sqlite_lock(exc: BaseException) -> bool:
+    """SQLITE_BUSY or SQLITE_LOCKED (with any extended code, e.g. BUSY_SNAPSHOT), raw or wrapped by
+    SQLAlchemy: worth a retry after a rollback. Judged by the error code, not the message."""
+    code = getattr(getattr(exc, "orig", exc), "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 # ----------------------------

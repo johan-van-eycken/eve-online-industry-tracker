@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 
 from sqlalchemy.orm import Session
 
@@ -12,10 +13,15 @@ from eve_online_industry_tracker.application.characters.asset_history import (  
     sync_asset_history,
 )
 import eve_online_industry_tracker.application.characters.character as character_module  # noqa: E402
+import eve_online_industry_tracker.application.corporations.corporation as corporation_module  # noqa: E402
 from eve_online_industry_tracker.application.characters.character import Character  # noqa: E402
+from eve_online_industry_tracker.application.corporations.corporation import Corporation  # noqa: E402
 from eve_online_industry_tracker.application.characters.asset_provenance import resolve_industry_job_cost_snapshot  # noqa: E402
 from eve_online_industry_tracker.infrastructure.models import (
     Blueprints,
+    CorporationAssetEventModel,
+    CorporationAssetHistoryModel,
+    CorporationAssetsModel,
     CharacterAssetEventModel,
     CharacterAssetHistoryModel,
     CharacterAssetsModel,
@@ -144,6 +150,44 @@ def test_sync_asset_history_records_asset_lifecycle_events(session_provider) -> 
     history_rows = app_session.query(CharacterAssetHistoryModel).order_by(CharacterAssetHistoryModel.item_id).all()
     assert len(history_rows) == 2
     assert [row.item_id for row in history_rows] == [1001, 1003]
+
+
+def test_corporation_asset_save_rolls_back_and_retries_a_database_lock(app_session, monkeypatch) -> None:
+    corporation = object.__new__(Corporation)
+    corporation.corporation_id = 1
+    corporation.corporation_name = "Us"
+    corporation._db_app = _FakeDbManager(app_session)
+    asset = {
+        "corporation_id": 1,
+        "item_id": 1001,
+        "type_id": 34,
+        "location_id": 6001,
+        "is_singleton": False,
+        "is_blueprint_copy": False,
+        "quantity": 5,
+    }
+    bulk_save = app_session.bulk_save_objects
+    calls = 0
+
+    def bulk_save_with_transient_lock(objects, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # A table lock reads "database table is locked": the old message match did not retry it.
+            error = sqlite3.OperationalError("database table is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+            raise error
+        return bulk_save(objects, *args, **kwargs)
+
+    monkeypatch.setattr(app_session, "bulk_save_objects", bulk_save_with_transient_lock)
+    monkeypatch.setattr(corporation_module.time, "sleep", lambda _: None)
+
+    corporation.save_corporation_assets([asset])
+
+    assert calls > 1
+    assert app_session.query(CorporationAssetsModel).filter_by(corporation_id=1).count() == 1
+    assert app_session.query(CorporationAssetHistoryModel).filter_by(corporation_id=1).count() == 1
+    assert app_session.query(CorporationAssetEventModel).filter_by(corporation_id=1).count() == 1
 
 
 def test_lookup_historical_blueprint_provenance_resolves_exact_vanished_bpc(session_provider) -> None:

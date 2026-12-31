@@ -1,7 +1,6 @@
 import gzip
 import hashlib
 import logging
-import os
 import socket
 import tempfile
 from datetime import datetime, timezone
@@ -164,7 +163,7 @@ def quiet_truststore_false_alarm() -> None:
     truststore checks the certificate itself (macOS keychain, Windows store) and hands urllib3 a
     context that formally says CERT_NONE, so urllib3 warns although the request is verified
     (expired and self-signed certificates are rejected). Kept when verification is really off
-    (EIT_SSL_VERIFY=0) or truststore isn't active, and for every non-AWS host.
+    (EIT_SSL_VERIFY=0) or truststore isn't active, and for every other host.
     """
     quiet_truststore_warning_for_host_pattern(r"[^']*\.amazonaws\.com")
 

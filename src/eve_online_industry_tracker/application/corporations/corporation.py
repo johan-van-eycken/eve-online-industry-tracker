@@ -1,17 +1,18 @@
 import logging
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS, esi_get_back_to_known, transaction_key
 
 from eve_online_industry_tracker.config.config_manager import ConfigManager
-from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
+from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager, is_sqlite_lock
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
 from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationStructuresModel \
@@ -100,6 +101,7 @@ def _in_query(session, model_class, ids: set, chunk_size: int = 900) -> list:
 
 WAR_REFRESH_MIN_INTERVAL = timedelta(hours=1)  # refresh_war_state at plan time, at most this often
 WAR_MATCH_DETAIL_CAP = 100  # /wars/{id} reads per refresh when matching notification-built wars
+SQLITE_LOCK_RETRIES = 2
 
 
 def _war_values(war: Dict[str, Any]) -> Dict[str, Any]:
@@ -392,12 +394,10 @@ class Corporation:
         if not corporation_assets:
             logging.debug(f"No corporation assets to save for {self.corporation_name}.")
             return
-        try:
-            self.assets = []
-            for asset in corporation_assets:
-                new_asset = CorporationAssetsModel(**asset)
-                self.assets.append(new_asset)
-            if self.assets:
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            try:
+                self.assets = [CorporationAssetsModel(**asset) for asset in corporation_assets]
                 sync_asset_history(
                     app_session=self._db_app.session,
                     owner_kind="corporation",
@@ -407,13 +407,21 @@ class Corporation:
                 self._db_app.session.query(CorporationAssetsModel).filter_by(corporation_id=self.corporation_id).delete()
                 self._db_app.session.bulk_save_objects(self.assets)
                 self._db_app.session.commit()
-            else:
-                logging.debug(f"No new corporation assets to save for {self.corporation_name}.")
-            logging.debug(f"Corporation assets saved ({len(self.assets)}) for {self.corporation_name}.")
-        except Exception as e:
-            error_message = f"Failed to save Corporation assets for '{self.corporation_name}'. Error: {str(e)}"
-            logging.error(error_message)
-            raise Exception(error_message)
+                logging.debug(f"Corporation assets saved ({len(self.assets)}) for {self.corporation_name}.")
+                return
+            except Exception as e:
+                self._db_app.session.rollback()
+                if is_sqlite_lock(e) and attempt < max_retries:
+                    wait = attempt * 2
+                    logging.warning(
+                        "Database locked saving assets for %s, retry %s/%s in %ss",
+                        self.corporation_name, attempt, max_retries, wait,
+                    )
+                    time.sleep(wait)
+                    continue
+                error_message = f"Failed to save Corporation assets for '{self.corporation_name}'. Error: {str(e)}"
+                logging.error(error_message)
+                raise Exception(error_message)
 
     # -------------------
     # Refresh All Data
@@ -789,8 +797,17 @@ class Corporation:
             )
             for a in alerts if a.get("notification_id") is not None
         ]).on_conflict_do_nothing(index_elements=["notification_id"])
-        self._db_app.session.execute(stmt)
-        self._db_app.session.commit()
+        session = self._db_app.session
+        for attempt in range(SQLITE_LOCK_RETRIES):
+            try:
+                session.execute(stmt)
+                session.commit()
+                return
+            except OperationalError as exc:
+                session.rollback()
+                if not is_sqlite_lock(exc) or attempt == SQLITE_LOCK_RETRIES - 1:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
 
     def _save_war_status(self, reason: Optional[str]) -> None:
         """Only the war-status columns, like refresh_wallet_balances: save_corporation would blank other fields."""
