@@ -722,7 +722,6 @@ class ChainPlanner:
                     d.type_name for d in build_decisions if int(d.type_id) in sub.overview_row["requested_by_type_ids"]
                 }))
                 sub.decision_reason = f"Sub-manufacture ahead: components for the next batch of {parents}"
-                sub.overview_row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
             return subs
 
         def _stock(regular_type_ids: set[int], taken: dict[int, int], busy: set[int]) -> list[ItemDecision]:
@@ -759,7 +758,6 @@ class ChainPlanner:
                 sub.decision_reason = (f"Stock: {row['quantity_needed']} of {row['quantity_requested']} for one "
                                        f"batch of {names}; building saves {saving / 1e6:.1f}M")
                 row["for_stock"] = True
-                row["sub_seconds_per_run"] = self._component_seconds_per_run(int(sub.type_id), phase1_data)
             return subs
 
         def _claim_sub_bpc(sub: ItemDecision, item_id: int) -> bool:
@@ -2235,6 +2233,16 @@ class ChainPlanner:
                 "sub_install_fee": install_fee,
                 "sub_install_fee_unknown_reason": fee_unknown_reason,
                 "market_buy_cost": market_cost,
+                # The component's own row's time of one run: at the builder
+                # pilot's skills, and without skills and implants (base), with
+                # each pilot's implant multiplier, so the assigner times a job
+                # at its pilot's. None: no row of its own (or no base yet).
+                # shortcut: a sub-build is timed at its component row's TE, not each job's own TE;
+                # upgrade when sub_job_batches carry duration_seconds_base
+                "sub_seconds_per_run": self._component_seconds_per_run(mat_type_id, phase1_data),
+                "sub_base_seconds_per_run": self._component_base_seconds_per_run(mat_type_id, phase1_data),
+                "sub_implant_time_multiplier_by_character_id": self._component_implant_multipliers(
+                    mat_type_id, phase1_data),
             },
         )
 
@@ -2247,6 +2255,28 @@ class ChainPlanner:
                 seconds = orow.get_elapsed_time_seconds(row)
                 if isinstance(runs, int) and runs > 0 and seconds and seconds > 0:
                     return seconds / runs
+        return None
+
+    @staticmethod
+    def _component_base_seconds_per_run(type_id: int, phase1_data: dict[str, Any]) -> float | None:
+        """The component's own overview row's time of one run without skills
+        and implants (orow.get_manufacturing_base_seconds), or None."""
+        for row in phase1_data.get("overview_rows") or []:
+            if isinstance(row, dict) and int(row.get("type_id") or 0) == int(type_id):
+                runs = orow.get_manufacturing_job(row).get("runs")
+                base = orow.get_manufacturing_base_seconds(row)
+                if isinstance(runs, int) and runs > 0 and base:
+                    return base / runs
+        return None
+
+    @staticmethod
+    def _component_implant_multipliers(type_id: int, phase1_data: dict[str, Any]) -> dict[str, float] | None:
+        """The component's own overview row's implant multiplier per pilot, or None."""
+        for row in phase1_data.get("overview_rows") or []:
+            if isinstance(row, dict) and int(row.get("type_id") or 0) == int(type_id):
+                table = orow.get_manufacturing_job(row).get("manufacturing_implant_time_multiplier_by_character_id")
+                if isinstance(table, dict):
+                    return table
         return None
 
     @staticmethod

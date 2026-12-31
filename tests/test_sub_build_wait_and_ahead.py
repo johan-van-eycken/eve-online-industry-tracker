@@ -68,6 +68,9 @@ class _Gate:
     def check(self, _bp, _activity):
         return frozenset({1}), None
 
+    def other_required_skill_ids(self, _bp, _activity):
+        return []
+
 
 def _assigner(deadline_seconds):
     assigner = ca.CharacterAssigner()

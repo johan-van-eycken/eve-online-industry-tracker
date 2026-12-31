@@ -1486,9 +1486,21 @@ class InventionPlanningMixin:
 
     def _research_implant_multipliers(self, ctx: _ProductPlanningContext) -> dict[str, dict[str, float]]:
         """{character_id: {research activity: the share of the duration its
-        implants leave}} for the selected character and every corp pilot
-        whose industry payload is known (an unknown one is left out: the
-        planner then applies no implants, the longer duration)."""
+        implants leave}} (_implant_time_multipliers)."""
+        return self._implant_time_multipliers(ctx, ("research_material", "research_time"))
+
+    def _manufacturing_implant_multipliers(self, ctx: _ProductPlanningContext) -> dict[str, float]:
+        """{character_id: the share of a manufacturing job's duration its implants leave}."""
+        return {cid: by_activity["manufacturing"]
+                for cid, by_activity in self._implant_time_multipliers(ctx, ("manufacturing",)).items()}
+
+    def _implant_time_multipliers(
+        self, ctx: _ProductPlanningContext, activities: tuple[str, ...],
+    ) -> dict[str, dict[str, float]]:
+        """{character_id: {activity: the share of the duration its implants
+        leave}} for the selected character and every corp pilot whose
+        industry payload is known (an unknown one is left out: the planner
+        then applies no implants, the longer duration)."""
         payloads: dict[int, Any] = {}
         for cid, capacity in (ctx.invention_context.slot_capacity_by_character_id or {}).items():
             if capacity.industry_payload is not None:
@@ -1500,7 +1512,7 @@ class InventionPlanningMixin:
                 activity: 1.0 - self._implant_reduction(
                     character_modifier_payload=dict(payload), activity=activity, metric="time",
                 )
-                for activity in ("research_material", "research_time")
+                for activity in activities
             }
             for cid, payload in sorted(payloads.items())
         }

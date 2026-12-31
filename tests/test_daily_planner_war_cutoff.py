@@ -178,7 +178,7 @@ class _HoldAll:
     def __init__(self):
         self.calls = []
 
-    def manufacture(self, type_id, row):
+    def manufacture(self, type_id, row, seconds=None):
         return None
 
     def hold(self, type_id, type_ids, seconds):

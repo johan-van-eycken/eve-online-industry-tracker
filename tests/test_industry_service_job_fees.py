@@ -330,3 +330,25 @@ def test_an_owned_bpo_row_publishes_its_copy_fee_per_run() -> None:
 def test_a_row_without_an_owned_bpo_publishes_no_copy_fee(monkeypatch) -> None:
     mj = _invention_overview(monkeypatch, profile=_FEE_PROFILE)[5002]["manufacturing_job"]
     assert "copy_job_cost_per_run" not in mj
+
+
+def test_every_manufacturing_row_publishes_its_base_time_and_each_pilots_implants() -> None:
+    """The planner times a manufacture at the assigned pilot's skills and
+    implants: the segments carry the time without either, and each pilot's
+    implant multiplier sits beside them. A fake implant cuts the producer
+    character's manufacturing time 4 %; Industry 5 cuts it 20 %."""
+    implant = {"modifiers": [{"activity": "manufacturing", "metric": "time", "value": 0.04}]}
+    service = _build_service(
+        blueprint_rows=[_blueprint_row()], profile=_FEE_PROFILE,
+        character_modifiers={"modifier_skills": [{"type_name": "Industry", "trained_skill_level": 5}],
+                             "implants": [implant]},
+        trained_skill_levels={}, owned_assets=([], [], {}, {}, {}),
+        adjusted_price_map={34: {"adjusted_price": 5.0}, 5001: {"adjusted_price": 100.0}},
+    )
+    (row,) = service.industry_manufacturing_product_overview(
+        build_from_bpc=False, have_blueprint_source_only=False, maximize_bp_runs=False, character_id=1,
+    )
+    mj = row["manufacturing_job"]
+    (segment,) = mj["job_segments"]
+    assert abs(segment["duration_seconds"] - segment["duration_seconds_base"] * 0.8 * 0.96) <= 1  # each rounded up once
+    assert mj["manufacturing_implant_time_multiplier_by_character_id"]["1"] == pytest.approx(0.96)
