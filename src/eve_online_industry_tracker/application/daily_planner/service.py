@@ -9,7 +9,9 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
+import time
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -275,6 +277,9 @@ def _no_sde_session() -> None:
     return None
 
 
+COMPUTE_PHASES = 9  # the "(phase N)" labels of _run_phases
+
+
 class _ComputeStep:
     """Names the input or phase a compute failure came from, for the status banner.
 
@@ -288,6 +293,7 @@ class _ComputeStep:
         self._label = label
 
     def __enter__(self) -> "_ComputeStep":
+        self._service._enter_step(self._label)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
@@ -326,6 +332,11 @@ class DailyPlannerService:
         self._status: str = "idle"   # "idle" | "running" | "done" | "failed"
         self._error: str | None = None
         self._failed_step: str | None = None
+        # The status poll's progress: the step running now, its phase (1-9) and when the compute started.
+        self._step: str | None = None
+        self._phase: int = 0
+        self._started_at: float | None = None
+        self._finished_at: float | None = None
 
         # Sub-components
         self._feedback_processor = FeedbackProcessor(
@@ -379,9 +390,22 @@ class DailyPlannerService:
         thread.start()
 
     def get_compute_status(self) -> dict[str, Any]:
-        """Return current computation status."""
+        """Return current computation status, with the step running now (the
+        innermost _ComputeStep), its phase of COMPUTE_PHASES and the seconds
+        since the compute started (its total once it has ended)."""
         with self._lock:
-            return {"status": self._status, "error": self._error}
+            elapsed = None
+            if self._started_at is not None:
+                elapsed = (self._finished_at or time.monotonic()) - self._started_at
+            return {"status": self._status, "error": self._error, "step": self._step,
+                    "phase": self._phase, "phases": COMPUTE_PHASES, "elapsed_seconds": elapsed}
+
+    def _enter_step(self, label: str) -> None:
+        # No lock: two plain attribute writes, and the poll may read the previous step for a moment.
+        phase = re.search(r"\(phase (\d+)\)", label)
+        self._step = label
+        if phase:
+            self._phase = int(phase.group(1))
 
     def get_active_plan(self) -> dict[str, Any]:
         """Fetch the active plan and compute freshness_score for the response.
@@ -609,6 +633,15 @@ class DailyPlannerService:
     def _run_compute_pipeline(self) -> None:
         logger.info("DailyPlannerService: starting plan computation")
         self._failed_step = None
+        with self._lock:
+            self._step, self._phase, self._started_at, self._finished_at = None, 0, time.monotonic(), None
+        try:
+            self._run_phases()
+        finally:
+            with self._lock:
+                self._finished_at = time.monotonic()
+
+    def _run_phases(self) -> None:
         try:
             with _ComputeStep(self, "collecting data (phase 1)"):
                 phase1_data = self._phase_1_collect()
