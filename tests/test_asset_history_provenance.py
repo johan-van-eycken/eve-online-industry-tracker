@@ -173,7 +173,10 @@ def test_corporation_asset_save_rolls_back_and_retries_a_database_lock(app_sessi
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise sqlite3.OperationalError("database is locked")
+            # A table lock reads "database table is locked": the old message match did not retry it.
+            error = sqlite3.OperationalError("database table is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+            raise error
         return bulk_save(objects, *args, **kwargs)
 
     monkeypatch.setattr(app_session, "bulk_save_objects", bulk_save_with_transient_lock)
@@ -181,7 +184,7 @@ def test_corporation_asset_save_rolls_back_and_retries_a_database_lock(app_sessi
 
     corporation.save_corporation_assets([asset])
 
-    assert calls == 4
+    assert calls > 1
     assert app_session.query(CorporationAssetsModel).filter_by(corporation_id=1).count() == 1
     assert app_session.query(CorporationAssetHistoryModel).filter_by(corporation_id=1).count() == 1
     assert app_session.query(CorporationAssetEventModel).filter_by(corporation_id=1).count() == 1

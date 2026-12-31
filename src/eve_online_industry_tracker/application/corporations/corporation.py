@@ -1,6 +1,5 @@
 import logging
 import json
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -13,7 +12,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS, esi_get_back_to_known, transaction_key
 
 from eve_online_industry_tracker.config.config_manager import ConfigManager
-from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
+from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager, is_sqlite_lock
 from eve_online_industry_tracker.infrastructure.sde.types import asset_volumes
 from eve_online_industry_tracker.infrastructure.persistence import market_order_issues_repo, market_order_snapshots_repo
 from eve_online_industry_tracker.infrastructure.models import CorporationModel, CorporationStructuresModel \
@@ -412,7 +411,7 @@ class Corporation:
                 return
             except Exception as e:
                 self._db_app.session.rollback()
-                if "database is locked" in str(e) and attempt < max_retries:
+                if is_sqlite_lock(e) and attempt < max_retries:
                     wait = attempt * 2
                     logging.warning(
                         "Database locked saving assets for %s, retry %s/%s in %ss",
@@ -806,12 +805,7 @@ class Corporation:
                 return
             except OperationalError as exc:
                 session.rollback()
-                error_code = getattr(exc.orig, "sqlite_errorcode", None)
-                if (
-                    not isinstance(error_code, int)
-                    or (error_code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-                    or attempt == SQLITE_LOCK_RETRIES - 1
-                ):
+                if not is_sqlite_lock(exc) or attempt == SQLITE_LOCK_RETRIES - 1:
                     raise
                 time.sleep(0.1 * (attempt + 1))
 

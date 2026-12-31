@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from eve_online_industry_tracker.application import market_fees
 from eve_online_industry_tracker.config.admin_settings import AdminSettingInvalid
-from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager
+from eve_online_industry_tracker.infrastructure.database_manager import DatabaseManager, is_sqlite_lock
 from eve_online_industry_tracker.config.config_manager import ConfigManager
 from eve_online_industry_tracker.infrastructure.esi_client import ESI_REQUEST_ERRORS, ESIClient, esi_get_back_to_known, transaction_key
 from eve_online_industry_tracker.infrastructure.esi_service import ESIService
@@ -469,7 +469,7 @@ class Character:
 
             except Exception as e:
                 self._db_app.session.rollback()
-                if "database is locked" in str(e) and attempt < max_retries:
+                if is_sqlite_lock(e) and attempt < max_retries:
                     wait = attempt * 2
                     logging.warning(f"Database locked saving assets for {self.character_name}, retry {attempt}/{max_retries} in {wait}s")
                     time.sleep(wait)
