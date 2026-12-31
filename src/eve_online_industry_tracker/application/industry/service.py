@@ -2742,6 +2742,13 @@ class IndustryService(
             self._implant_reduction(character_modifier_payload=selected_character_modifiers, activity=activity, metric="time"),
         ])
         time_reduction = self._combine_reductions(time_factors)
+        # Without skills and implants (TE, structure and rigs only): the daily planner applies the ASSIGNED
+        # pilot's skills and implants to it (one convention with research's _base durations).
+        time_reduction_base = self._combine_reductions([
+            *([float(blueprint_time_efficiency) / 100.0] if blueprint_time_efficiency > 0 else []),
+            self._profile_base_reduction(profile_payload=selected_industry_profile, activity=activity, metric="time"),
+            self._profile_rig_reduction(profile_payload=selected_industry_profile, activity=activity, metric="time", manufacturing_group=manufacturing_group),
+        ])
         cost_reduction = self._combine_reductions([
             self._profile_base_reduction(profile_payload=selected_industry_profile, activity=activity, metric="cost"),
             self._profile_rig_reduction(profile_payload=selected_industry_profile, activity=activity, metric="cost", manufacturing_group=manufacturing_group),
@@ -2755,8 +2762,8 @@ class IndustryService(
         result: dict[str, Any] = {
             "activity": activity, "duration_seconds": duration_seconds,
             "base_duration_seconds": base_time_seconds * runs,
-            "time_reduction": time_reduction, "cost_reduction": cost_reduction,
-            "cost_index": cost_index, **job_cost,
+            "time_reduction": time_reduction, "time_reduction_base": time_reduction_base,
+            "cost_reduction": cost_reduction, "cost_index": cost_index, **job_cost,
         }
         if material_reduction is not None:
             result["material_reduction"] = material_reduction
@@ -2901,6 +2908,10 @@ class IndustryService(
             segment["duration_seconds"] = self._round_duration_seconds(
                 base_time_seconds * int(segment["runs"]) * max(0.0, 1.0 - segment["time_reduction"])
             )
+            if segment_cost.get("time_reduction_base") is not None:
+                segment["duration_seconds_base"] = self._round_duration_seconds(
+                    base_time_seconds * int(segment["runs"]) * max(0.0, 1.0 - float(segment_cost["time_reduction_base"]))
+                )
             segment["materials"] = {}
         material_reduction, material_differs = self._runs_weighted_reduction(job_segments, "material_reduction")
         time_reduction, time_differs = self._runs_weighted_reduction(job_segments, "time_reduction")
@@ -4180,6 +4191,11 @@ class IndustryService(
             row_out["manufacturing_job"]["rig_bonus_unknown_metrics"] = list(
                 self._aggregate_only_rig_metrics(ctx.selected_industry_profile)
             )
+        # The planner times a manufacture at the ASSIGNED pilot's implants (the segments'
+        # duration_seconds_base has none): each corp pilot's, as for research.
+        row_out["manufacturing_job"]["manufacturing_implant_time_multiplier_by_character_id"] = (
+            self._manufacturing_implant_multipliers(ctx)
+        )
         if matched_blueprint_originals:
             # An owned BPO, the only blueprint the daily planner researches:
             # its ME/TE research fee per level (Capital Reserved). Also on

@@ -452,6 +452,34 @@ def get_research_duration_seconds(
     return high - low if high >= low >= 0 else None
 
 
+def get_manufacturing_base_seconds(row: dict[str, Any]) -> int | None:
+    """The batch's manufacturing time without skills and implants (TE,
+    structure and rigs only): the sum of its job segments'
+    duration_seconds_base. None without segments, or when any segment lacks
+    it (an overview cached before the producer published it)."""
+    segments = get_manufacturing_job(row).get("job_segments")
+    if not isinstance(segments, list) or not segments:
+        return None
+    total = 0
+    for segment in segments:
+        value = segment.get("duration_seconds_base") if isinstance(segment, dict) else None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        total += value
+    return total
+
+
+def get_manufacturing_implant_time_multiplier(row: dict[str, Any], character_id: int) -> float | None:
+    """The share of a manufacturing job's duration pilot `character_id`'s
+    implants leave (manufacturing_job.manufacturing_implant_time_multiplier_by_character_id),
+    or None when the producer published none for that pilot."""
+    table = get_manufacturing_job(row).get("manufacturing_implant_time_multiplier_by_character_id")
+    value = table.get(str(int(character_id))) if isinstance(table, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < float(value) <= 1:
+        return None
+    return float(value)
+
+
 def get_research_implant_time_multiplier(row: dict[str, Any], character_id: int, activity: str) -> float | None:
     """The share of a research job's duration pilot `character_id`'s implants
     leave (manufacturing_job.research_implant_time_multiplier_by_character_id),
