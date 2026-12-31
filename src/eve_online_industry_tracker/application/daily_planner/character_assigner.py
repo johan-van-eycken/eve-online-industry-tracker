@@ -22,7 +22,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from eve_online_industry_tracker.infrastructure.sde.blueprints import reduced_batch_quantity
@@ -70,7 +70,10 @@ from eve_online_industry_tracker.application.daily_planner.wallet_budget import 
     max_affordable_runs,
 )
 from eve_online_industry_tracker.application.industry import overview_row as orow
-from eve_online_industry_tracker.application.industry.research_time import research_skill_time_multiplier
+from eve_online_industry_tracker.application.industry.research_time import (
+    manufacturing_skill_time_multiplier,
+    research_skill_time_multiplier,
+)
 from eve_online_industry_tracker.application.market_pricing.price_policy import MaterialBookLedger
 # The slot model and skill readers are shared with the producer's parallel
 # invention lanes, so both count the same slots.
@@ -1709,6 +1712,7 @@ class CharacterAssigner:
         if char_id is None and mfg_owners:
             logger.info("CharacterAssigner: type_id=%s: its blueprint's owner has no free mfg slot", type_id)
             _no_manufacture_today(decision, f"owner {_pilot_names(characters, mfg_owners)} has no free slot")
+        mfg_skill_ids = skill_gate.other_required_skill_ids(bp_type_id, "manufacturing")
         if char_id is not None and first is not None and first["mode"] == "part":
             actions.append(AssignedAction(
                 type_id=type_id,
@@ -1737,6 +1741,7 @@ class CharacterAssigner:
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _time_manufacture(actions[-1], row, char_slots[char_id], now, mfg_skill_ids)
                 _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1], characters)
         elif char_id is not None:
@@ -1794,8 +1799,18 @@ class CharacterAssigner:
                 ),
             ))
             day_runs = self._day_runs.get(int(type_id)) if first is None or first["mode"] == "other_bpo" else None
+            if day_runs is not None:
+                # The type's runs are sized at the builder pilot's time; the
+                # assigned pilot may be slower (fewer runs fit before the check).
+                batch_seconds, _ = _manufacturing_seconds(row, runs, char_slots[char_id], char_id, mfg_skill_ids)
+                pilot_runs = day_sized_runs(seconds_per_run=batch_seconds / runs,
+                                            room_runs=int(decision.market_room_runs), deadlines=self._deadlines)
+                if pilot_runs is None:
+                    actions[-1].notes += f"; ends after the daily check at {char_name}'s skills"
+                else:
+                    day_runs = min(day_runs, pilot_runs)
             if day_runs is not None and day_runs != runs:
-                hours = (orow.get_elapsed_time_seconds(row) or 0) * day_runs / runs / 3600
+                hours = _manufacturing_seconds(row, day_runs, char_slots[char_id], char_id, mfg_skill_ids)[0] / 3600
                 cut_batch(actions[-1], day_runs, runs)
                 actions[-1].notes += f"; sized to {day_runs} runs, {hours:.0f}h of job time (ends before a daily check)"
                 # The charger cuts to market_cap_runs: the sized batch is the cap now.
@@ -1806,6 +1821,7 @@ class CharacterAssigner:
                 actions.pop()
                 self._release_slot(char_slots, char_id, "manufacture")
             else:
+                _time_manufacture(actions[-1], row, char_slots[char_id], now, mfg_skill_ids)
                 _take_buy_exit(decision, actions[-1], row)
                 _component_buy_reasons(decision, actions[-1], characters)
         else:
@@ -2571,6 +2587,13 @@ class _SkillGate:
             blocked = "; ".join(self.pilot_lacks(blueprint_type_id, activity, o, prefix="owner") for o in owners)
         return qualified, blocked
 
+    def other_required_skill_ids(self, blueprint_type_id: int | None, activity: str) -> list[int]:
+        """The activity's required skills other than Industry and Advanced
+        Industry (1% time each per trained level); empty when unknown."""
+        entries, _unknown = activity_skill_requirements(self._data, blueprint_type_id, activity)
+        return [int(e.get("type_id") or 0) for e in entries or []
+                if str(e.get("type_name") or "").strip() not in ("Industry", "Advanced Industry")]
+
     def pilot_lacks(self, blueprint_type_id: int | None, activity: str, char_id: int | None, *, prefix: str) -> str:
         """What one pilot lacks for the activity, e.g. "owner Pilot Alpha lacks
         the skills: Energy Weapon Rigging 4 (at 2)"."""
@@ -3245,6 +3268,44 @@ def _pilot_skills(char_slots: dict[int, dict[str, Any]], char_id: int) -> dict[s
 _PRODUCER_STRUCTURE_AND_IMPLANTS = "structure and implants: the producer's"
 _PILOT_IMPLANTS = "structure: the producer's; implants: the pilot's"
 _NO_PILOT_IMPLANTS = "structure: the producer's; the pilot's implants are unknown, none applied"
+
+
+def _manufacturing_seconds(
+    row: dict[str, Any], runs: int, pilot_slot: dict[str, Any], pilot_id: int, required_skill_ids: Iterable[int],
+) -> tuple[int, str]:
+    """(seconds, note) of `runs` runs of the row's manufacturing batch for
+    the assigned pilot: the producer's skill- and implant-free time x the
+    pilot's manufacturing-skill multiplier x its implant multiplier (none
+    applied when the producer published none for it: longer, never
+    understated). Without a base time or the pilot's skills: the producer's
+    time, at the builder pilot's skills, said in the note."""
+    batch = int(orow.get_manufacturing_job(row).get("runs") or runs or 1)
+    name = str(pilot_slot.get("character_name") or pilot_id)
+    base = orow.get_manufacturing_base_seconds(row)
+    by_id = pilot_slot.get("skills_by_id")
+    if base is None or by_id is None:
+        why = "no base time published: refresh the product overview" if base is None else f"{name}'s skills are not loaded"
+        producer = (orow.get_elapsed_time_seconds(row) or 0) / batch * runs
+        return math.ceil(producer), f"timed at the builder pilot's skills ({why})"
+    skills = pilot_slot.get("skills") or {}
+    multiplier = manufacturing_skill_time_multiplier(
+        skills.get("Industry", 0), skills.get("Advanced Industry", 0),
+        [int(by_id.get(int(tid), 0) or 0) for tid in required_skill_ids],
+    )
+    implants = orow.get_manufacturing_implant_time_multiplier(row, pilot_id)
+    note = f"at {name}'s skills" + ("" if implants is not None else "; implants unknown, none applied")
+    return math.ceil(base / batch * runs * multiplier * (implants or 1.0)), note
+
+
+def _time_manufacture(
+    action: AssignedAction, row: dict[str, Any], pilot_slot: dict[str, Any], now: datetime,
+    required_skill_ids: Iterable[int],
+) -> None:
+    """The manufacture action's completion and duration note, for its final
+    runs (after any day-sizing and wallet cut) at its pilot's time."""
+    seconds, note = _manufacturing_seconds(row, int(action.runs or 0), pilot_slot, int(action.character_id), required_skill_ids)
+    action.estimated_completion = now + timedelta(seconds=seconds)
+    action.notes += f"; duration {_format_duration(seconds)}, {note}"
 
 
 def _research_seconds(
