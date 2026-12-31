@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from streamlit_ui.api.admin_settings import planner_page_defaults
 from streamlit_ui.api.daily_planner import compute_plan, get_market_intel_status, get_plan, get_status
 from streamlit_ui.components.stat_tiles import render_stat_tiles
 from streamlit_ui.state.daily_planner_page import DailyPlannerPageState
+from streamlit_ui.state.industry_snapshot_page import _format_elapsed_seconds
 from streamlit_ui.state.war_banner import plan_war_banners
 
 logger = logging.getLogger(__name__)
@@ -461,6 +463,18 @@ def market_intel_warning(market_status: dict) -> str | None:
 # Main render function
 # ---------------------------------------------------------------------------
 
+
+def compute_progress(status_data: dict[str, Any]) -> tuple[float, str, str]:
+    """(bar fraction, title, elapsed m:ss) of a running compute, from the status poll: its phase of the
+    pipeline's phases and the step running now; before the first step an empty bar and no time."""
+    phase, phases = int(status_data.get("phase") or 0), int(status_data.get("phases") or 0)
+    step = re.sub(r"\s*\(phase \d+\)$", "", str(status_data.get("step") or "")) or "starting"
+    title = f"Computing plan — {step}" + (f" (phase {phase} of {phases})" if phase and phases else "")
+    elapsed = status_data.get("elapsed_seconds")
+    return (min(phase / phases, 1.0) if phases else 0.0), title, (
+        _format_elapsed_seconds(elapsed) if elapsed is not None else "")
+
+
 def render_status_bar(page_state: DailyPlannerPageState, planner_settings: dict[str, float] | None = None,
                       settings_problems: list[str] | tuple[str, ...] = ()) -> None:
     """Render the always-visible status bar at the top of the Daily Planner page.
@@ -525,13 +539,16 @@ def render_status_bar(page_state: DailyPlannerPageState, planner_settings: dict[
     # ------------------------------------------------------------------
     if compute_status == "running":
         page_state.status = "running"
-        bar_col, btn_col = st.columns([8, 2])
+        fraction, title, elapsed = compute_progress(status_data)
+        bar_col, time_col, btn_col = st.columns([7, 1, 2])
         with bar_col:
-            st.markdown("**Computing plan...** This may take 6–12 seconds.")
+            st.markdown(f"**{title}**")
+            st.progress(fraction)
+        with time_col:
+            st.caption(elapsed)
         with btn_col:
             st.button("Recompute Plan", disabled=True, key="_recompute_during_compute")
-        with st.spinner("Running plan computation..."):
-            time.sleep(1)
+        time.sleep(1)
         st.rerun()
         return
 
